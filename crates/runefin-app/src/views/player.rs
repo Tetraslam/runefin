@@ -73,12 +73,19 @@ pub fn view_fullscreen(s: &App, p: Paint, full_screen: bool) -> El {
     let pb = &s.playback;
     let panel_open = s.player_popover != PlayerPopover::None;
     let hud_shown = s.hud_visible || pb.paused || panel_open || s.scrub_preview_secs.is_some();
+    let hide_cursor = !hud_shown && !s.palette.is_open() && s.dialog.is_none();
+    let surface_cursor = if hide_cursor {
+        Cursor::Hidden
+    } else {
+        Cursor::Default
+    };
     let overlay_bottom = if hud_shown { POPOVER_BOTTOM } else { 32.0 };
 
     let mut root = el()
         .key("cinema-root")
         .w_full()
         .h_full()
+        .cursor(surface_cursor)
         .on_unmount(|_: &mut App, _| {
             TIMELINE_HOVER.set(None);
             PENDING_SEEK.set(None);
@@ -95,6 +102,7 @@ pub fn view_fullscreen(s: &App, p: Paint, full_screen: bool) -> El {
             el().key("cinema-surface")
                 .w_full()
                 .h_full()
+                .cursor(surface_cursor)
                 .native_surface(&s.surface, SurfaceFit::Fit)
                 .on_press(|app: &mut App| {
                     app.touch_hud();
@@ -2901,6 +2909,25 @@ mod tests {
         ] {
             bounds(&rt, key);
         }
+    }
+
+    #[test]
+    fn cursor_hides_when_hud_fades_and_returns_on_move() {
+        let mut rt = cinema();
+        rt.pointer_move(300.0, 200.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Default);
+
+        rt.update(|s, _| {
+            s.playback.paused = false;
+            s.hud_visible = false;
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Hidden);
+
+        rt.pointer_move(305.0, 200.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Default);
     }
 
     #[test]
