@@ -369,6 +369,6 @@ fn credits(p: Paint, item: &MediaItem, compact: bool) -> Option<El> {
     (!chips.is_empty()).then(|| {
         chips
             .into_iter()
-            .fold(row().w_full().wrap().gap(6.), El::child)
+            .fold(row().w_full().flex_wrap().gap(6.), El::child)
     })
 }

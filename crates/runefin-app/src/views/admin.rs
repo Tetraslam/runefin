@@ -568,7 +568,7 @@ fn keys_plugins_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
 }
 
 fn logs_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
-    let mut files_row = row().gap(GUT).wrap();
+    let mut files_row = row().w_full().gap(GUT).flex_wrap();
     for log in &ov.logs {
         let name = log.name.clone();
         let selected = s.admin_forms.selected_log.as_deref() == Some(&log.name);

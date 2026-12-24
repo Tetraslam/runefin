@@ -5,7 +5,7 @@ mod state;
 mod theme;
 mod views;
 
-use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx, Waker, col, row, text};
+use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx, Waker, col, el, row, spacer, text};
 use rune_ui::{
     AppShell, ChordBar, ChordHint, CommandPalette, NavItem, Paint, ToastOverlay, fonts, icons,
     nav_group, surface,
@@ -13,17 +13,25 @@ use rune_ui::{
 
 use runefin_player::PlayerCmd;
 
-use state::{AdminTab, App, Dialog, Route};
+use crate::client::DaemonReq;
+use state::{AdminTab, App, Dialog, PlayerPopover, Route};
+use theme::{hint_pair, sans};
 
 fn setup(app: &mut App, waker: Waker) {
     app.setup(waker);
+}
+
+fn is_primary_key(ev: &KeyEvent, target: char) -> bool {
+    ev.is_command(target)
+        || ((ev.mods.ctrl || ev.mods.cmd)
+            && matches!(&ev.key, Key::Text(c) if c.len() == 1 && c.eq_ignore_ascii_case(&target.to_string())))
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let bare = !ev.mods.shift && !ev.mods.alt;
 
     // Ctrl+K / Cmd+K toggles Command Palette from anywhere.
-    if ev.is_command('k') && bare {
+    if is_primary_key(ev, 'k') && bare {
         if s.dialog.is_none() {
             s.palette.toggle();
             if !s.palette.is_open() {
@@ -40,7 +48,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     // Ctrl+B / Ctrl+\ toggles sidebar.
-    if (ev.is_command('b') || ev.is_command('\\')) && bare && s.route != Route::Player {
+    if (is_primary_key(ev, 'b') || is_primary_key(ev, '\\')) && bare && s.route != Route::Player {
         s.sidebar.toggle();
         return true;
     }
@@ -80,8 +88,12 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    // Escape closes active search bar (and blurs so single-key shortcuts recover) or exits fullscreen player to PiP.
+    // Layered Escape: inline player popover -> search bar -> focus blur -> Detail/Collection back -> Player to PiP.
     if ev.key == Key::Escape {
+        if s.player_popover != PlayerPopover::None {
+            s.player_popover = PlayerPopover::None;
+            return true;
+        }
         if s.search_bar.is_active() {
             s.search_bar.clear_and_close(tx);
             tx.blur();
@@ -89,6 +101,14 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if tx.focused().is_some() {
             tx.blur();
+            return true;
+        }
+        if matches!(
+            s.route,
+            Route::Detail(_) | Route::Person(_) | Route::Studio(_)
+        ) {
+            let prev = s.prev_route.clone();
+            s.navigate(prev);
             return true;
         }
         if s.route == Route::Player {
@@ -99,7 +119,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
-    // Respect focused text inputs (library search bar, SyncPlay room fields, etc.).
+    // Respect focused text inputs.
     let typing =
         s.search_bar.is_active() || (matches!(s.route, Route::SyncPlay) && tx.focused().is_some());
     if typing {
@@ -108,10 +128,10 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
 
-    // Player shortcuts when in cinema view or while video is playing (including corner PiP).
-    if plain && (s.route == Route::Player || s.playback.active) {
+    // ---- Fullscreen Cinema Player Keys ----
+    if s.route == Route::Player {
         match &ev.key {
-            Key::Text(c) if c == " " => {
+            Key::Text(c) if c == " " && plain => {
                 s.touch_hud();
                 if let Some(ref pl) = s.player {
                     pl.send(PlayerCmd::TogglePause);
@@ -120,62 +140,61 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             Key::Left => {
                 s.touch_hud();
+                let delta = if ev.mods.shift { -60.0 } else { -10.0 };
                 if let Some(ref pl) = s.player {
-                    pl.send(PlayerCmd::SeekRelative(-10.0));
+                    pl.send(PlayerCmd::SeekRelative(delta));
                 }
                 return true;
             }
             Key::Right => {
                 s.touch_hud();
+                let delta = if ev.mods.shift { 60.0 } else { 10.0 };
                 if let Some(ref pl) = s.player {
-                    pl.send(PlayerCmd::SeekRelative(10.0));
+                    pl.send(PlayerCmd::SeekRelative(delta));
                 }
                 return true;
             }
-            Key::Text(c) if c.eq_ignore_ascii_case("a") => {
-                s.touch_hud();
-                if let Some(ref pl) = s.player {
-                    pl.send(PlayerCmd::SubSeek(-1));
-                }
+            Key::Text(c) if c.eq_ignore_ascii_case("a") && plain => {
+                s.trigger_line_rewind();
                 return true;
             }
-            Key::Text(c) if c.eq_ignore_ascii_case("s") && s.route == Route::Player => {
+            Key::Text(c) if c.eq_ignore_ascii_case("s") && plain => {
                 s.skip_active_segment(tx);
                 return true;
             }
-            Key::Text(c) if c == "," && s.route == Route::Player => {
+            Key::Text(c) if c == "," && plain => {
                 s.touch_hud();
                 if let Some(ref pl) = s.player {
                     pl.send(PlayerCmd::FrameBackStep);
                 }
                 return true;
             }
-            Key::Text(c) if c == "." && s.route == Route::Player => {
+            Key::Text(c) if c == "." && plain => {
                 s.touch_hud();
                 if let Some(ref pl) = s.player {
                     pl.send(PlayerCmd::FrameStep);
                 }
                 return true;
             }
-            Key::Text(c) if c == "[" && s.route == Route::Player => {
+            Key::Text(c) if c == "[" && plain => {
                 s.playback.clip_mark_in = Some(s.playback.position_secs);
                 s.touch_hud();
                 s.toast("clip in-point marked ([)", None, tx);
                 return true;
             }
-            Key::Text(c) if c == "]" && s.route == Route::Player => {
+            Key::Text(c) if c == "]" && plain => {
                 s.playback.clip_mark_out = Some(s.playback.position_secs);
                 s.touch_hud();
                 s.trigger_clip_export(true, tx);
                 return true;
             }
-            Key::Text(c) if c.eq_ignore_ascii_case("z") && s.route == Route::Player => {
+            Key::Text(c) if c.eq_ignore_ascii_case("z") && plain => {
                 let next = s.playback.sub_delay_secs - 0.1;
                 if let Some(ref pl) = s.player {
                     pl.send(PlayerCmd::SetSubDelay(next));
                 }
                 if let Some(ref id) = s.playback.item_id {
-                    s.send(client::DaemonReq::SaveSubDelay {
+                    s.send(DaemonReq::SaveSubDelay {
                         item_id: id.clone(),
                         delay_secs: next,
                     });
@@ -183,13 +202,13 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.toast(format!("subtitle delay {next:+.1}s"), None, tx);
                 return true;
             }
-            Key::Text(c) if c.eq_ignore_ascii_case("x") && s.route == Route::Player => {
+            Key::Text(c) if c.eq_ignore_ascii_case("x") && plain => {
                 let next = s.playback.sub_delay_secs + 0.1;
                 if let Some(ref pl) = s.player {
                     pl.send(PlayerCmd::SetSubDelay(next));
                 }
                 if let Some(ref id) = s.playback.item_id {
-                    s.send(client::DaemonReq::SaveSubDelay {
+                    s.send(DaemonReq::SaveSubDelay {
                         item_id: id.clone(),
                         delay_secs: next,
                     });
@@ -197,22 +216,90 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.toast(format!("subtitle delay {next:+.1}s"), None, tx);
                 return true;
             }
-            Key::Text(c) if c.eq_ignore_ascii_case("p") && s.playback.active => {
-                if s.route == Route::Player {
-                    let prev = s.prev_route.clone();
-                    s.navigate(prev);
+            Key::Text(c) if c.eq_ignore_ascii_case("u") && plain => {
+                s.touch_hud();
+                s.player_popover = if s.player_popover == PlayerPopover::Tracks {
+                    PlayerPopover::None
                 } else {
-                    s.navigate(Route::Player);
-                }
+                    PlayerPopover::Tracks
+                };
+                return true;
+            }
+            Key::Text(c) if c.eq_ignore_ascii_case("o") && plain => {
+                s.touch_hud();
+                s.player_popover = if s.player_popover == PlayerPopover::AudioOutput {
+                    PlayerPopover::None
+                } else {
+                    PlayerPopover::AudioOutput
+                };
+                return true;
+            }
+            Key::Text(c) if c.eq_ignore_ascii_case("c") && plain => {
+                s.touch_hud();
+                s.player_popover = if s.player_popover == PlayerPopover::Chapters {
+                    PlayerPopover::None
+                } else {
+                    PlayerPopover::Chapters
+                };
+                return true;
+            }
+            Key::Text(c) if c.eq_ignore_ascii_case("p") && plain => {
+                let prev = s.prev_route.clone();
+                s.navigate(prev);
                 return true;
             }
             _ => {}
         }
     }
 
-    // Global single-key shortcuts.
-    if plain && let Key::Text(c) = &ev.key {
-        match c.as_str() {
+    if !plain {
+        return false;
+    }
+
+    // ---- Spatial Browsing & Global Shortcuts ----
+    match &ev.key {
+        Key::Down => return s.move_selection(0, 1),
+        Key::Up => return s.move_selection(0, -1),
+        Key::Right => return s.move_selection(1, 0),
+        Key::Left => return s.move_selection(-1, 0),
+        Key::Enter => return s.open_selected(),
+        Key::Text(c) => match c.as_str() {
+            "j" => return s.move_selection(0, 1),
+            "k" => return s.move_selection(0, -1),
+            "l" => return s.move_selection(1, 0),
+            "h" => return s.move_selection(-1, 0),
+            " " => {
+                if s.playback.active {
+                    if let Some(ref pl) = s.player {
+                        pl.send(PlayerCmd::TogglePause);
+                    }
+                    return true;
+                }
+                return s.play_selected();
+            }
+            "v" if matches!(s.route, Route::Library(_)) => {
+                s.peek_open = !s.peek_open;
+                if s.peek_open {
+                    s.sync_peek_for_selected_library_item();
+                }
+                return true;
+            }
+            "d" => {
+                if let Some(id) = s.selected_item_id() {
+                    s.send(DaemonReq::DownloadAdd(id));
+                    return true;
+                }
+            }
+            "q" => {
+                if let Some(id) = s.selected_item_id() {
+                    s.send(DaemonReq::QueueAdd(id));
+                    return true;
+                }
+            }
+            "p" if s.playback.active => {
+                s.navigate(Route::Player);
+                return true;
+            }
             "g" => {
                 s.chord.arm();
                 return true;
@@ -229,7 +316,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "t" => {
                 s.dark = !s.dark;
                 s.config.dark_mode = s.dark;
-                s.send(client::DaemonReq::SaveConfig(s.config.clone()));
+                s.send(DaemonReq::SaveConfig(s.config.clone()));
                 tx.instant();
                 return true;
             }
@@ -242,7 +329,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             _ => {}
-        }
+        },
+        _ => {}
     }
 
     false
@@ -351,19 +439,31 @@ fn nav_items(s: &App, p: Paint) -> Vec<El> {
 }
 
 fn sidebar_head(s: &App, p: Paint) -> El {
-    let status = if s.home.as_ref().is_some_and(|h| h.offline_mode) {
-        "offline archive"
-    } else {
+    let online = !s.home.as_ref().is_some_and(|h| h.offline_mode);
+    let dot_color = if online { p.spec.accent } else { p.faint() };
+    let status = if online {
         "tetrapod · direct"
+    } else {
+        "offline archive"
     };
     col()
         .key("brand-head")
         .w_full()
         .px(p.m.sidebar_px)
         .py(8.0)
-        .gap(2.0)
-        .child(text("runefin").font(p.display()).color(p.text()))
-        .child(text(status).font(p.meta()).color(p.spec.accent))
+        .gap(4.0)
+        .child(
+            text("runefin")
+                .font(theme::serif(20.0, 600.0, 24.0))
+                .color(p.text()),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                .child(text(status).font(sans(11.5, 500.0, 14.0)).color(p.muted())),
+        )
 }
 
 fn sidebar_foot(s: &App, p: Paint) -> El {
@@ -394,6 +494,51 @@ fn sidebar_foot(s: &App, p: Paint) -> El {
         )
 }
 
+/// Quiet `post`-grade footer key hint strip contextual to the active screen.
+fn footer_hints(s: &App, p: Paint) -> El {
+    let mut r = row()
+        .key("footer-hints")
+        .w_full()
+        .h(32.0)
+        .px(20.0)
+        .gap(16.0)
+        .center_y()
+        .fill(p.spec.bg_panel)
+        .child(hint_pair("H J K L", "move", p));
+
+    match &s.route {
+        Route::Library(_) => {
+            r = r
+                .child(hint_pair("Enter", "open", p))
+                .child(hint_pair("Space", "play", p))
+                .child(hint_pair(
+                    "V",
+                    if s.peek_open { "hide peek" } else { "peek" },
+                    p,
+                ))
+                .child(hint_pair("D", "download", p))
+                .child(hint_pair("Q", "queue", p))
+                .child(hint_pair("/", "filter", p));
+        }
+        Route::Detail(_) => {
+            r = r
+                .child(hint_pair("Enter", "play", p))
+                .child(hint_pair("D", "download", p))
+                .child(hint_pair("Q", "queue", p))
+                .child(hint_pair("Esc", "back", p));
+        }
+        _ => {
+            r = r
+                .child(hint_pair("Enter", "open", p))
+                .child(hint_pair("Space", "play", p))
+                .child(hint_pair("G", "go to", p))
+                .child(hint_pair("Ctrl K", "search & commands", p));
+        }
+    }
+
+    r.child(spacer()).child(hint_pair("?", "all keys", p))
+}
+
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     cx.keyboard_focus_only();
     let p = theme::paint_for(cx, s.theme, s.dark, s.density);
@@ -402,7 +547,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let window = if s.route == Route::Player {
         views::player::view_fullscreen(s, p)
     } else {
-        let body = match &s.route {
+        let content = match &s.route {
             Route::Home => views::home::view(s, p),
             Route::Library(id) => views::library::view_library(s, p, id),
             Route::Detail(_) => views::detail::view(s, p),
@@ -421,6 +566,13 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             Route::Settings => views::settings::view(s, p),
             Route::Player => views::player::view_fullscreen(s, p),
         };
+
+        let body = col()
+            .w_full()
+            .h_full()
+            .child(el().grow(1.0).min_h(0.0).w_full().child(content))
+            .child(p.divider())
+            .child(footer_hints(s, p));
 
         let is_settings = s.route == Route::Settings;
         let shell = AppShell::new("Runefin", body)
@@ -443,7 +595,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     };
 
     if let Some(pip) = views::player::pip_overlay(s, p) {
-        layer.push(row().key("pip-layer").absolute(936.0, 560.0).child(pip));
+        let (w, h) = cx.window_size();
+        let pip_x = (w - 344.0).max(20.0);
+        let pip_y = (h - 246.0).max(20.0);
+        layer.push(row().key("pip-layer").absolute(pip_x, pip_y).child(pip));
     }
 
     if s.chord.active {
@@ -473,14 +628,21 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             |app: &mut App| &mut app.palette,
             commands::run,
         )
-        .placeholder("Jump to a movie, show, library, admin action, or theme…")
+        .placeholder("Search movies, shows, directors, Seerr, or run any command…")
         .focus_return("nav-cmd")
         .mount(p, &mut layer);
     }
 
     ToastOverlay::new(&s.toasts, |app: &mut App| &mut app.toasts).mount(p, cx, &mut layer);
 
-    rune_kit::root(window, layer)
+    el().key("runefin-window-root")
+        .w_full()
+        .h_full()
+        .on_layout(|app: &mut App, [_, _, w, h]| {
+            app.win_w = w;
+            app.win_h = h;
+        })
+        .child(rune_kit::root(window, layer))
 }
 
 fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
@@ -498,9 +660,84 @@ fn main() {
     rune::run(AppSpec {
         fonts: fonts::FONTS,
         families: fonts::FAMILIES,
+        min_size: Some((760.0, 520.0)),
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("Runefin", (1280.0, 800.0), App::new, view)
+        ..AppSpec::new("Runefin", (1360.0, 860.0), App::new, view)
     });
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use rune::Mods;
+
+    fn text_key(ch: &str) -> KeyEvent {
+        KeyEvent {
+            key: Key::Text(ch.into()),
+            mods: Mods::default(),
+        }
+    }
+
+    fn cmd_key(ch: char) -> KeyEvent {
+        KeyEvent {
+            key: Key::Command(ch),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            },
+        }
+    }
+
+    #[test]
+    fn global_and_chord_and_player_shortcuts_all_dispatch() {
+        let mut app = App::new();
+        let mut tx = Tx::default();
+
+        // Ctrl+K (`Key::Command('k')`) opens & closes Command Palette
+        assert!(on_key(&mut app, &cmd_key('k'), &mut tx));
+        assert!(app.palette.is_open());
+        assert!(on_key(&mut app, &cmd_key('k'), &mut tx));
+        assert!(!app.palette.is_open());
+
+        // `g` then `a` navigates to Admin · Daily Ops
+        assert!(on_key(&mut app, &text_key("g"), &mut tx));
+        assert!(app.chord.active);
+        assert!(on_key(&mut app, &text_key("a"), &mut tx));
+        assert!(!app.chord.active);
+        assert_eq!(app.route, Route::Admin(AdminTab::DailyOps));
+
+        // `,` navigates to Settings
+        assert!(on_key(&mut app, &text_key(","), &mut tx));
+        assert_eq!(app.route, Route::Settings);
+
+        // `?` opens Shortcuts modal
+        assert!(on_key(&mut app, &text_key("?"), &mut tx));
+        assert_eq!(app.dialog, Some(Dialog::Shortcuts));
+        app.dialog = None;
+
+        // `t` toggles dark/light
+        let was_dark = app.dark;
+        assert!(on_key(&mut app, &text_key("t"), &mut tx));
+        assert_eq!(app.dark, !was_dark);
+
+        // `v` toggles Peek pane in Library
+        app.route = Route::Library("lib-movies".into());
+        let was_peek = app.peek_open;
+        assert!(on_key(&mut app, &text_key("v"), &mut tx));
+        assert_eq!(app.peek_open, !was_peek);
+
+        // Player inline popovers (`u`, `o`, `c`) & Escape dismiss
+        app.route = Route::Player;
+        assert!(on_key(&mut app, &text_key("u"), &mut tx));
+        assert_eq!(app.player_popover, PlayerPopover::Tracks);
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        assert!(on_key(&mut app, &esc, &mut tx));
+        assert_eq!(app.player_popover, PlayerPopover::None);
+    }
 }
