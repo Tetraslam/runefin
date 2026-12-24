@@ -5,7 +5,7 @@ mod state;
 mod theme;
 mod views;
 
-use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx, Waker, col, el, row, text};
+use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx, Waker, col, row, text};
 use rune_ui::{
     AppShell, ChordBar, ChordHint, CommandPalette, NavItem, Paint, ToastOverlay, fonts, icons,
     nav_group, surface,
@@ -20,28 +20,75 @@ fn setup(app: &mut App, waker: Waker) {
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if (ev.mods.ctrl || ev.mods.cmd)
-        && matches!(&ev.key, Key::Text(c) if c.eq_ignore_ascii_case("k"))
-    {
-        if s.palette.is_open() {
-            s.palette.close();
-        } else {
-            s.palette.open();
+    let bare = !ev.mods.shift && !ev.mods.alt;
+
+    // Ctrl+K / Cmd+K toggles Command Palette from anywhere.
+    if ev.is_command('k') && bare {
+        if s.dialog.is_none() {
+            s.palette.toggle();
+            if !s.palette.is_open() {
+                tx.blur();
+            }
+            tx.instant();
         }
-        tx.instant();
         return true;
     }
 
+    // Let open Command Palette or Modal handle its own keys (Escape, typing, arrows, Enter).
+    if s.palette.is_open() || s.dialog.is_some() {
+        return false;
+    }
+
+    // Ctrl+B / Ctrl+\ toggles sidebar.
+    if (ev.is_command('b') || ev.is_command('\\')) && bare && s.route != Route::Player {
+        s.sidebar.toggle();
+        return true;
+    }
+
+    // Two-key `g` navigation chords.
+    if s.chord.active {
+        if ev.key == Key::Escape {
+            s.chord.cancel();
+            return true;
+        }
+        if let Some(ch) = s.chord.consume(ev) {
+            match ch.to_ascii_lowercase() {
+                'h' => s.navigate(Route::Home),
+                'm' => {
+                    if let Some(id) = find_library_id(s, "movies") {
+                        s.navigate(Route::Library(id));
+                    }
+                }
+                's' => {
+                    if let Some(id) = find_library_id(s, "shows") {
+                        s.navigate(Route::Library(id));
+                    }
+                }
+                'y' => {
+                    if let Some(id) = find_library_id(s, "youtube") {
+                        s.navigate(Route::Library(id));
+                    }
+                }
+                'q' => s.navigate(Route::Queue),
+                'd' => s.navigate(Route::Downloads),
+                'p' => s.navigate(Route::SyncPlay),
+                'a' => s.navigate(Route::Admin(AdminTab::DailyOps)),
+                ',' => s.navigate(Route::Settings),
+                _ => {}
+            }
+            return true;
+        }
+    }
+
+    // Escape closes active search bar (and blurs so single-key shortcuts recover) or exits fullscreen player to PiP.
     if ev.key == Key::Escape {
-        if s.palette.is_open() {
-            s.palette.close();
+        if s.search_bar.is_active() {
+            s.search_bar.clear_and_close(tx);
+            tx.blur();
             return true;
         }
-        if s.dialog.is_some() {
-            s.dialog = None;
-            return true;
-        }
-        if s.chord.cancel() {
+        if tx.focused().is_some() {
+            tx.blur();
             return true;
         }
         if s.route == Route::Player {
@@ -49,43 +96,20 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.navigate(prev);
             return true;
         }
-    }
-
-    if s.palette.is_open() || s.dialog.is_some() {
         return false;
     }
 
-    if let Some(ch) = s.chord.consume(ev) {
-        match ch.to_ascii_lowercase() {
-            'h' => {
-                s.navigate(Route::Home);
-                return true;
-            }
-            'q' => {
-                s.navigate(Route::Queue);
-                return true;
-            }
-            'd' => {
-                s.navigate(Route::Downloads);
-                return true;
-            }
-            'y' => {
-                s.navigate(Route::SyncPlay);
-                return true;
-            }
-            'a' => {
-                s.navigate(Route::Admin(AdminTab::DailyOps));
-                return true;
-            }
-            ',' => {
-                s.navigate(Route::Settings);
-                return true;
-            }
-            _ => return false,
-        }
+    // Respect focused text inputs (library search bar, SyncPlay room fields, etc.).
+    let typing =
+        s.search_bar.is_active() || (matches!(s.route, Route::SyncPlay) && tx.focused().is_some());
+    if typing {
+        return false;
     }
 
-    if s.route == Route::Player || s.playback.active {
+    let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
+
+    // Player shortcuts when in cinema view or while video is playing (including corner PiP).
+    if plain && (s.route == Route::Player || s.playback.active) {
         match &ev.key {
             Key::Text(c) if c == " " => {
                 s.touch_hud();
@@ -186,28 +210,55 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
-    match &ev.key {
-        Key::Text(c) if c == "g" => {
-            s.chord.arm();
-            true
+    // Global single-key shortcuts.
+    if plain && let Key::Text(c) = &ev.key {
+        match c.as_str() {
+            "g" => {
+                s.chord.arm();
+                return true;
+            }
+            "/" => {
+                if matches!(s.route, Route::Library(_)) {
+                    s.search_bar.open_and_focus("lib-filter-input", tx);
+                } else {
+                    s.palette.open();
+                    tx.instant();
+                }
+                return true;
+            }
+            "t" => {
+                s.dark = !s.dark;
+                s.config.dark_mode = s.dark;
+                s.send(client::DaemonReq::SaveConfig(s.config.clone()));
+                tx.instant();
+                return true;
+            }
+            "?" => {
+                s.dialog = Some(Dialog::Shortcuts);
+                return true;
+            }
+            "," => {
+                s.navigate(Route::Settings);
+                return true;
+            }
+            _ => {}
         }
-        Key::Text(c) if c == "t" => {
-            s.dark = !s.dark;
-            s.config.dark_mode = s.dark;
-            s.send(client::DaemonReq::SaveConfig(s.config.clone()));
-            tx.instant();
-            true
-        }
-        Key::Text(c) if c == "?" => {
-            s.dialog = Some(Dialog::Shortcuts);
-            true
-        }
-        Key::Text(c) if c == "," => {
-            s.navigate(Route::Settings);
-            true
-        }
-        _ => false,
     }
+
+    false
+}
+
+fn find_library_id(s: &App, name_hint: &str) -> Option<String> {
+    s.home.as_ref()?.libraries.iter().find_map(|l| {
+        if l.name.eq_ignore_ascii_case(name_hint)
+            || l.collection_type.eq_ignore_ascii_case(name_hint)
+            || (name_hint == "youtube" && l.is_youtube)
+        {
+            Some(l.id.clone())
+        } else {
+            None
+        }
+    })
 }
 
 fn count_trailing(n: usize, p: Paint) -> Option<El> {
@@ -400,9 +451,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             "g",
             vec![
                 ChordHint::new("H", "Home"),
+                ChordHint::new("M", "Movies"),
+                ChordHint::new("S", "Shows"),
+                ChordHint::new("Y", "YouTube"),
                 ChordHint::new("Q", "Queue"),
                 ChordHint::new("D", "Downloads"),
-                ChordHint::new("Y", "SyncPlay"),
+                ChordHint::new("P", "SyncPlay"),
                 ChordHint::new("A", "Admin"),
                 ChordHint::new(",", "Settings"),
             ],
@@ -426,11 +480,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 
     ToastOverlay::new(&s.toasts, |app: &mut App| &mut app.toasts).mount(p, cx, &mut layer);
 
-    el().key("runefin-root")
-        .w_full()
-        .h_full()
-        .on_key(on_key)
-        .child(rune_kit::root(window, layer))
+    rune_kit::root(window, layer)
 }
 
 fn poll(s: &mut App, _now: f64, tx: &mut Tx) -> bool {
@@ -450,6 +500,7 @@ fn main() {
         families: fonts::FAMILIES,
         setup: Some(setup),
         poll: Some(poll),
+        on_key: Some(on_key),
         ..AppSpec::new("Runefin", (1280.0, 800.0), App::new, view)
     });
 }
