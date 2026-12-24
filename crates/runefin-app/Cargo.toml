@@ -1,0 +1,30 @@
+[package]
+name = "runefin-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "runefin-app"
+path = "src/main.rs"
+
+[dependencies]
+runefin-core.workspace = true
+runefin-player.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
+rune-ui.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+urlencoding.workspace = true

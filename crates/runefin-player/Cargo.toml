@@ -1,0 +1,19 @@
+[package]
+name = "runefin-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+runefin-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+libc.workspace = true
+rune.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

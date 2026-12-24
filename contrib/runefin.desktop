@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Runefin
+Comment=Native Rust + Rune Jellyfin client
+Exec=runefin-app %u
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;Player;
+MimeType=x-scheme-handler/runefin;
+StartupWMClass=Runefin

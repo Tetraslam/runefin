@@ -1,0 +1,13 @@
+[Unit]
+Description=Runefin local Jellyfin sync, cache, and agent API daemon (runefind)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/runefind
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info,runefind=info
+
+[Install]
+WantedBy=default.target
