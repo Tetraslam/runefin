@@ -156,8 +156,17 @@ pub struct AdminForms {
     pub identify_results: Vec<RemoteSearchResult>,
     pub delete_user_confirm: HashMap<String, ConfirmState>,
     pub revoke_key_confirm: HashMap<String, ConfirmState>,
+    pub reset_user_id: Option<String>,
+    pub reset_password: TextEdit,
+    pub reset_error: Option<String>,
+    pub message_session_id: Option<String>,
+    pub message_text: TextEdit,
+    pub stop_session_confirm: HashMap<String, ConfirmState>,
+    pub log_filter: u8,
+    pub log_requested: Option<String>,
     pub selected_log: Option<String>,
     pub log_content: String,
+    pub mal_confirm: ConfirmState,
 }
 
 pub struct App {
@@ -497,6 +506,19 @@ impl App {
         // which the viewer did not ask for from this page. Opening the player abandons nothing.
         if self.advancing_since.is_none() && next != Route::Player {
             self.play_gen += 1;
+        }
+        if matches!(self.route, Route::Admin(_)) && !matches!(next, Route::Admin(_)) {
+            self.admin_forms.reset_user_id = None;
+            self.admin_forms.reset_password = TextEdit::default();
+            self.admin_forms.reset_error = None;
+            self.admin_forms.message_session_id = None;
+            self.admin_forms.message_text = TextEdit::default();
+            self.admin_forms.delete_user_confirm.clear();
+            self.admin_forms.revoke_key_confirm.clear();
+            self.admin_forms.stop_session_confirm.clear();
+        }
+        if self.route == Route::Settings && next != Route::Settings {
+            self.admin_forms.mal_confirm.disarm();
         }
         if let Route::Library(id) = &self.route {
             self.lib_cursors.insert(id.clone(), self.lib_selected);
@@ -1390,13 +1412,39 @@ impl App {
             changed = true;
         }
         self.run_due_refresh(tx);
+        if self.route == Route::Settings && self.admin_forms.mal_confirm.tick(tx.clock()) {
+            changed = true;
+        }
         if matches!(self.route, Route::Admin(_)) {
+            let now = tx.clock();
+            for map in [
+                &mut self.admin_forms.delete_user_confirm,
+                &mut self.admin_forms.revoke_key_confirm,
+                &mut self.admin_forms.stop_session_confirm,
+            ] {
+                for state in map.values_mut() {
+                    if state.tick(now) {
+                        changed = true;
+                    }
+                }
+            }
             let wait = self.last_sessions_fetch.map_or(Duration::ZERO, |at| {
                 SESSIONS_EVERY.saturating_sub(at.elapsed())
             });
             if wait.is_zero() {
                 self.last_sessions_fetch = Some(Instant::now());
-                self.send(DaemonReq::FetchSessions);
+                let poll_tasks = matches!(self.route, Route::Admin(AdminTab::Tasks))
+                    && self.admin.as_ref().is_some_and(|a| {
+                        a.tasks.iter().any(|t| {
+                            t.state.eq_ignore_ascii_case("running")
+                                || t.state.eq_ignore_ascii_case("cancelling")
+                        })
+                    });
+                if poll_tasks {
+                    self.send(DaemonReq::FetchAdminOverview);
+                } else {
+                    self.send(DaemonReq::FetchSessions);
+                }
                 tx.wake_after(SESSIONS_EVERY);
             } else {
                 tx.wake_after(wait);
@@ -1680,8 +1728,12 @@ impl App {
                     tx.wake_after(due);
                 }
                 DaemonResp::AdminLogContent { name, content } => {
-                    self.admin_forms.selected_log = Some(name);
-                    self.admin_forms.log_content = content;
+                    if self.admin_forms.log_requested.is_none()
+                        || self.admin_forms.log_requested.as_deref() == Some(name.as_str())
+                    {
+                        self.admin_forms.selected_log = Some(name);
+                        self.admin_forms.log_content = content;
+                    }
                 }
                 DaemonResp::AdminIdentifyResults(r) => {
                     self.admin_forms.identify_results = r;

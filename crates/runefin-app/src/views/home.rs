@@ -1,249 +1,742 @@
-use rune::{El, ScrollSpec, col, el, row, spacer, text};
-use rune_ui::{Button, ButtonSize, ButtonTone, EmptyState, Paint, icons};
+use rune::tok::motion;
+use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune_ui::{EmptyState, Paint, icons};
 
-use runefin_core::models::{MediaItem, format_runtime_short};
+use runefin_core::models::{HomePayload, MediaItem, QueueEntry, format_runtime_short};
 
-use super::{backdrop, catalog_register, facts, media_card, secondary};
+use super::{action_focus, backdrop, catalog_register, facts, media_card, secondary};
 use crate::client::DaemonReq;
-use crate::state::{App, Route};
-use crate::theme::{clean_display_title, num, primary_cta, sans, serif};
+use crate::state::{App, HOME_QUEUE, Route};
+use crate::theme::{
+    clean_display_title, clean_episode_title, ends_at_label, ghost_action, num, primary_cta, sans,
+    serif,
+};
+
+const GUTTER: f32 = 28.0;
+const CARD_GAP: f32 = 16.0;
+/// Width `media_card` gives a 16:9 card.
+const WIDE_CARD: f32 = 264.0;
+const WIDE_STILL: f32 = WIDE_CARD * 9.0 / 16.0;
+/// `App` moves the keyboard through this many queue entries.
+const QUEUE_PREVIEW: usize = 6;
+const QUEUE_SCROLL: &str = "shelf-scroll-queue";
 
 pub fn view(s: &App, p: Paint) -> El {
-    let Some(ref home) = s.home else {
-        return col()
-            .w_full()
-            .h_full()
-            .padding(32.0)
-            .child(
-                EmptyState::new("home-connecting", &icons::REFRESH, "Connecting to runefind…")
-                    .description("Syncing your local SQLite catalog from tetrapod. Start `runefind` if it isn't running yet.")
-                    .action(
-                        Button::new("Retry sync")
-                            .key("retry-sync")
-                            .tone(ButtonTone::Primary)
-                            .on_press(|app: &mut App| app.send(DaemonReq::TriggerSync))
-                            .build(p),
-                    )
-                    .build(p),
-            );
+    let Some(home) = &s.home else {
+        return page(waiting(s, p));
     };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let shelves = [&home.continue_watching, &home.next_up, &home.recently_added];
+    if home.hero.is_none() && home.queue.is_empty() && shelves.iter().all(|v| v.is_empty()) {
+        return page(nothing_here(p, home, now_ms));
+    }
 
     let mut content = col().w_full().gap(30.0).pb(48.0);
-
-    if let Some(ref hero) = home.hero {
-        content = content.child(hero_band(s, p, hero));
-    }
-
+    content = content.child(match &home.hero {
+        Some(hero) => hero_band(s, p, hero, freshness(home, now_ms)),
+        None => row()
+            .w_full()
+            .px(GUTTER)
+            .pt(24.0)
+            .child(spacer())
+            .child(fresh_text(freshness(home, now_ms), p.muted())),
+    });
+    // The order `App::move_selection` walks: 1, 2, queue, 3.
     if !home.continue_watching.is_empty() {
-        content = content.child(shelf(
-            s,
-            p,
-            "continue-watching",
-            "continue watching",
-            &home.continue_watching,
-            true,
-        ));
+        content = content.child(media_shelf(s, p, 1, &home.continue_watching));
     }
-
     if !home.next_up.is_empty() {
-        content = content.child(shelf(s, p, "next-up", "next up", &home.next_up, true));
+        content = content.child(media_shelf(s, p, 2, &home.next_up));
     }
-
     if !home.queue.is_empty() {
-        let mut q_row = row().gap(10.0).px(28.0);
-        for entry in home.queue.iter().take(6) {
-            let id = entry.item_id.clone();
-            q_row = q_row.child(
-                Button::new(format!(
-                    "{} · {}",
-                    clean_display_title(&entry.title),
-                    entry.subtitle
-                ))
-                .key(format!("home-q-{}", entry.id))
-                .size(ButtonSize::Small)
-                .on_press(move |app: &mut App| app.play_item(id.clone(), None))
-                .build(p),
-            );
-        }
-        content = content.child(
-            col()
-                .w_full()
-                .gap(10.0)
-                .child(row().px(28.0).child(p.section_label("tonight's queue")))
-                .child(el().w_full().scroll_x().scroll_x_wheel(true).child(q_row)),
-        );
+        content = content.child(queue_shelf(s, p, home));
     }
-
     if !home.recently_added.is_empty() {
-        content = content.child(shelf(
-            s,
-            p,
-            "recently-added",
-            "recently added",
-            &home.recently_added,
-            false,
-        ));
+        content = content.child(media_shelf(s, p, 3, &home.recently_added));
     }
+    page(content)
+}
 
+fn page(content: El) -> El {
     col()
         .key("home-scroll")
         .w_full()
         .h_full()
         .scroll(ScrollSpec::default())
+        .scroll_margin(44.0)
         .child(content)
 }
 
-fn hero_band(s: &App, p: Paint, item: &MediaItem) -> El {
-    let resume = item.position_secs > 10. && !item.played;
-    let episode = item.item_type == "Episode";
-    let heading = if episode {
-        item.series_name.as_deref().unwrap_or(&item.name)
+// ---- Freshness ----
+
+/// How long ago the catalog last finished syncing. A refetch of Home never resets it.
+fn freshness(home: &HomePayload, now_ms: i64) -> String {
+    let age = age_label(home.last_sync_epoch_ms, now_ms);
+    if home.offline_mode {
+        format!("offline · {age}")
     } else {
-        &item.name
+        age
+    }
+}
+
+fn age_label(synced_ms: i64, now_ms: i64) -> String {
+    if synced_ms <= 0 {
+        return "never synced".to_string();
+    }
+    match (now_ms - synced_ms).max(0) / 1000 {
+        secs @ 0..60 => format!("synced {secs}s ago"),
+        secs @ 60..3600 => format!("synced {}m ago", secs / 60),
+        secs @ 3600..86_400 => format!("synced {}h ago", secs / 3600),
+        secs => format!("synced {}d ago", secs / 86_400),
+    }
+}
+
+/// When a clock-dependent label on Home next reads differently, in epoch milliseconds. The root
+/// view passes it to `Cx::wake_at_unix`, since this view has no `Cx`.
+#[allow(dead_code)]
+pub fn next_label_change(s: &App, now_ms: i64) -> Option<i64> {
+    let home = s.home.as_ref()?;
+    // "ends at" rounds to the nearest minute, so it can turn over up to 30 s either side.
+    let ends = home.hero.as_ref().and_then(|hero| {
+        let left = Progress::of(s, hero).wall_secs_left();
+        if !left.is_finite() || left < 1. {
+            return None;
+        }
+        let finish = now_ms
+            .checked_add((left * 1000.).round() as i64)?
+            .checked_add(30_000)?;
+        now_ms.checked_add(60_000 - finish.rem_euclid(60_000))
+    });
+    let synced = (home.last_sync_epoch_ms > 0).then(|| {
+        let age = (now_ms - home.last_sync_epoch_ms).max(0);
+        let unit = match age / 1000 {
+            0..60 => 1000,
+            60..3600 => 60_000,
+            3600..86_400 => 3_600_000,
+            _ => 86_400_000,
+        };
+        now_ms + unit - age % unit
+    });
+    ends.into_iter().chain(synced).min()
+}
+
+fn fresh_text(label: String, color: Color) -> El {
+    text(label).font(num(11.5, 500.0, 15.0)).color(color)
+}
+
+// ---- Hero ----
+
+/// Where an item stands: from the player while it is loaded there, otherwise from the catalog.
+struct Progress {
+    position: f64,
+    duration: f64,
+    speed: f64,
+    /// `Some(paused)` while this item is in the player.
+    playing: Option<bool>,
+    resumable: bool,
+}
+
+impl Progress {
+    fn of(s: &App, item: &MediaItem) -> Self {
+        let pb = &s.playback;
+        let live = pb.active
+            && pb.item_id.as_deref() == Some(item.id.as_str())
+            && pb.duration_secs.is_finite()
+            && pb.duration_secs > 1.0
+            && pb.position_secs.is_finite();
+        let (position, duration) = if live {
+            (pb.position_secs, pb.duration_secs)
+        } else if item.played {
+            (0.0, item.runtime_secs)
+        } else {
+            (item.position_secs, item.runtime_secs)
+        };
+        let duration = duration.max(0.0);
+        let position = position.clamp(0.0, duration);
+        Self {
+            position,
+            duration,
+            speed: if live && pb.speed > 0.0 {
+                pb.speed
+            } else {
+                1.0
+            },
+            playing: live.then_some(pb.paused),
+            resumable: position > 10.0 && position < duration,
+        }
+    }
+
+    fn secs_left(&self) -> f64 {
+        if self.resumable || self.playing.is_some() {
+            self.duration - self.position
+        } else {
+            self.duration
+        }
+    }
+
+    fn wall_secs_left(&self) -> f64 {
+        self.secs_left() / self.speed
+    }
+
+    fn fraction(&self) -> f32 {
+        if self.duration > 0.0 {
+            (self.position / self.duration) as f32
+        } else {
+            0.0
+        }
+    }
+}
+
+fn hero_height(s: &App) -> f32 {
+    if s.win_h < 640.0 { 340.0 } else { 440.0 }
+}
+
+/// Runs a hero button the way Enter would, unless a refresh put another title there first.
+fn press_hero(app: &mut App, hero_id: &str, button: usize) {
+    let hero = app.home.as_ref().and_then(|h| h.hero.as_ref());
+    if hero.is_none_or(|h| h.id != hero_id) {
+        return;
+    }
+    app.home_shelf = 0;
+    app.home_hero_btn = button;
+    app.open_selected();
+}
+
+fn hero_actions(s: &App, p: Paint, item: &MediaItem, resume: bool) -> El {
+    let play = if resume { "Resume" } else { "Play" };
+    let buttons = [
+        primary_cta("hero-play", play, None, p),
+        secondary("hero-details", "Details", None, p),
+        secondary("hero-queue", "Queue", Some("Q"), p),
+        secondary("hero-dl", "Download", Some("D"), p),
+    ];
+    let mut rail = row().w_full().flex_wrap().gap(9.0).pt(8.0);
+    for (i, button) in buttons.into_iter().enumerate() {
+        let id = item.id.clone();
+        let button = button
+            .h(40.0)
+            .focusable(true)
+            // Tab moves the one hero cursor, which draws the mark itself.
+            .focus_ring(2.0, 2.0, Color::TRANSPARENT)
+            .on_focus_change(move |app: &mut App, focused, _: &mut Tx| {
+                if focused {
+                    app.home_shelf = 0;
+                    app.home_hero_btn = i;
+                }
+            })
+            .on_press(move |app: &mut App| press_hero(app, &id, i));
+        let active = s.home_shelf == 0 && s.home_hero_btn == i;
+        rail = rail.child(action_focus(button, p, active, "hero-action"));
+    }
+    rail
+}
+
+fn hero_progress(p: Paint, progress: &Progress) -> Option<El> {
+    if progress.duration <= 1.0 {
+        return None;
+    }
+    let runtime = format_runtime_short(progress.secs_left());
+    let underway = progress.resumable || progress.playing.is_some();
+    let mut parts = vec![if underway {
+        format!("{runtime} left")
+    } else {
+        runtime
+    }];
+    let ends = ends_at_label(progress.wall_secs_left());
+    if !ends.is_empty() {
+        parts.push(ends);
+    }
+    let mut block = col().w_full().gap(8.0);
+    if underway {
+        const TRACK: f32 = 320.0;
+        block = block.child(
+            el().w(TRACK)
+                .h(3.0)
+                .radius(1.5)
+                .fill(p.spec.ink.alpha(0.22))
+                .child(
+                    el().w(TRACK * progress.fraction())
+                        .h(3.0)
+                        .radius(1.5)
+                        .fill(p.spec.accent),
+                ),
+        );
+    }
+    Some(
+        block.child(
+            text(parts.join(" · "))
+                .font(num(13.0, 520.0, 17.0))
+                .color(p.text().alpha(0.84))
+                .truncate(),
+        ),
+    )
+}
+
+fn hero_band(s: &App, p: Paint, item: &MediaItem, fresh: String) -> El {
+    let progress = Progress::of(s, item);
+    let episode = item.item_type == "Episode" && !item.is_youtube;
+    let heading = match &item.series_name {
+        Some(series) if episode => series,
+        _ => &item.name,
     };
     let mut line = vec![
-        if resume {
-            "continue watching"
-        } else if episode {
-            "next up"
-        } else {
-            "featured in archive"
+        match progress.playing {
+            Some(true) => "paused",
+            Some(false) => "now playing",
+            None if progress.resumable => "continue watching",
+            None if episode => "next up",
+            None => "from your library",
         }
         .to_string(),
     ];
     if episode {
-        if let Some(code) = item.episode_code() {
-            line.push(code);
+        line.extend(item.episode_code());
+        if let Some(series) = &item.series_name {
+            line.push(clean_episode_title(
+                &item.name,
+                Some(series),
+                item.episode_number,
+            ));
         }
-        if item.series_name.is_some() {
-            line.push(clean_display_title(&item.name));
-        }
+    } else if item.is_youtube {
+        line.extend(item.series_name.clone());
     }
-    if resume && item.remaining_secs() > 0. {
-        line.push(format!(
-            "{} left",
-            format_runtime_short(item.remaining_secs())
-        ));
-    }
-    let play_id = item.id.clone();
-    let q_id = item.id.clone();
-    let dl_id = item.id.clone();
-    let detail_id = item.series_id.clone().unwrap_or_else(|| item.id.clone());
-    let mut play = primary_cta(
-        "hero-play",
-        if resume { "Resume" } else { "Play" },
-        Some("Enter"),
-        p,
-    )
-    .on_press(move |app: &mut App| app.play_item(play_id.clone(), None));
-    if s.home_shelf == 0 {
-        play = play
-            .border(2., p.spec.accent)
-            .shadow(0., 18., p.spec.accent.alpha(0.28));
-    }
-    let actions = row()
-        .w_full()
-        .wrap()
-        .gap(9.)
-        .pt(7.)
-        .child(play)
-        .child(
-            secondary("hero-details", "Details", None, p)
-                .on_press(move |app: &mut App| app.navigate(Route::Detail(detail_id.clone()))),
-        )
-        .child(
-            secondary("hero-queue", "Queue", Some("Q"), p)
-                .on_press(move |app: &mut App| app.send(DaemonReq::QueueAdd(q_id.clone()))),
-        )
-        .child(
-            secondary("hero-dl", "Download", Some("D"), p)
-                .on_press(move |app: &mut App| app.send(DaemonReq::DownloadAdd(dl_id.clone()))),
-        );
+
+    let height = hero_height(s);
+    let compact = height < 400.0 || s.win_w < 860.0;
+    let title = if compact {
+        serif(34.0, 600.0, 40.0)
+    } else {
+        serif(44.0, 600.0, 50.0)
+    };
     let mut overlay = col()
-        .absolute(0., 0.)
+        .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .px(32.)
-        .pb(26.)
-        .gap(10.)
+        .px(GUTTER)
+        .pt(18.0)
+        .pb(26.0)
+        .gap(10.0)
+        .child(
+            row().w_full().child(spacer()).child(
+                row()
+                    .h(24.0)
+                    .px(9.0)
+                    .radius(6.0)
+                    .center_y()
+                    .fill(Color::BLACK.alpha(0.58))
+                    .child(fresh_text(fresh, Color::srgb(0xf4f0e8))),
+            ),
+        )
         .child(spacer())
         .child(
             text(line.join(" · "))
-                .font(num(13., 600., 17.))
+                .font(num(13.0, 600.0, 17.0))
                 .color(p.spec.accent)
                 .truncate(),
         )
         .child(
             text(clean_display_title(heading))
-                .font(serif(36., 600., 42.))
+                .font(title)
                 .color(p.text())
                 .wrap()
                 .max_lines(2)
-                .max_w(740.),
+                .max_w(740.0),
         );
-    if let Some(overview) = item.overview.as_ref().filter(|o| !o.is_empty()) {
+    let overview = item.overview.as_ref().filter(|o| !o.trim().is_empty());
+    if let Some(overview) = overview.filter(|_| !compact) {
         overlay = overlay.child(
             text(overview.clone())
-                .font(sans(14., 430., 21.))
+                .font(sans(14.0, 430.0, 21.0))
                 .color(p.text().alpha(0.84))
-                .max_w(620.)
+                .max_w(620.0)
                 .wrap()
                 .max_lines(2),
         );
     }
+    overlay = overlay
+        .children(hero_progress(p, &progress))
+        .child(hero_actions(s, p, item, progress.resumable));
+
     let mut band = col().w_full().child(
-        backdrop(s, p, item, 400., false)
+        backdrop(s, p, item, height, false)
             .key("hero-band")
-            .child(overlay.child(actions)),
+            .child(overlay),
     );
     let mut fields = facts(item, true);
     if let Some(studio) = item.studios.first() {
         fields.push(("studio", studio.clone()));
     }
     if !fields.is_empty() {
-        band = band.child(col().w_full().px(28.).child(catalog_register(p, &fields)));
+        band = band.child(
+            col()
+                .w_full()
+                .px(GUTTER)
+                .child(catalog_register(p, &fields)),
+        );
     }
     band
 }
 
-fn shelf(s: &App, p: Paint, key: &str, title: &str, items: &[MediaItem], wide: bool) -> El {
-    let index = match key {
-        "continue-watching" => 1,
-        "next-up" => 2,
-        _ => 3,
-    };
-    let mut strip = row().gap(16.).px(28.).py(10.);
-    for (i, it) in items.iter().enumerate() {
-        strip = strip.child(media_card(
-            s,
-            p,
-            it,
-            key,
-            wide,
-            s.home_shelf == index && s.home_col == i,
-        ));
-    }
+// ---- Shelves ----
+
+fn shelf(p: Paint, name: &str, title: &str, trailing: Option<El>, strip: El) -> El {
     col()
-        .key(format!("shelf-{key}"))
+        .key(format!("shelf-{name}"))
         .w_full()
         .child(
             row()
                 .w_full()
-                .px(28.)
-                .gap(12.)
+                .h(30.0)
+                .px(GUTTER)
+                .gap(12.0)
                 .center_y()
-                .child(text(title).font(sans(16., 600., 22.)).color(p.text()))
                 .child(
-                    text(items.len().to_string())
-                        .font(num(12., 500., 16.))
-                        .color(p.muted()),
-                ),
+                    text(title.to_string())
+                        .font(serif(20.0, 600.0, 26.0))
+                        .color(p.text()),
+                )
+                .children(trailing),
         )
         .child(
-            el().key(format!("shelf-scroll-{key}"))
+            el().key(format!("shelf-scroll-{name}"))
                 .w_full()
                 .scroll_x()
                 .scroll_x_wheel(true)
-                .child(strip),
+                .scroll_edge_fade(36.0)
+                .scroll_margin(GUTTER)
+                // Room above and below for the selected card's glow, which the viewport clips.
+                .child(strip.gap(CARD_GAP).px(GUTTER).pt(16.0).pb(18.0)),
         )
+}
+
+/// A card whose click leaves the keyboard cursor on it and then does what Enter does.
+fn shelf_card(s: &App, p: Paint, name: &str, wide: bool, item: &MediaItem, at: [usize; 2]) -> El {
+    let [shelf, column] = at;
+    let progress = Progress::of(s, item);
+    let playing = progress.playing.map(|_| MediaItem {
+        position_secs: progress.position,
+        runtime_secs: progress.duration,
+        played: false,
+        ..item.clone()
+    });
+    let id = item.id.clone();
+    let selected = s.home_shelf == shelf && s.home_col == column;
+    media_card(s, p, playing.as_ref().unwrap_or(item), name, wide, selected).on_press(
+        move |app: &mut App| {
+            app.home_shelf = shelf;
+            app.home_col = column;
+            app.navigate(Route::Detail(id.clone()));
+        },
+    )
+}
+
+fn media_shelf(s: &App, p: Paint, index: usize, items: &[MediaItem]) -> El {
+    // Names `App` builds its scroll targets from.
+    let (name, title, wide) = match index {
+        1 => ("continue-watching", "Continue watching", true),
+        2 => ("next-up", "Next up", true),
+        _ => ("recently-added", "Recently added", false),
+    };
+    let cards = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| shelf_card(s, p, name, wide, item, [index, i]));
+    shelf(p, name, title, None, row().children(cards))
+}
+
+/// The queued title as a media item: the catalog's when Home already holds it, otherwise what
+/// the entry itself says.
+fn queue_item(home: &HomePayload, entry: &QueueEntry) -> MediaItem {
+    let known = home
+        .hero
+        .iter()
+        .chain(&home.continue_watching)
+        .chain(&home.next_up)
+        .chain(&home.recently_added)
+        .find(|item| item.id == entry.item_id);
+    if let Some(item) = known {
+        return item.clone();
+    }
+    let episode = entry.item_type == "Episode" && !entry.subtitle.is_empty();
+    MediaItem {
+        id: entry.item_id.clone(),
+        name: entry.title.clone(),
+        item_type: entry.item_type.clone(),
+        // Cards head an episode with its series, and there is no episode code to put below it.
+        series_name: episode.then(|| {
+            let title = clean_episode_title(&entry.title, Some(&entry.subtitle), None);
+            format!("{} · {title}", clean_display_title(&entry.subtitle))
+        }),
+        runtime_secs: entry.runtime_secs,
+        ..MediaItem::default()
+    }
+}
+
+fn queue_shelf(s: &App, p: Paint, home: &HomePayload) -> El {
+    let total = home.queue.len();
+    let mut strip = row();
+    for (i, entry) in home.queue.iter().take(QUEUE_PREVIEW).enumerate() {
+        let selected = s.home_shelf == HOME_QUEUE && s.home_col == i;
+        let item = queue_item(home, entry);
+        let prefix = format!("home-queue-{}", entry.id);
+        let mut card = shelf_card(s, p, &prefix, true, &item, [HOME_QUEUE, i])
+            // `App` scrolls to this key and focuses it, by entry since a title can queue twice.
+            .key(format!("home-q-{}", entry.id))
+            .focusable(true)
+            .child(
+                row()
+                    .absolute(10.0, 8.0)
+                    .h(22.0)
+                    .px(7.0)
+                    .radius(5.0)
+                    .center_y()
+                    .fill(Color::BLACK.alpha(0.66))
+                    .a11y_hidden()
+                    .child(
+                        text(format!("{:02}", i + 1))
+                            .font(num(12.0, 600.0, 16.0))
+                            .color(Color::srgb(0xf4f0e8)),
+                    ),
+            );
+        if selected {
+            // The card already draws its own accent frame.
+            card = card.focus_ring(2.0, 2.0, Color::TRANSPARENT).child(
+                el().key(format!("queue-cursor-{}", entry.id))
+                    .absolute(0.0, 0.0)
+                    .size(0.0, 0.0)
+                    .a11y_hidden()
+                    .on_mount(move |_: &mut App, tx: &mut Tx| reveal_queue_card(i, tx)),
+            );
+        }
+        strip = strip.child(card);
+    }
+    let count = if total > QUEUE_PREVIEW {
+        format!("{QUEUE_PREVIEW} of {total}")
+    } else {
+        total.to_string()
+    };
+    let trailing = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .center_y()
+        .child(text(count).font(num(12.0, 500.0, 16.0)).color(p.muted()))
+        .child(spacer())
+        .child(
+            ghost_action("home-queue-all", "View all", None, p)
+                .on_press(|app: &mut App| app.navigate(Route::Queue)),
+        );
+    shelf(p, "queue", "Tonight’s queue", Some(trailing), strip)
+}
+
+/// `App` scrolls the page to the queue. This glides the strip itself.
+fn reveal_queue_card(index: usize, tx: &mut Tx) {
+    tx.read_scroll_offset(QUEUE_SCROLL, move |_: &mut App, pos, tx| {
+        // Not laid out yet, as after Back: the focus `App` asks for reveals it, inside the
+        // viewport's scroll margin.
+        let Some(pos) = pos else { return };
+        let x = queue_offset(index, pos.offset[0], pos.viewport[0], pos.max[0]);
+        tx.scroll_to_with(QUEUE_SCROLL, x, 0.0, motion::SNAPPY);
+    });
+}
+
+/// Least movement from `offset` that leaves a full gutter on both sides of card `index`.
+fn queue_offset(index: usize, offset: f32, view: f32, max: f32) -> f32 {
+    let hi = index as f32 * (WIDE_CARD + CARD_GAP);
+    let lo = hi + WIDE_CARD + 2.0 * GUTTER - view;
+    offset.max(lo).min(hi).clamp(0.0, max.max(0.0))
+}
+
+// ---- Nothing to show yet ----
+
+/// Before the first reply. Occupies the hero and first shelf so their arrival moves nothing.
+fn waiting(s: &App, p: Paint) -> El {
+    let plate = p.spec.bg_card;
+    let ghosts = (0..5).map(|_| {
+        el().w(WIDE_CARD)
+            .min_w(WIDE_CARD)
+            .h(WIDE_STILL)
+            .radius(8.0)
+            .fill(plate)
+    });
+    col()
+        .w_full()
+        .gap(30.0)
+        .child(
+            col()
+                .key("home-connecting")
+                .w_full()
+                .h(hero_height(s))
+                .px(GUTTER)
+                .pb(26.0)
+                .gap(10.0)
+                .fill(plate)
+                .child(spacer())
+                .child(
+                    text("Waiting for runefind")
+                        .font(serif(34.0, 600.0, 40.0))
+                        .color(p.text()),
+                )
+                .child(
+                    text("Your library appears once the daemon answers. Start `runefind` if it isn't running.")
+                        .font(sans(14.0, 430.0, 21.0))
+                        .color(p.muted())
+                        .max_w(620.0)
+                        .wrap(),
+                )
+                .child(
+                    row().pt(8.0).child(
+                        primary_cta("retry-sync", "Try again", None, p)
+                            .focusable(true)
+                            .focus_ring(2.0, 2.0, p.spec.accent)
+                            .on_press(|app: &mut App| app.send(DaemonReq::FetchHome)),
+                    ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .clip_rounded(0.0)
+                .px(GUTTER)
+                .pt(46.0)
+                .gap(CARD_GAP)
+                .a11y_hidden()
+                .children(ghosts),
+        )
+}
+
+fn nothing_here(p: Paint, home: &HomePayload, now_ms: i64) -> El {
+    let (title, copy) = if home.last_sync_epoch_ms <= 0 {
+        (
+            "No catalog yet",
+            "runefind hasn't finished a sync. Start one now, or check the server in Settings.",
+        )
+    } else {
+        (
+            "Nothing here yet",
+            "The last sync found nothing to watch. Add something to Jellyfin, then sync again.",
+        )
+    };
+    col()
+        .w_full()
+        .pt(80.0)
+        .items_center()
+        .child(
+            EmptyState::new("home-empty", &icons::ARCHIVE, title)
+                .description(copy)
+                .action(
+                    primary_cta("home-sync", "Sync now", None, p)
+                        .focusable(true)
+                        .focus_ring(2.0, 2.0, p.spec.accent)
+                        .on_press(|app: &mut App| app.send(DaemonReq::TriggerSync)),
+                )
+                .build(p),
+        )
+        .child(fresh_text(freshness(home, now_ms), p.muted()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hero_ring_follows_the_button_without_moving_the_rail() {
+        let mut app = App::new();
+        app.win_w = 760.;
+        app.win_h = 520.;
+        app.home = Some(HomePayload {
+            hero: Some(MediaItem {
+                id: "film".into(),
+                name: "A title that wraps over two lines ".repeat(3),
+                item_type: "Movie".into(),
+                runtime_secs: 5400.,
+                position_secs: 1200.,
+                ..Default::default()
+            }),
+            continue_watching: vec![],
+            next_up: vec![],
+            recently_added: vec![],
+            libraries: vec![],
+            queue: vec![],
+            last_sync_epoch_ms: 0,
+            offline_mode: false,
+        });
+        let mut rt = rune::Runtime::new(app, crate::view, (760., 520.), rune::Env::new(true, 1.));
+        let mut initial = None;
+        for key in ["hero-play", "hero-details", "hero-queue", "hero-dl"] {
+            for _ in 0..60 {
+                rt.frame(1. / 60.);
+            }
+            let elements = rt.elements();
+            let rect = |key: &str| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} not mounted"))
+                    .rect
+            };
+            let [x, y, w, h] = rect(key);
+            let [left, top, width, height] = rect("hero-action");
+            assert!(
+                left < x && top < y && left + width > x + w && top + height > y + h,
+                "ring misses {key}"
+            );
+            assert!(
+                left >= 0. && left + width <= 760. && top + height <= 520.,
+                "{key} outside window"
+            );
+            assert_eq!(*initial.get_or_insert(rect("hero-play")), rect("hero-play"));
+            rt.update(|app, _| {
+                app.move_selection(1, 0);
+            });
+        }
+    }
+
+    #[test]
+    fn sync_age_is_never_invented() {
+        let now = 1_000_000_000;
+        for (ago_ms, want) in [
+            (4_000, "synced 4s ago"),
+            (59_999, "synced 59s ago"),
+            (60_000, "synced 1m ago"),
+            (7_200_000, "synced 2h ago"),
+            (172_800_000, "synced 2d ago"),
+            (-5_000, "synced 0s ago"),
+        ] {
+            assert_eq!(age_label(now - ago_ms, now), want);
+        }
+        assert_eq!(age_label(0, now), "never synced");
+    }
+
+    #[test]
+    fn queue_cards_keep_a_gutter_on_both_sides() {
+        let (view, max) = (900.0, 820.0);
+        assert_eq!(queue_offset(0, 500.0, view, max), 0.0);
+        assert_eq!(queue_offset(1, 0.0, view, max), 0.0);
+        assert_eq!(queue_offset(3, 0.0, view, max), 260.0);
+        assert_eq!(queue_offset(5, 0.0, view, max), 820.0);
+        assert_eq!(queue_offset(1, 820.0, view, max), 280.0);
+        assert_eq!(queue_offset(5, 0.0, 4000.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn progress_follows_the_player_only_for_its_own_title() {
+        let mut app = App::new();
+        let item = MediaItem {
+            id: "kfh".into(),
+            runtime_secs: 5966.0,
+            position_secs: 1214.0,
+            ..MediaItem::default()
+        };
+        app.playback.active = true;
+        app.playback.item_id = Some("other".into());
+        app.playback.position_secs = 3000.0;
+        app.playback.duration_secs = 6000.0;
+        app.playback.speed = 1.5;
+        let idle = Progress::of(&app, &item);
+        assert!(idle.resumable && idle.playing.is_none());
+        assert_eq!(idle.wall_secs_left(), 4752.0);
+        app.playback.item_id = Some("kfh".into());
+        assert_eq!(Progress::of(&app, &item).wall_secs_left(), 2000.0);
+    }
 }

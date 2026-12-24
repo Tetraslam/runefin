@@ -1,7 +1,7 @@
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{El, Tx, col, row, spacer, text};
 use rune_ui::{
-    Button, ButtonSize, Density, FactRow, Paint, Segmented, SettingsRow, SettingsSection,
-    StatusPill, Tone, icons, page,
+    Button, ConfirmButton, Density, FactRow, Paint, Segmented, SettingsRow, SettingsSection,
+    StatusPill, Tone, icons, page, settings::scroll_body,
 };
 
 use runefin_core::config::AudioDefaultPolicy;
@@ -12,10 +12,15 @@ use crate::theme::{ghost_action, serif};
 
 const SEG_W: f32 = 128.0;
 
+fn save(app: &App) {
+    app.send(DaemonReq::SaveConfig(app.config.clone()));
+}
+
 pub fn view(s: &App, p: Paint) -> El {
     col()
         .w_full()
         .h_full()
+        .min_h(0.)
         .child(
             row()
                 .w_full()
@@ -30,23 +35,22 @@ pub fn view(s: &App, p: Paint) -> El {
                 ),
         )
         .child(p.divider())
-        .child(
-            col()
-                .w_full()
-                .grow(1.)
-                .min_h(0.)
-                .scroll(ScrollSpec::default())
-                .child(col().w_full().px(28.).py(20.).child(page(
-                    p,
-                    "settings",
-                    [
-                        appearance_sec(s, p),
-                        playback_sec(s, p),
-                        subtitles_decider_sec(s, p),
-                        ecosystem_sec(s, p),
-                    ],
-                ))),
-        )
+        // Bounded by the pane, so the sections scroll and the footer stays put.
+        .child(scroll_body(
+            p,
+            "settings-scroll",
+            page(
+                p,
+                "settings",
+                [
+                    appearance_sec(s, p),
+                    playback_sec(s, p),
+                    subtitles_decider_sec(s, p),
+                    connections_sec(s, p),
+                    mal_sec(s, p),
+                ],
+            ),
+        ))
 }
 
 fn appearance_sec(s: &App, p: Paint) -> El {
@@ -59,7 +63,6 @@ fn appearance_sec(s: &App, p: Paint) -> El {
                 .control(
                     Button::new("Switch theme (Ctrl+K)")
                         .key("set-switch-theme")
-                        .size(ButtonSize::Small)
                         .on_press(|app: &mut App, tx: &mut Tx| {
                             app.palette.open();
                             tx.instant();
@@ -78,7 +81,7 @@ fn appearance_sec(s: &App, p: Paint) -> El {
                         .on_pick(|app: &mut App, idx, tx| {
                             app.dark = idx == 1;
                             app.config.dark_mode = app.dark;
-                            app.send(DaemonReq::SaveConfig(app.config.clone()));
+                            save(app);
                             tx.instant();
                         })
                         .build(p),
@@ -87,6 +90,7 @@ fn appearance_sec(s: &App, p: Paint) -> El {
         )
         .row(
             SettingsRow::new("set-density", "Density")
+                .description("Row height and spacing, until Runefin closes.")
                 .control(
                     Segmented::new(
                         "set-density-seg",
@@ -114,16 +118,30 @@ fn playback_sec(s: &App, p: Paint) -> El {
         AudioDefaultPolicy::PinnedDevice => 2,
     };
 
-    SettingsSection::new("set-playback", "Playback & Performance")
+    let saved = pb.audio_device.as_deref().filter(|d| !d.is_empty());
+    let device = match (pb.audio_policy, saved) {
+        (AudioDefaultPolicy::SystemDefault, _) => {
+            "Switches the output now. The next title returns to the system output.".to_owned()
+        }
+        (_, None | Some("auto")) => "None chosen, so titles start on the system output.".to_owned(),
+        (_, Some(d)) => format!("Titles start on {d}."),
+    };
+
+    SettingsSection::new("set-playback", "Playback")
         .row(
-            SettingsRow::new("set-audio-pol", "Audio output on play")
+            SettingsRow::new("set-audio-pol", "Audio output when a title starts")
+                // The player reads the policy once, when it is created.
                 .description(match pb.audio_policy {
-                    AudioDefaultPolicy::SystemDefault => "Follow the current PipeWire output.",
+                    AudioDefaultPolicy::SystemDefault => {
+                        "The system output. A switch while watching lasts for that title. \
+                         Policy changes apply after a restart."
+                    }
                     AudioDefaultPolicy::RememberLastManual => {
-                        "Reuse the last output you chose in the player."
+                        "The output you last chose. Policy changes apply after a restart."
                     }
                     AudioDefaultPolicy::PinnedDevice => {
-                        "Start each title on the device selected below."
+                        "The device below, until you choose another in the player. \
+                         Policy changes apply after a restart."
                     }
                 })
                 .control(
@@ -140,7 +158,7 @@ fn playback_sec(s: &App, p: Paint) -> El {
                             2 => AudioDefaultPolicy::PinnedDevice,
                             _ => AudioDefaultPolicy::SystemDefault,
                         };
-                        app.send(DaemonReq::SaveConfig(app.config.clone()));
+                        save(app);
                     })
                     .build(p),
                 )
@@ -148,15 +166,10 @@ fn playback_sec(s: &App, p: Paint) -> El {
         )
         .row(
             SettingsRow::new("set-audio-dev", "Audio output device")
-                .description(
-                    pb.audio_device
-                        .clone()
-                        .unwrap_or_else(|| "auto (PipeWire default)".into()),
-                )
+                .description(device)
                 .control(
                     Button::new("Choose device")
                         .key("set-choose-audio")
-                        .size(ButtonSize::Small)
                         .on_press(|app: &mut App| app.dialog = Some(Dialog::AudioOutput))
                         .build(p),
                 )
@@ -164,19 +177,19 @@ fn playback_sec(s: &App, p: Paint) -> El {
         )
         .row(
             SettingsRow::new("set-buf-pause", "Keep buffering while paused")
-                .description("Keep filling the memory cache for a quicker resume.")
+                .description("Fill the memory cache for a quicker resume. Applies after a restart.")
                 .switch(pb.buffer_on_pause, |app: &mut App, on| {
                     app.config.playback.buffer_on_pause = on;
-                    app.send(DaemonReq::SaveConfig(app.config.clone()));
+                    save(app);
                 })
                 .build(p),
         )
         .row(
             SettingsRow::new("set-10bit", "Prefer 10-bit DMA-BUF")
-                .description("Use zero-copy ABGR2101010 output for 10-bit HEVC and HDR.")
+                .description("Zero-copy 10-bit frames when supported. Applies after a restart.")
                 .switch(pb.prefer_10bit, |app: &mut App, on| {
                     app.config.playback.prefer_10bit = on;
-                    app.send(DaemonReq::SaveConfig(app.config.clone()));
+                    save(app);
                 })
                 .build(p),
         )
@@ -185,16 +198,16 @@ fn playback_sec(s: &App, p: Paint) -> El {
                 .description("Uses Jellyfin MediaSegments and MKV OP/Opening chapters.")
                 .switch(pb.auto_skip_intro, |app: &mut App, on| {
                     app.config.playback.auto_skip_intro = on;
-                    app.send(DaemonReq::SaveConfig(app.config.clone()));
+                    save(app);
                 })
                 .build(p),
         )
         .row(
-            SettingsRow::new("set-sponsorblock", "SponsorBlock for YouTube (Pinchflat)")
-                .description("Automatically skips sponsors and promos on archived YouTube videos.")
+            SettingsRow::new("set-sponsorblock", "Skip YouTube sponsors")
+                .description("Uses SponsorBlock on archived YouTube videos.")
                 .switch(pb.sponsorblock_enabled, |app: &mut App, on| {
                     app.config.playback.sponsorblock_enabled = on;
-                    app.send(DaemonReq::SaveConfig(app.config.clone()));
+                    save(app);
                 })
                 .build(p),
         )
@@ -221,27 +234,25 @@ fn subtitles_decider_sec(s: &App, p: Paint) -> El {
             "Add an OpenRouter key to ~/.config/runefin/decider.json to enable automatic selection.",
         )
     };
-    SettingsSection::new("set-brain", "Track Brain & Subtitles")
+    SettingsSection::new("set-brain", "Tracks & subtitles")
         .row(
-            SettingsRow::new("set-decider", "pplx-decider automatic track selection")
+            SettingsRow::new("set-decider", "Automatic track selection")
                 .tag(StatusPill::new(status).tone(tone).build(p))
                 .description(detail)
                 .switch(s.config.decider.enabled, |app: &mut App, on| {
                     app.config.decider.enabled = on;
-                    app.send(DaemonReq::SaveConfig(app.config.clone()));
+                    save(app);
                 })
                 .build(p),
         )
         .row(
-            SettingsRow::new("set-ass", "Preserve ASS/SSA anime typesetting")
-                .description(
-                    "Never overrides styled ASS subtitles; normalizes only plain SRT/VTT tracks.",
-                )
+            SettingsRow::new("set-ass", "Keep ASS/SSA typesetting")
+                .description("Leave styled subtitles as authored. Applies after a restart.")
                 .switch(
                     s.config.playback.subtitles.respect_ass_typesetting,
                     |app: &mut App, on| {
                         app.config.playback.subtitles.respect_ass_typesetting = on;
-                        app.send(DaemonReq::SaveConfig(app.config.clone()));
+                        save(app);
                     },
                 )
                 .build(p),
@@ -249,8 +260,8 @@ fn subtitles_decider_sec(s: &App, p: Paint) -> El {
         .build(p)
 }
 
-fn ecosystem_sec(s: &App, p: Paint) -> El {
-    SettingsSection::new("set-eco", "Tetrapod & Ecosystem")
+fn connections_sec(s: &App, p: Paint) -> El {
+    SettingsSection::new("set-eco", "Connections")
         .row(FactRow::new("set-jf-url", "Jellyfin server", &s.config.jellyfin_url).build(p))
         .row(FactRow::new("set-jf-user", "User", &s.config.jellyfin_user).build(p))
         .row(
@@ -261,32 +272,191 @@ fn ecosystem_sec(s: &App, p: Paint) -> El {
             )
             .build(p),
         )
+        .build(p)
+}
+
+/// Only a confirmed apply sends `apply: true` together with `dry_run: false`.
+fn mal_sec(s: &App, p: Paint) -> El {
+    let Some(dir) = s.config.ecosystem.mal_sync_dir.as_ref() else {
+        return SettingsSection::new("set-mal", "MyAnimeList")
+            .row(
+                SettingsRow::new("set-mal-missing", "mal-sync is not set up")
+                    .description("Set ecosystem.mal_sync_dir in Runefin's config.json.")
+                    .build(p),
+            )
+            .build(p);
+    };
+    let confirm = s.admin_forms.mal_confirm;
+
+    SettingsSection::new("set-mal", "MyAnimeList")
         .row(
-            SettingsRow::new("set-mal", "MyAnimeList sync (mal-sync)")
-                .description("Fetch Jellyfin history, then preview the changes without updating MyAnimeList.")
+            SettingsRow::new("set-mal-fetch-row", "Fetch watch history")
+                .description(format!(
+                    "Update review.json in {} from Jellyfin.",
+                    dir.display()
+                ))
                 .control(
-                    row()
-                        .gap(8.0)
-                        .child(
-                            Button::new("Fetch review")
-                                .key("set-mal-fetch")
-                                .size(ButtonSize::Small)
-                                .on_press(|app: &mut App| {
-                                    app.send(DaemonReq::MalSync { apply: false, dry_run: false })
-                                })
-                                .build(p),
-                        )
-                        .child(
-                            Button::new("Dry run")
-                                .key("set-mal-apply")
-                                .size(ButtonSize::Small)
-                                .on_press(|app: &mut App| {
-                                    app.send(DaemonReq::MalSync { apply: true, dry_run: true })
-                                })
-                                .build(p),
-                        ),
+                    Button::new("Fetch")
+                        .key("set-mal-fetch")
+                        .on_press(|app: &mut App| {
+                            app.send(DaemonReq::MalSync {
+                                apply: false,
+                                dry_run: false,
+                            });
+                        })
+                        .build(p),
+                )
+                .build(p),
+        )
+        .row(
+            SettingsRow::new("set-mal-preview-row", "Preview changes")
+                .description("Dry run of review.json. Nothing is written to MyAnimeList.")
+                .control(
+                    Button::new("Preview")
+                        .key("set-mal-preview")
+                        .on_press(|app: &mut App| {
+                            app.send(DaemonReq::MalSync {
+                                apply: true,
+                                dry_run: true,
+                            });
+                        })
+                        .build(p),
+                )
+                .build(p),
+        )
+        .row(
+            SettingsRow::new("set-mal-apply-row", "Apply to MyAnimeList")
+                .description("Writes review.json as it is now to your account. Preview it first.")
+                .control(
+                    ConfirmButton::new("set-mal-apply", "Apply", confirm, |app: &mut App| {
+                        &mut app.admin_forms.mal_confirm
+                    })
+                    .confirm_label("Write to MyAnimeList?")
+                    .on_confirm(|app: &mut App, _| {
+                        app.send(DaemonReq::MalSync {
+                            apply: true,
+                            dry_run: false,
+                        });
+                    })
+                    .build(p),
                 )
                 .build(p),
         )
         .build(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::DaemonBridge;
+    use crate::state::Route;
+    use rune::{AppSpec, Env, Key, KeyEvent, Mods, Runtime};
+    use std::sync::mpsc::{self, Receiver};
+
+    /// The settings page in a real window, wired to a channel instead of a daemon.
+    fn window() -> (Runtime<App>, Receiver<DaemonReq>) {
+        let size = (800.0, 600.0);
+        let spec = AppSpec {
+            fonts: rune_ui::fonts::FONTS,
+            families: rune_ui::fonts::FAMILIES,
+            on_key: Some(crate::on_key),
+            ..AppSpec::new("runefin-settings-test", size, App::new, crate::view)
+        };
+        let mut rt = rune::App::new(spec).headless_runtime(size, Env::new(true, 1.0));
+        let (tx, sent) = mpsc::channel();
+        rt.state.bridge = Some(DaemonBridge {
+            tx,
+            rx: mpsc::channel().1,
+            base_url: String::new(),
+        });
+        rt.state.config.ecosystem.mal_sync_dir = Some("/nonexistent/mal-sync".into());
+        rt.state.route = Route::Settings;
+        settle(&mut rt);
+        (rt, sent)
+    }
+
+    fn settle(rt: &mut Runtime<App>) {
+        rt.update(|_, _| {});
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn enter(rt: &mut Runtime<App>, target: &'static str) {
+        rt.update(|_, tx| tx.focus(target, true));
+        settle(rt);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        settle(rt);
+    }
+
+    fn mal(sent: &Receiver<DaemonReq>) -> Vec<(bool, bool)> {
+        sent.try_iter()
+            .filter_map(|r| match r {
+                DaemonReq::MalSync { apply, dry_run } => Some((apply, dry_run)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn settings_viewport_reaches_the_footer_and_scrolls_to_apply() {
+        for dark in [false, true] {
+            for size in [(800., 600.), (1920., 1080.)] {
+                let mut app = App::new();
+                app.dark = dark;
+                app.theme = crate::theme::RunefinTheme::ScreeningRoom;
+                app.config.ecosystem.mal_sync_dir = Some("/nonexistent/mal-sync".into());
+                app.route = Route::Settings;
+                let mut rt = Runtime::new(app, crate::view, size, Env::new(dark, 1.));
+                settle(&mut rt);
+                let rect = |rt: &Runtime<App>, key: &str| {
+                    rt.elements()
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("{key} not mounted"))
+                        .rect
+                };
+                let [_, top, _, height] = rect(&rt, "settings-scroll");
+                let bottom = top + height;
+                assert!(height > size.1 - 180. && bottom <= size.1);
+                for key in ["set-switch-theme", "set-mal-apply"] {
+                    if key == "set-mal-apply" {
+                        rt.update(|_, tx| tx.scroll_into_view("set-mal-apply"));
+                        for _ in 0..90 {
+                            rt.frame(1. / 60.);
+                        }
+                    }
+                    let [x, y, w, h] = rect(&rt, key);
+                    assert!(w > 0. && h > 0. && x + w <= size.0);
+                    assert!(y >= top && y + h <= bottom, "{key} outside {top}..{bottom}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mal_fetch_and_preview_never_write() {
+        let (mut rt, sent) = window();
+        enter(&mut rt, "set-mal-fetch");
+        assert_eq!(mal(&sent), [(false, false)]);
+        enter(&mut rt, "set-mal-preview");
+        assert_eq!(mal(&sent), [(true, true)]);
+    }
+
+    #[test]
+    fn mal_apply_writes_only_on_the_second_press() {
+        let (mut rt, sent) = window();
+        enter(&mut rt, "set-mal-apply");
+        assert!(mal(&sent).is_empty(), "the first press only arms");
+        // Leaving the button withdraws the question.
+        enter(&mut rt, "set-mal-preview");
+        assert_eq!(mal(&sent), [(true, true)]);
+        enter(&mut rt, "set-mal-apply");
+        assert!(mal(&sent).is_empty(), "armed afresh");
+        enter(&mut rt, "set-mal-apply");
+        assert_eq!(mal(&sent), [(true, false)]);
+    }
 }

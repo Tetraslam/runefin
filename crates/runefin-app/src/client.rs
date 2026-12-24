@@ -142,6 +142,11 @@ pub enum DaemonReq {
         user_id: String,
         password: String,
     },
+    AdminSessionStop(String),
+    AdminSessionMessage {
+        session_id: String,
+        text: String,
+    },
     AdminApiKeyCreate(String),
     AdminApiKeyRevoke(String),
     AdminLogRead(String),
@@ -1114,6 +1119,7 @@ async fn handle_req(
                 )
                 .await,
             );
+            send_overview().await;
         }
         DaemonReq::AdminTaskStop(id) => {
             let req = http.post(format!(
@@ -1128,6 +1134,7 @@ async fn handle_req(
                 )
                 .await,
             );
+            send_overview().await;
         }
         DaemonReq::AdminUserCreate { name, password } => {
             let req = http
@@ -1182,6 +1189,29 @@ async fn handle_req(
                 Err(e) => failed("password reset failed", e),
             });
         }
+        DaemonReq::AdminSessionStop(session_id) => {
+            let req = http
+                .post(format!(
+                    "{base}/cast/{}/playstate",
+                    urlencoding::encode(&session_id)
+                ))
+                .json(&json!({ "command": "Stop" }));
+            send(act(req, "playback stopped", "failed to stop playback").await);
+            if let Ok(list) =
+                fetch::<Vec<RemoteSession>>(http.get(format!("{base}/sessions"))).await
+            {
+                send(DaemonResp::Sessions(list));
+            }
+        }
+        DaemonReq::AdminSessionMessage { session_id, text } => {
+            let req = http
+                .post(format!(
+                    "{base}/cast/{}/message",
+                    urlencoding::encode(&session_id)
+                ))
+                .json(&json!({ "header": "Message from the server admin", "text": text }));
+            send(act(req, "message sent", "failed to send message").await);
+        }
         DaemonReq::AdminApiKeyCreate(app_name) => {
             let req = http
                 .post(format!("{base}/admin/api-keys"))
@@ -1206,13 +1236,12 @@ async fn handle_req(
         }
         DaemonReq::AdminLogRead(name) => {
             let url = format!("{base}/admin/logs/{}?tail=180", urlencoding::encode(&name));
-            if let Ok(r) = http.get(&url).send().await
-                && let Ok(v) = r.json::<Value>().await
-            {
-                send(DaemonResp::AdminLogContent {
+            match fetch::<Value>(http.get(&url)).await {
+                Ok(v) => send(DaemonResp::AdminLogContent {
                     name,
                     content: v["content"].as_str().unwrap_or("").to_string(),
-                });
+                }),
+                Err(e) => send(failed(format!("could not read log '{name}'"), e)),
             }
         }
         DaemonReq::AdminIdentifySearch {

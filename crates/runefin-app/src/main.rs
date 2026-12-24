@@ -910,7 +910,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         player
     } else {
         let content = match &s.route {
-            Route::Home => views::home::view(s, p),
+            Route::Home => {
+                if let Some(at) = views::home::next_label_change(s, cx.unix_ms()) {
+                    cx.wake_at_unix(at);
+                }
+                views::home::view(s, p)
+            }
             Route::Library(id) => views::library::view_library(s, p, id),
             Route::Detail(_) => views::detail::view(s, p),
             Route::Person(name) => {
@@ -942,17 +947,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .child(p.divider())
             .child(footer_hints(s, p));
 
-        let is_settings = s.route == Route::Settings;
         let shell = AppShell::new("Runefin", body)
-            .fill_body(!is_settings)
+            .fill_body(true)
             .style(s.theme.shell())
             .sidebar_toggle(false)
-            .sidebar_top(12.0);
-        let shell = if is_settings {
-            shell.header(true)
-        } else {
-            shell.header_idiomatic()
-        };
+            .sidebar_top(12.0)
+            .header_idiomatic();
 
         shell
             .head(sidebar_head(s, p))

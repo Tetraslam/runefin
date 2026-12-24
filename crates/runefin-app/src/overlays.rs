@@ -1,54 +1,118 @@
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{El, ScrollSpec, Spring, TextEdit, Tx, TxHandler, col, el, row, spacer, text};
 use rune_ui::{
-    Button, ButtonSize, ButtonTone, ListRow, ModalPanel, ModalSheet, ModalWidth, Paint, TextField,
-    modal::ScrimBounds,
+    Button, ButtonSize, ButtonTone, ListRow, MODAL, ModalPanel, ModalWidth, Paint, TextField,
+    field_error, modal, motion,
 };
 
+use runefin_core::TrackMap;
+use runefin_core::models::{MediaItem, MediaStream, MpvTrack, PlaybackSnapshot};
 use runefin_player::PlayerCmd;
 
 use crate::client::DaemonReq;
 use crate::state::{App, Dialog};
-use crate::theme::{keycap, num, sans};
+use crate::theme::{SHEET_RADIUS, floating_sheet, keycap, num, sans};
+
+const SHORTCUTS_WIDTH: f32 = 712.0;
 
 pub fn mount(s: &App, p: Paint, layer: &mut Vec<El>) {
     let Some(ref dialog) = s.dialog else { return };
-    let (panel, focus_return) = match dialog {
-        Dialog::CreateUser => (create_user_panel(s, p), "admin-new-user"),
-        Dialog::CreateApiKey => (create_api_key_panel(s, p), "admin-new-key"),
-        Dialog::Identify { item_id, .. } => (identify_panel(s, p, item_id.clone()), "det-identify"),
-        Dialog::AudioOutput => (
-            audio_output_panel(s, p),
-            if matches!(s.route, crate::state::Route::Settings) {
-                "set-choose-audio"
-            } else {
-                "hud-audio-out"
-            },
+    let (panel, width) = match dialog {
+        Dialog::CreateUser => (create_user_panel(s, p), ModalWidth::Narrow.px()),
+        Dialog::CreateApiKey => (create_api_key_panel(s, p), ModalWidth::Narrow.px()),
+        Dialog::Identify { item_id, .. } => (
+            identify_panel(s, p, item_id.clone()),
+            ModalWidth::Medium.px(),
         ),
-        Dialog::TrackPicker => (track_picker_panel(s, p), "hud-tracks"),
-        Dialog::Shortcuts => (
-            shortcuts_panel(p),
-            if matches!(s.route, crate::state::Route::Settings) {
-                "settings-shortcuts"
-            } else {
-                "nav-home"
-            },
-        ),
+        Dialog::AudioOutput => (audio_output_panel(s, p), ModalWidth::Medium.px()),
+        Dialog::TrackPicker => (track_picker_panel(s, p), ModalWidth::Medium.px()),
+        Dialog::Shortcuts => (shortcuts_panel(s, p), SHORTCUTS_WIDTH),
     };
+    mount_sheet(p, panel, width, layer);
+}
 
-    ModalSheet::new("runefin-dialog", panel)
-        .bounds(ScrimBounds::Window)
-        .on_close(close_dialog)
-        .shell(s.theme.shell())
-        .sidebar(&s.sidebar)
-        .focus_return(focus_return)
-        .mount(p, layer);
+/// Mounts `panel` over a scrim on two layers: an unclipped box that casts the shadow and carries
+/// the rim, and inside it a rounded clip for the content.
+///
+/// There is no `focus_return`: Rune hands focus back to whatever had it, which is right however
+/// the sheet was opened.
+fn mount_sheet(p: Paint, panel: El, width: f32, layer: &mut Vec<El>) {
+    let cover = |e: El| e.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    layer.push(
+        cover(el().key("runefin-dialog-scrim"))
+            .role("none")
+            .fill(modal::scrim(p))
+            .transition(motion::modal_scrim(p))
+            .a11y_hidden(),
+    );
+
+    let panel = panel
+        .max_w(width)
+        .radius(0.0)
+        .fill(p.spec.bg_panel)
+        .shrink()
+        .min_h(0.0)
+        .modal_handler(
+            true,
+            TxHandler::new(|app: &mut App, _: &mut Tx| close_dialog(app)),
+        );
+    // `theme::clipped_content` grows, which has no height to grow into in a content-sized sheet.
+    let clipped = col()
+        .key("runefin-dialog-clip")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .clip_rounded(SHEET_RADIUS - p.hair)
+        .child(panel);
+    // The hairline of padding keeps the rim clear of the content's fill.
+    let carrier = floating_sheet(p)
+        .key("runefin-dialog-carrier")
+        .w_full()
+        .max_w(width)
+        .shrink()
+        .min_h(0.0)
+        .padding(p.hair)
+        .child(clipped);
+
+    let cut = motion::arrival(p) == motion::Arrival::Cut;
+    let sheet = cover(col().key("runefin-dialog-layer"))
+        .role("none")
+        .padding(MODAL.margin)
+        .center()
+        .transition(motion::modal_panel(p))
+        .motion(if p.reduced_motion || cut {
+            Spring::NONE
+        } else {
+            motion::FOLD
+        })
+        .child(carrier);
+    layer.push(if cut { sheet.instant_changes() } else { sheet });
 }
 
 fn close_dialog(app: &mut App) {
-    if matches!(app.dialog, Some(Dialog::CreateUser)) {
-        app.admin_forms.new_user_password = rune::TextEdit::new("").secure();
+    match app.dialog.take() {
+        Some(Dialog::CreateUser) => {
+            app.admin_forms.new_user_password = TextEdit::new("").secure();
+        }
+        // The next title must not inherit this one's year or matches.
+        Some(Dialog::Identify { .. }) => {
+            app.admin_forms.identify_year = TextEdit::new("");
+            app.admin_forms.identify_results.clear();
+        }
+        _ => {}
     }
-    app.dialog = None;
+}
+
+/// Makes a pressable list row a tab stop.
+fn choice(row: El, label: String, selected: bool, p: Paint) -> El {
+    row.role("button")
+        .label(if selected {
+            format!("{label}, selected")
+        } else {
+            label
+        })
+        .focusable(true)
+        .keyboard_focus_only()
+        .focus_ring(2.0, -2.0, p.spec.accent)
 }
 
 fn cancel_btn(p: Paint) -> El {
@@ -58,21 +122,36 @@ fn cancel_btn(p: Paint) -> El {
         .build(p)
 }
 
-fn submit_user(app: &mut App) {
-    let f = &mut app.admin_forms;
-    let name = f.new_user_name.text.clone();
+fn user_name_error(app: &App) -> Option<&'static str> {
+    let name = &app.admin_forms.new_user_name.text;
     if name.trim().is_empty() {
-        f.new_user_error = Some("Username is required.".into());
-        return;
+        return Some("Username is required.");
     }
     if name.chars().any(char::is_whitespace) {
-        f.new_user_error = Some("Use a username without spaces.".into());
+        return Some("Use a username without spaces.");
+    }
+    let taken = app
+        .admin
+        .iter()
+        .flat_map(|a| &a.users)
+        .any(|u| u.name.to_lowercase() == name.to_lowercase());
+    taken.then_some("That username is already taken.")
+}
+
+fn submit_user(app: &mut App, tx: &mut Tx) {
+    if app.dialog != Some(Dialog::CreateUser) {
         return;
     }
-    let mut password_edit = std::mem::take(&mut f.new_user_password);
-    let password = std::mem::take(&mut password_edit.text);
+    if let Some(error) = user_name_error(app) {
+        app.admin_forms.new_user_error = Some(error.into());
+        tx.focus("new-user-name-input", true);
+        return;
+    }
+    let f = &mut app.admin_forms;
     f.new_user_error = None;
-    app.dialog = None;
+    let name = f.new_user_name.text.clone();
+    let password = std::mem::take(&mut f.new_user_password.text);
+    close_dialog(app);
     app.send(DaemonReq::AdminUserCreate { name, password });
 }
 
@@ -84,12 +163,12 @@ fn create_user_panel(s: &App, p: Paint) -> El {
         .gap(12.0)
         .child(
             TextField::new("new-user-name", &f.new_user_name, |app: &mut App| {
-                app.admin_forms.new_user_error = None;
                 &mut app.admin_forms.new_user_name
             })
             .label("Username")
             .placeholder("e.g. william")
-            .error(f.new_user_error.as_deref())
+            .on_submit(submit_user)
+            .error(f.new_user_error.as_ref().and_then(|_| user_name_error(s)))
             .build(p),
         )
         .child(
@@ -98,7 +177,7 @@ fn create_user_panel(s: &App, p: Paint) -> El {
             })
             .label("Password")
             .placeholder("optional initial password")
-            .on_submit(|app, _| submit_user(app))
+            .on_submit(submit_user)
             .build(p),
         );
 
@@ -119,14 +198,18 @@ fn create_user_panel(s: &App, p: Paint) -> El {
     .build(p)
 }
 
-fn submit_key(app: &mut App) {
+fn submit_key(app: &mut App, tx: &mut Tx) {
+    if app.dialog != Some(Dialog::CreateApiKey) {
+        return;
+    }
     let name = app.admin_forms.new_key_app.text.trim().to_owned();
     if name.is_empty() {
         app.admin_forms.new_key_error = Some("Application name is required.".into());
+        tx.focus("new-key-app-input", true);
         return;
     }
     app.admin_forms.new_key_error = None;
-    app.dialog = None;
+    close_dialog(app);
     app.send(DaemonReq::AdminApiKeyCreate(name));
 }
 
@@ -134,13 +217,16 @@ fn create_api_key_panel(s: &App, p: Paint) -> El {
     let f = &s.admin_forms;
     let body = col().w_full().px(p.m.row_px).gap(10.0).child(
         TextField::new("new-key-app", &f.new_key_app, |app: &mut App| {
-            app.admin_forms.new_key_error = None;
             &mut app.admin_forms.new_key_app
         })
         .label("Application name")
         .placeholder("e.g. kestrel-bot")
-        .on_submit(|app, _| submit_key(app))
-        .error(f.new_key_error.as_deref())
+        .on_submit(submit_key)
+        .error(
+            f.new_key_error
+                .as_deref()
+                .filter(|_| f.new_key_app.text.trim().is_empty()),
+        )
         .build(p),
     );
 
@@ -160,6 +246,45 @@ fn create_api_key_panel(s: &App, p: Paint) -> El {
 // One identify dialog per UI thread. Drop pending work when its sheet closes.
 thread_local! {
     static SEARCH: std::cell::RefCell<Option<rune::Latest<()>>> = const { std::cell::RefCell::new(None) };
+    /// Enter or Search was pressed since the last edit, so unfinished input is now an error.
+    static SUBMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+const NAME_ERROR: &str = "Enter a title to search for.";
+const YEAR_ERROR: &str = "Use a four-digit year, or leave it blank.";
+
+/// The optional year, or `Err` if the text is not one.
+fn parse_year(text: &str) -> Result<Option<i32>, ()> {
+    match text.trim() {
+        "" => Ok(None),
+        t if t.len() == 4 => match t.parse() {
+            Ok(n @ 1000..=9999) => Ok(Some(n)),
+            _ => Err(()),
+        },
+        _ => Err(()),
+    }
+}
+
+/// What to say under the search fields. A year still being typed is not wrong yet.
+fn identify_error(name: &str, year: &str, submitted: bool) -> Option<&'static str> {
+    if submitted && name.trim().is_empty() {
+        return Some(NAME_ERROR);
+    }
+    let year = year.trim();
+    let unfinished = year.len() < 4 && year.bytes().all(|b| b.is_ascii_digit());
+    (parse_year(year).is_err() && (submitted || !unfinished)).then_some(YEAR_ERROR)
+}
+
+/// Enter or the Search button: searches now, or says what is wrong and keeps the text.
+fn submit_search(app: &mut App, tx: &mut Tx) {
+    SUBMITTED.set(true);
+    let f = &app.admin_forms;
+    if f.identify_query.text.trim().is_empty() {
+        tx.focus("id-search-q", true);
+    } else if parse_year(&f.identify_year.text).is_err() {
+        tx.focus("id-search-yr", true);
+    }
+    search_match(app, true);
 }
 
 fn search_match(app: &mut App, immediate: bool) {
@@ -174,15 +299,10 @@ fn search_match(app: &mut App, immediate: bool) {
     let f = &mut app.admin_forms;
     f.identify_results.clear();
     let name = f.identify_query.text.trim().to_owned();
-    let year = f.identify_year.text.trim();
     if name.is_empty() || (!immediate && name.chars().count() < 2) {
         return;
     }
-    let year = if year.is_empty() {
-        None
-    } else if let Ok(n @ 1000..=9999) = year.parse::<i32>() {
-        Some(n)
-    } else {
+    let Ok(year) = parse_year(&f.identify_year.text) else {
         return;
     };
     let request = DaemonReq::AdminIdentifySearch {
@@ -209,8 +329,8 @@ fn identify_field(
     p: Paint,
     key: &'static str,
     hint: &'static str,
-    value: &rune::TextEdit,
-    access: fn(&mut App) -> &mut rune::TextEdit,
+    value: &TextEdit,
+    access: fn(&mut App) -> &mut TextEdit,
 ) -> El {
     let input = rune::text_input(value, p.row_title())
         .key(key)
@@ -221,8 +341,11 @@ fn identify_field(
         .min_w(0.)
         .grow(1.)
         .on_edit(access)
-        .on_input_change(|app: &mut App, _| search_match(app, false))
-        .on_submit(|app: &mut App, _| search_match(app, true));
+        .on_input_change(|app: &mut App, _| {
+            SUBMITTED.set(false);
+            search_match(app, false);
+        })
+        .on_submit(submit_search);
     rune_ui::surface::control_field(
         row()
             .w_full()
@@ -243,16 +366,19 @@ fn identify_panel(s: &App, p: Paint, item_id: String) -> El {
         .center_y()
         .gap(8.)
         .key("id-search-form")
-        .on_mount(|app: &mut App, _| search_match(app, true))
+        .on_mount(|app: &mut App, _| {
+            SUBMITTED.set(false);
+            search_match(app, true);
+        })
         .on_unmount(|_: &mut App, _| SEARCH.with_borrow_mut(|pending| *pending = None))
-        .child(rune::el().grow(1.).min_w(0.).child(identify_field(
+        .child(el().grow(1.).min_w(0.).child(identify_field(
             p,
             "id-search-q",
             "Title on TMDb / OMDb",
             &f.identify_query,
             |app| &mut app.admin_forms.identify_query,
         )))
-        .child(rune::el().w(88.).child(identify_field(
+        .child(el().w(88.).child(identify_field(
             p,
             "id-search-yr",
             "Year",
@@ -263,15 +389,34 @@ fn identify_panel(s: &App, p: Paint, item_id: String) -> El {
             Button::new("Search")
                 .key("id-search-go")
                 .tone(ButtonTone::Primary)
-                .on_press(|app: &mut App| search_match(app, true))
+                .on_press(submit_search)
                 .build(p),
         );
+
+    let error = identify_error(
+        &f.identify_query.text,
+        &f.identify_year.text,
+        SUBMITTED.get(),
+    );
+    let form = col()
+        .w_full()
+        .child(search_row)
+        .child(field_error(p, "id-search-error", error));
 
     let mut results_col = col()
         .w_full()
         .gap(4.0)
         .max_h(320.0)
         .scroll(ScrollSpec::default());
+    // Replies carry no error or "none found", so this has to be true of every empty list.
+    if f.identify_results.is_empty() && error.is_none() {
+        results_col = results_col.child(
+            text("Matches appear here. If none do, try the original title or drop the year.")
+                .font(p.description())
+                .color(p.muted())
+                .wrap(),
+        );
+    }
     for (idx, res) in f.identify_results.iter().enumerate() {
         let apply_item = item_id.clone();
         let apply_res = res.clone();
@@ -285,10 +430,12 @@ fn identify_panel(s: &App, p: Paint, item_id: String) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    rune::el().grow(1.0).min_w(0.0).child(
+                    el().grow(1.0).min_w(0.0).child(
                         ListRow::new(format!("id-res-{idx}"), format!("{} ({yr})", res.name))
                             .secondary(res.overview.clone().unwrap_or_default())
+                            .lead_width(200.0)
                             .trailing(res.search_provider_name.clone())
+                            .trailing_width(84.0)
                             .build(p),
                     ),
                 )
@@ -298,7 +445,7 @@ fn identify_panel(s: &App, p: Paint, item_id: String) -> El {
                         .size(ButtonSize::Small)
                         .tone(ButtonTone::Primary)
                         .on_press(move |app: &mut App| {
-                            app.dialog = None;
+                            close_dialog(app);
                             app.send(DaemonReq::AdminIdentifyApply {
                                 item_id: apply_item.clone(),
                                 result: apply_res.clone(),
@@ -315,7 +462,7 @@ fn identify_panel(s: &App, p: Paint, item_id: String) -> El {
                 .w_full()
                 .px(p.m.row_px)
                 .gap(12.0)
-                .child(search_row)
+                .child(form)
                 .child(results_col),
         )
         .button(cancel_btn(p))
@@ -346,25 +493,21 @@ fn audio_output_panel(s: &App, p: Paint) -> El {
     for (idx, d) in devs.iter().enumerate() {
         let dev_name = d.name.clone();
         let active = current == d.name || (current.is_empty() && d.name == "auto");
-        list = list.child(
-            rune::el()
-                .w_full()
-                .on_press(move |app: &mut App, tx: &mut Tx| {
-                    if let Some(ref pl) = app.player {
-                        pl.send(PlayerCmd::SetAudioDevice(dev_name.clone()));
-                    }
-                    app.config.playback.audio_device = Some(dev_name.clone());
-                    app.send(DaemonReq::SaveConfig(app.config.clone()));
-                    app.dialog = None;
-                    app.toast("audio output switched", Some(dev_name.clone()), tx);
-                })
-                .child(
-                    ListRow::new(format!("adev-{idx}"), d.description.clone())
-                        .secondary(d.name.clone())
-                        .selected(active)
-                        .build(p),
-                ),
-        );
+        let row = ListRow::new(format!("adev-{idx}"), d.description.clone())
+            .lead_width(300.0)
+            .secondary(d.name.clone())
+            .selected(active)
+            .on_press(move |app: &mut App, tx: &mut Tx| {
+                if let Some(ref pl) = app.player {
+                    pl.send(PlayerCmd::SetAudioDevice(dev_name.clone()));
+                }
+                app.config.playback.audio_device = Some(dev_name.clone());
+                app.send(DaemonReq::SaveConfig(app.config.clone()));
+                close_dialog(app);
+                app.toast("audio output switched", Some(dev_name.clone()), tx);
+            })
+            .build(p);
+        list = list.child(choice(row, d.description.clone(), active, p));
     }
 
     ModalPanel::new("audio-dev-dlg", "Audio output device", ModalWidth::Medium)
@@ -373,152 +516,244 @@ fn audio_output_panel(s: &App, p: Paint) -> El {
         .build(p)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Audio,
+    Subtitle,
+    Second,
+}
+
+/// A track mpv has loaded, with the Jellyfin stream it is, if that is certain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrackChoice {
+    id: i32,
+    stream: Option<i32>,
+    title: String,
+    detail: String,
+}
+
+/// The Jellyfin stream behind a sidecar mpv attached. Snapshots omit its URL, so the title and
+/// language have to name exactly one stream and one track.
+fn sidecar_stream(streams: &[MediaStream], tracks: &[MpvTrack], track: &MpvTrack) -> Option<i32> {
+    let same = |s: &MediaStream, t: &MpvTrack| {
+        let title = s
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(&s.display_title);
+        s.is_external
+            && s.stream_type == "Subtitle"
+            && t.external
+            && t.kind == "sub"
+            && t.title.as_deref() == Some(title)
+            && (t.lang.is_none() || t.lang == s.language)
+    };
+    let mut hits = streams.iter().filter(|s| same(s, track));
+    let hit = hits.next()?;
+    let unique = hits.next().is_none() && tracks.iter().filter(|t| same(hit, t)).count() == 1;
+    unique.then_some(hit.index)
+}
+
+/// The live tracks of `kind`. IDs come from mpv alone: counting Jellyfin's streams picks the
+/// wrong track whenever a file has external subtitles.
+fn track_choices(item: &MediaItem, pb: &PlaybackSnapshot, kind: &str) -> Vec<TrackChoice> {
+    let map = TrackMap::resolve(&item.streams, &pb.tracks, &[]);
+    let (active, active_stream) = if kind == "audio" {
+        (pb.audio_index, pb.active_audio_jf_index)
+    } else {
+        (pb.subtitle_index, pb.active_sub_jf_index)
+    };
+    pb.tracks
+        .iter()
+        .filter(|t| t.kind == kind)
+        .map(|t| {
+            let stream = active_stream
+                .filter(|_| active == Some(t.id))
+                .or_else(|| map.jf_index(kind, t.id))
+                .or_else(|| sidecar_stream(&item.streams, &pb.tracks, t));
+            let known = stream.and_then(|i| item.streams.iter().find(|s| s.index == i));
+            let title = known
+                .map(|s| s.display_title.clone())
+                .into_iter()
+                .chain(t.title.clone())
+                .chain(t.lang.as_ref().map(|l| l.to_uppercase()))
+                .find(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| format!("Track {}", t.id));
+            let codec = t.codec.clone().or_else(|| known.map(|s| s.codec.clone()));
+            let channels = t.channels.or_else(|| known.and_then(|s| s.channels));
+            let mut detail: Vec<String> = codec
+                .filter(|c| !c.is_empty())
+                .map(|c| c.to_uppercase())
+                .into_iter()
+                .collect();
+            detail.extend(channels.map(|n| format!("{n}ch")));
+            if t.is_forced {
+                detail.push("forced".into());
+            }
+            if t.external {
+                detail.push("external".into());
+            }
+            TrackChoice {
+                id: t.id,
+                stream,
+                title,
+                detail: detail.join(" · "),
+            }
+        })
+        .collect()
+}
+
+/// Switches `slot` to `track` (`None` is Off) and remembers it for the series.
+fn choose_track(
+    app: &mut App,
+    item_id: &str,
+    slot: Slot,
+    track: Option<(i32, Option<i32>)>,
+    tx: &mut Tx,
+) {
+    // The next episode may have loaded under an open picker, with IDs of its own.
+    if app.playback.item_id.as_deref() != Some(item_id) {
+        return;
+    }
+    let id = track.map(|(id, _)| id);
+    if let Some(ref pl) = app.player {
+        pl.send(match slot {
+            Slot::Audio => PlayerCmd::SetAudioTrack(id),
+            Slot::Subtitle => PlayerCmd::SetSubTrack(id),
+            Slot::Second => PlayerCmd::SetSecondarySubTrack(id),
+        });
+    }
+    let stream = track.and_then(|(_, stream)| stream);
+    if track.is_some() && stream.is_none() {
+        app.toast(
+            "track switched for this playback",
+            Some("It matches no Jellyfin track, so it can't be remembered.".into()),
+            tx,
+        );
+        return;
+    }
+
+    // The save replaces all three slots, so carry over the other two.
+    let pb = &app.playback;
+    let (mut audio, mut sub, mut second) = match &app.active_decision {
+        Some(d) => (d.audio_index, d.subtitle_index, d.secondary_subtitle_index),
+        None => (pb.active_audio_jf_index, pb.active_sub_jf_index, None),
+    };
+    // As the player does: one track never fills both subtitle slots, and Off clears both.
+    match slot {
+        Slot::Audio => audio = stream,
+        Slot::Subtitle => {
+            sub = stream;
+            if stream.is_none() || second == stream {
+                second = None;
+            }
+        }
+        Slot::Second => {
+            if stream.is_some() && sub == stream {
+                sub = None;
+            }
+            second = stream;
+        }
+    }
+    if let Some(d) = &mut app.active_decision {
+        d.audio_index = audio;
+        d.subtitle_index = sub;
+        d.secondary_subtitle_index = second;
+    }
+    app.send(DaemonReq::SaveTrackOverride {
+        item_id: item_id.to_owned(),
+        audio_index: audio,
+        subtitle_index: sub,
+        secondary_subtitle_index: second,
+        series_wide: true,
+    });
+}
+
+fn track_row(p: Paint, item_id: &str, slot: Slot, track: &TrackChoice, selected: bool) -> El {
+    let item_id = item_id.to_owned();
+    let pick = Some((track.id, track.stream));
+    let key = if slot == Slot::Audio { "tr-a" } else { "tr-s" };
+    let row = ListRow::new(format!("{key}-{}", track.id), track.title.clone())
+        .lead_width(300.0)
+        .secondary(track.detail.clone())
+        .selected(selected)
+        .on_press(move |app: &mut App, tx: &mut Tx| choose_track(app, &item_id, slot, pick, tx))
+        .build(p);
+    choice(row, track.title.clone(), selected, p)
+}
+
+fn second_button(p: Paint, item_id: &str, track: &TrackChoice, pb: &PlaybackSnapshot) -> El {
+    let item_id = item_id.to_owned();
+    let on = pb.secondary_subtitle_index == Some(track.id);
+    let pick = (!on).then_some((track.id, track.stream));
+    Button::new(if on { "2nd ✓" } else { "2nd" })
+        .key(format!("tr-sec-{}", track.id))
+        .label(format!("{} as second subtitle", track.title))
+        .size(ButtonSize::Small)
+        .tone(if on {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Neutral
+        })
+        .disabled(pb.subtitle_index == Some(track.id))
+        .on_press(move |app: &mut App, tx: &mut Tx| {
+            choose_track(app, &item_id, Slot::Second, pick, tx);
+        })
+        .build(p)
+}
+
 fn track_picker_panel(s: &App, p: Paint) -> El {
+    let pb = &s.playback;
+    let note = |copy: &'static str| text(copy).font(p.description()).color(p.muted()).wrap();
     let mut body = col()
         .w_full()
         .px(p.m.row_px)
-        .gap(14.0)
+        .gap(6.0)
         .max_h(440.0)
         .scroll(ScrollSpec::default());
 
-    if let Some(ref item) = s.active_item {
-        body = body.child(p.section_label("audio tracks"));
-        let audio_streams: Vec<_> = item
-            .streams
-            .iter()
-            .filter(|st| st.stream_type == "Audio")
-            .collect();
-        for (ord, st) in audio_streams.iter().enumerate() {
-            let mpv_id = (ord + 1) as i32;
-            let jf_idx = st.index;
-            let item_id = item.id.clone();
-            let active = s.playback.audio_index == Some(mpv_id);
-            body = body.child(
-                rune::el()
-                    .w_full()
-                    .on_press(move |app: &mut App, tx: &mut Tx| {
-                        if let Some(ref pl) = app.player {
-                            pl.send(PlayerCmd::SetAudioTrack(Some(mpv_id)));
-                        }
-                        app.send(DaemonReq::SaveTrackOverride {
-                            item_id: item_id.clone(),
-                            audio_index: Some(jf_idx),
-                            subtitle_index: app
-                                .active_decision
-                                .as_ref()
-                                .and_then(|d| d.subtitle_index),
-                            secondary_subtitle_index: None,
-                            series_wide: true,
-                        });
-                        app.toast("audio track saved for series", None, tx);
-                    })
-                    .child(
-                        ListRow::new(format!("tr-a-{mpv_id}"), st.display_title.clone())
-                            .secondary(format!(
-                                "{} · {}ch",
-                                st.codec.to_uppercase(),
-                                st.channels.unwrap_or(2)
-                            ))
-                            .selected(active)
-                            .build(p),
-                    ),
-            );
+    // A title still loading leaves the previous one's tracks in the snapshot.
+    let item = s
+        .active_item
+        .as_ref()
+        .filter(|i| pb.active && pb.item_id.as_deref() == Some(i.id.as_str()));
+    if let Some(item) = item.filter(|_| !pb.tracks.is_empty()) {
+        body = body.child(p.section_label("Audio"));
+        let audio = track_choices(item, pb, "audio");
+        if audio.is_empty() {
+            body = body.child(note("This file has no audio."));
+        }
+        for t in &audio {
+            let on = pb.audio_index == Some(t.id);
+            body = body.child(track_row(p, &item.id, Slot::Audio, t, on));
         }
 
-        body = body.child(p.section_label("subtitles (click for primary · [2nd] for dual-sub)"));
-        let item_id_off = item.id.clone();
-        body = body.child(
-            rune::el()
-                .w_full()
-                .on_press(move |app: &mut App| {
-                    if let Some(ref pl) = app.player {
-                        pl.send(PlayerCmd::SetSubTrack(None));
-                    }
-                    app.send(DaemonReq::SaveTrackOverride {
-                        item_id: item_id_off.clone(),
-                        audio_index: app.active_decision.as_ref().and_then(|d| d.audio_index),
-                        subtitle_index: None,
-                        secondary_subtitle_index: None,
-                        series_wide: true,
-                    });
-                })
-                .child(
-                    ListRow::new("tr-s-off", "Subtitles Off")
-                        .selected(s.playback.subtitle_index.is_none())
-                        .build(p),
-                ),
-        );
-
-        let sub_streams: Vec<_> = item
-            .streams
-            .iter()
-            .filter(|st| st.stream_type == "Subtitle")
-            .collect();
-        for (ord, st) in sub_streams.iter().enumerate() {
-            let mpv_id = (ord + 1) as i32;
-            let jf_idx = st.index;
-            let item_id = item.id.clone();
-            let active = s.playback.subtitle_index == Some(mpv_id);
-            let active_sec = s.playback.secondary_subtitle_index == Some(mpv_id);
+        body = body.child(p.section_label("Subtitles"));
+        let off = pb.subtitle_index.is_none();
+        let item_id = item.id.clone();
+        let off_row = ListRow::new("tr-s-off", "Off")
+            .selected(off)
+            .on_press(move |app: &mut App, tx: &mut Tx| {
+                choose_track(app, &item_id, Slot::Subtitle, None, tx);
+            })
+            .build(p);
+        body = body.child(choice(off_row, "Subtitles off".into(), off, p));
+        for t in &track_choices(item, pb, "sub") {
+            let on = pb.subtitle_index == Some(t.id);
             body = body.child(
                 row()
                     .w_full()
                     .gap(6.0)
                     .center_y()
                     .child(
-                        rune::el()
+                        track_row(p, &item.id, Slot::Subtitle, t, on)
                             .grow(1.0)
-                            .min_w(0.0)
-                            .on_press(move |app: &mut App, tx: &mut Tx| {
-                                if let Some(ref pl) = app.player {
-                                    pl.send(PlayerCmd::SetSubTrack(Some(mpv_id)));
-                                }
-                                app.send(DaemonReq::SaveTrackOverride {
-                                    item_id: item_id.clone(),
-                                    audio_index: app
-                                        .active_decision
-                                        .as_ref()
-                                        .and_then(|d| d.audio_index),
-                                    subtitle_index: Some(jf_idx),
-                                    secondary_subtitle_index: None,
-                                    series_wide: true,
-                                });
-                                app.toast("subtitle track saved for series", None, tx);
-                            })
-                            .child(
-                                ListRow::new(format!("tr-s-{mpv_id}"), st.display_title.clone())
-                                    .secondary(st.codec.to_uppercase())
-                                    .selected(active)
-                                    .build(p),
-                            ),
+                            .min_w(0.0),
                     )
-                    .child(
-                        Button::new(if active_sec { "2nd ✓" } else { "2nd" })
-                            .key(format!("tr-sec-{mpv_id}"))
-                            .size(ButtonSize::Small)
-                            .tone(if active_sec {
-                                ButtonTone::Primary
-                            } else {
-                                ButtonTone::Neutral
-                            })
-                            .on_press(move |app: &mut App| {
-                                let next = if app.playback.secondary_subtitle_index == Some(mpv_id)
-                                {
-                                    None
-                                } else {
-                                    Some(mpv_id)
-                                };
-                                if let Some(ref pl) = app.player {
-                                    pl.send(PlayerCmd::SetSecondarySubTrack(next));
-                                }
-                            })
-                            .build(p),
-                    ),
+                    .child(second_button(p, &item.id, t, pb)),
             );
         }
 
-        let item_id_d1 = item.id.clone();
-        let item_id_d2 = item.id.clone();
         body = body.child(
             row()
                 .w_full()
@@ -526,68 +761,114 @@ fn track_picker_panel(s: &App, p: Paint) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text(format!(
-                        "subtitle delay: {:+.2}s",
-                        s.playback.sub_delay_secs
-                    ))
-                    .font(num(12., 500., 16.))
-                    .color(p.muted()),
+                    text(format!("Subtitle delay {:+.1} s", pb.sub_delay_secs))
+                        .font(num(12., 500., 16.))
+                        .color(p.muted()),
                 )
                 .child(spacer())
                 .child(
-                    Button::new("-0.1s [Z]")
+                    Button::new("-0.1 s [Z]")
                         .key("tr-delay-minus")
                         .size(ButtonSize::Small)
-                        .on_press(move |app: &mut App| {
-                            let next = app.playback.sub_delay_secs - 0.1;
-                            if let Some(ref pl) = app.player {
-                                pl.send(PlayerCmd::SetSubDelay(next));
-                            }
-                            app.send(DaemonReq::SaveSubDelay {
-                                item_id: item_id_d1.clone(),
-                                delay_secs: next,
-                            });
+                        .on_press(|app: &mut App, tx: &mut Tx| {
+                            crate::nudge_sub_delay(app, -0.1, tx);
                         })
                         .build(p),
                 )
                 .child(
-                    Button::new("+0.1s [X]")
+                    Button::new("+0.1 s [X]")
                         .key("tr-delay-plus")
                         .size(ButtonSize::Small)
-                        .on_press(move |app: &mut App| {
-                            let next = app.playback.sub_delay_secs + 0.1;
-                            if let Some(ref pl) = app.player {
-                                pl.send(PlayerCmd::SetSubDelay(next));
-                            }
-                            app.send(DaemonReq::SaveSubDelay {
-                                item_id: item_id_d2.clone(),
-                                delay_secs: next,
-                            });
+                        .on_press(|app: &mut App, tx: &mut Tx| {
+                            crate::nudge_sub_delay(app, 0.1, tx);
                         })
                         .build(p),
                 ),
         );
+    } else if s.active_item.is_some() {
+        body = body.child(note("Waiting for the player to list this title's tracks."));
     } else {
-        body = body.child(
-            text("Start playing a title to switch audio or subtitle tracks.")
-                .font(p.description())
-                .color(p.muted()),
-        );
+        body = body.child(note(
+            "Start playing a title to switch audio or subtitle tracks.",
+        ));
     }
 
-    ModalPanel::new("track-dlg", "Tracks & Dual Subtitles", ModalWidth::Medium)
+    ModalPanel::new("track-dlg", "Tracks & dual subtitles", ModalWidth::Medium)
         .body(body)
-        .button(cancel_btn(p))
+        .button(
+            Button::new("Done")
+                .key("dlg-cancel")
+                .on_press(close_dialog)
+                .build(p),
+        )
         .build(p)
 }
 
-fn shortcut_group(p: Paint, title: &str, entries: &[(&str, &str)]) -> El {
-    let mut group = col()
-        .w(0.)
-        .min_w(0.)
-        .grow(1.)
-        .gap(7.)
-        .child(p.section_label(title));
+type Shortcut = (&'static str, &'static str);
+
+// Keep these in step with `on_key` and `player_key` in main.rs. The tests below compare every
+// printable key.
+const ANYWHERE: &[Shortcut] = &[
+    ("Ctrl+K", "Command palette"),
+    ("/", "Filter a library, or search"),
+    ("?", "This sheet"),
+    ("T", "Light / dark"),
+    ("Esc Backspace", "Back one step"),
+];
+const BROWSE: &[Shortcut] = &[
+    ("H J K L", "Move, as do the arrows"),
+    ("H L", "Choose a hero or detail button"),
+    ("Enter", "Open, or run the chosen button"),
+    ("Space", "Play the selection, or pause"),
+    ("V", "Show or hide Peek in a library"),
+    ("L H", "Enter Peek from the grid's edge, and leave"),
+    ("D", "Download"),
+    ("Q", "Add to queue"),
+    ("[ ]", "Previous / next season or Admin tab"),
+    ("P", "Return to the player"),
+    (",", "Settings"),
+    ("Ctrl+B Ctrl+\\", "Show or hide the sidebar"),
+];
+const GO_TO: &[Shortcut] = &[
+    ("G H", "Home"),
+    ("G M", "Movies"),
+    ("G S", "Shows"),
+    ("G Y", "YouTube"),
+    ("G Q", "Queue"),
+    ("G D", "Downloads"),
+    ("G P", "SyncPlay"),
+    ("G A", "Admin"),
+    ("G ,", "Settings"),
+];
+const CINEMA: &[Shortcut] = &[
+    ("Space", "Play / pause"),
+    ("Left Right H L", "Seek 10 seconds"),
+    ("Shift+Left Shift+Right", "Seek 1 minute"),
+    ("Up Down K J", "Volume up / down"),
+    ("M", "Mute"),
+    ("A", "Rewind one subtitle line"),
+    ("S", "Skip the current segment"),
+    ("Enter", "Play Up Next, skip, or show controls"),
+    ("N", "Next in the queue or series"),
+    (", .", "Step back / forward a frame"),
+    ("[", "Mark clip start"),
+    ("]", "End clip and send to Zipline"),
+    ("Z X", "Subtitle delay -/+ 0.1 s"),
+];
+const PANELS: &[Shortcut] = &[
+    ("U", "Tracks & subtitles"),
+    ("O", "Audio output"),
+    ("R", "Speed"),
+    ("C", "Chapters"),
+    ("H J K L", "Move in a panel, as do the arrows"),
+    ("Enter", "Activate the focused control"),
+    ("I", "Stats for Nerds"),
+    ("P", "Picture in picture"),
+    ("Esc", "Close the panel, then leave"),
+];
+
+fn shortcut_group(p: Paint, title: &str, entries: &[Shortcut]) -> El {
+    let mut group = col().w_full().gap(7.).child(p.section_label(title));
     for &(keys, label) in entries {
         let mut caps = row().gap(3.).center_y();
         for key in keys.split_whitespace() {
@@ -613,64 +894,38 @@ fn shortcut_group(p: Paint, title: &str, entries: &[(&str, &str)]) -> El {
     group
 }
 
-fn shortcuts_panel(p: Paint) -> El {
-    let nav = shortcut_group(
-        p,
-        "Navigation",
-        &[
-            ("Ctrl+K", "Command palette"),
-            ("H J K L", "Move selection"),
-            ("Enter", "Open or play"),
-            ("Space", "Play selection / pause"),
-            ("V", "Peek in library"),
-            ("D", "Download"),
-            ("Q", "Add to queue"),
-            ("/", "Filter or search"),
-            ("T", "Light / dark"),
-            ("G H", "Home"),
-            ("G M/S/Y", "Movies / shows / YouTube"),
-            ("G Q/D", "Queue / downloads"),
-            ("G P/A/,", "SyncPlay / admin / settings"),
-        ],
-    );
-    let cinema = shortcut_group(
-        p,
-        "Cinema Player",
-        &[
-            ("Space", "Play / pause"),
-            ("Left Right", "Seek 10 seconds"),
-            ("Shift+Left Shift+Right", "Seek 1 minute"),
-            ("A", "Rewind one subtitle line"),
-            ("S", "Skip current segment"),
-            (", .", "Step back / forward a frame"),
-            ("[", "Mark clip start"),
-            ("]", "End clip and send to Zipline"),
-            ("Z X", "Subtitle delay ±0.1 s"),
-            ("U", "Audio & subtitle tracks"),
-            ("O", "Audio output"),
-            ("C", "Chapters"),
-            ("P", "Picture in picture"),
-        ],
-    );
+fn shortcuts_panel(s: &App, p: Paint) -> El {
+    let column = |groups: Vec<El>| col().grow(1.).min_w(0.).gap(18.).children(groups);
+    // Room for the sheet's margins, title and footer. Focusable, so Up, Down and Space scroll it.
     let body = col()
+        .key("shortcuts-scroll")
         .w_full()
-        .max_h(430.)
+        .max_h((s.win_h - 220.).clamp(200., 640.))
         .scroll(ScrollSpec::default())
+        .focusable(true)
+        .label("Shortcut list")
         .child(
             row()
                 .w_full()
                 .px(p.m.row_px)
                 .gap(18.)
-                .child(nav)
-                .child(rune::el().w(1.).fill(p.spec.border))
-                .child(cinema),
+                .items_start()
+                .child(column(vec![
+                    shortcut_group(p, "Anywhere", ANYWHERE),
+                    shortcut_group(p, "Browsing", BROWSE),
+                    shortcut_group(p, "Go to", GO_TO),
+                ]))
+                .child(column(vec![
+                    shortcut_group(p, "Cinema", CINEMA),
+                    shortcut_group(p, "Cinema panels", PANELS),
+                ])),
         );
     ModalPanel::new("shortcuts-dlg", "Keyboard shortcuts", ModalWidth::Wide)
         .body(body)
         .button(
             Button::new("Done")
                 .key("shortcuts-close")
-                .on_press(|app: &mut App| app.dialog = None)
+                .on_press(close_dialog)
                 .build(p),
         )
         .build(p)
@@ -680,6 +935,9 @@ fn shortcuts_panel(p: Paint) -> El {
 mod tests {
     use super::*;
     use crate::client::DaemonBridge;
+    use crate::state::{AdminTab, Route};
+    use rune::{AppSpec, Env, Key, KeyEvent, Mods, Runtime};
+    use std::collections::BTreeSet;
     use std::sync::mpsc;
 
     fn fixture(dialog: Dialog) -> (App, mpsc::Receiver<DaemonReq>) {
@@ -698,15 +956,16 @@ mod tests {
     fn invalid_user_stays_open_and_sends_nothing() {
         let (mut app, requests) = fixture(Dialog::CreateUser);
         for name in ["", "  ", "two words", "leading\tspace", "trailing "] {
-            app.admin_forms.new_user_name = rune::TextEdit::new(name);
-            submit_user(&mut app);
+            app.admin_forms.new_user_name = TextEdit::new(name);
+            submit_user(&mut app, &mut Tx::default());
             assert!(matches!(app.dialog, Some(Dialog::CreateUser)));
             assert!(app.admin_forms.new_user_error.is_some());
+            assert_eq!(app.admin_forms.new_user_name.text, name);
             assert!(requests.try_recv().is_err());
         }
-        app.admin_forms.new_user_name = rune::TextEdit::new("william");
-        app.admin_forms.new_user_password = rune::TextEdit::new("test password").secure();
-        submit_user(&mut app);
+        app.admin_forms.new_user_name = TextEdit::new("william");
+        app.admin_forms.new_user_password = TextEdit::new("test password").secure();
+        submit_user(&mut app, &mut Tx::default());
         assert!(
             matches!(requests.try_recv(),Ok(DaemonReq::AdminUserCreate{name,password}) if name=="william" && password=="test password")
         );
@@ -717,15 +976,290 @@ mod tests {
     #[test]
     fn key_requires_an_app_name_but_permits_internal_spaces() {
         let (mut app, requests) = fixture(Dialog::CreateApiKey);
-        app.admin_forms.new_key_app = rune::TextEdit::new("   ");
-        submit_key(&mut app);
+        app.admin_forms.new_key_app = TextEdit::new("   ");
+        submit_key(&mut app, &mut Tx::default());
         assert!(app.admin_forms.new_key_error.is_some());
         assert!(requests.try_recv().is_err());
-        app.admin_forms.new_key_app = rune::TextEdit::new("  test client ");
-        submit_key(&mut app);
+        app.admin_forms.new_key_app = TextEdit::new("  test client ");
+        submit_key(&mut app, &mut Tx::default());
         assert!(
             matches!(requests.try_recv(),Ok(DaemonReq::AdminApiKeyCreate(name)) if name=="test client")
         );
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn identify_explains_bad_input_and_keeps_it() {
+        assert_eq!(identify_error("Dune", "", true), None);
+        assert_eq!(identify_error("Dune", "2021", true), None);
+        assert_eq!(identify_error("Dune", "20", false), None, "still typing");
+        for (year, submitted) in [("20", true), ("20x", false), ("0999", false)] {
+            assert_eq!(identify_error("Dune", year, submitted), Some(YEAR_ERROR));
+        }
+        assert_eq!(identify_error(" ", "", true), Some(NAME_ERROR));
+
+        let (mut app, requests) = fixture(Dialog::Identify {
+            item_id: "a".into(),
+            item_type: "Movie".into(),
+        });
+        app.admin_forms.identify_query = TextEdit::new("Dune");
+        app.admin_forms.identify_year = TextEdit::new("20");
+        submit_search(&mut app, &mut Tx::default());
+        assert!(requests.try_recv().is_err());
+        assert_eq!(app.admin_forms.identify_year.text, "20");
+        app.admin_forms.identify_year = TextEdit::new("2021");
+        submit_search(&mut app, &mut Tx::default());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(DaemonReq::AdminIdentifySearch { name, year: Some(2021), .. }) if name == "Dune"
+        ));
+        close_dialog(&mut app);
+        assert!(app.admin_forms.identify_year.text.is_empty());
+    }
+
+    /// Jellyfin lists the sidecar first; mpv numbers it last. One embedded track is unknown.
+    fn playing() -> (App, mpsc::Receiver<DaemonReq>) {
+        let (mut app, requests) = fixture(Dialog::TrackPicker);
+        let stream = |index, kind: &str, codec: &str, title: &str, is_external| MediaStream {
+            index,
+            stream_type: kind.into(),
+            codec: codec.into(),
+            display_title: title.into(),
+            is_external,
+            ..Default::default()
+        };
+        let track = |id, kind: &str, codec: &str, ff: Option<i32>, title: &str| MpvTrack {
+            id,
+            kind: kind.into(),
+            codec: Some(codec.into()),
+            ff_index: ff,
+            external: ff.is_none(),
+            title: Some(title.into()),
+            ..Default::default()
+        };
+        app.active_item = Some(MediaItem {
+            id: "e1".into(),
+            streams: vec![
+                stream(0, "Subtitle", "subrip", "English SRT", true),
+                stream(1, "Video", "hevc", "", false),
+                stream(2, "Audio", "flac", "Japanese", false),
+                stream(3, "Subtitle", "ass", "Signs", false),
+            ],
+            ..Default::default()
+        });
+        app.playback = PlaybackSnapshot {
+            active: true,
+            item_id: Some("e1".into()),
+            audio_index: Some(1),
+            active_audio_jf_index: Some(2),
+            tracks: vec![
+                track(1, "video", "hevc", Some(0), ""),
+                track(1, "audio", "flac", Some(1), ""),
+                track(1, "sub", "ass", Some(2), "Signs"),
+                track(2, "sub", "subrip", None, "English SRT"),
+                track(3, "sub", "subrip", None, "Dropped in by hand"),
+            ],
+            ..Default::default()
+        };
+        (app, requests)
+    }
+
+    #[test]
+    fn picker_uses_live_ids_not_jellyfin_order() {
+        let (app, _) = playing();
+        let item = app.active_item.as_ref().unwrap();
+        let subs: Vec<_> = track_choices(item, &app.playback, "sub")
+            .into_iter()
+            .map(|t| (t.id, t.stream, t.title))
+            .collect();
+        assert_eq!(
+            subs,
+            [
+                (1, Some(3), "Signs".to_owned()),
+                (2, Some(0), "English SRT".to_owned()),
+                (3, None, "Dropped in by hand".to_owned()),
+            ]
+        );
+        // With no Jellyfin streams at all, the live list still stands.
+        let bare = MediaItem::default();
+        assert_eq!(track_choices(&bare, &app.playback, "sub").len(), 3);
+    }
+
+    #[test]
+    fn track_choices_save_every_slot_once_and_only_when_known() {
+        let (mut app, requests) = playing();
+        let mut tx = Tx::default();
+        let mut pick = |app: &mut App, item: &str, slot, track| {
+            choose_track(app, item, slot, track, &mut tx);
+            requests.try_iter().find_map(|r| match r {
+                DaemonReq::SaveTrackOverride {
+                    audio_index,
+                    subtitle_index,
+                    secondary_subtitle_index,
+                    ..
+                } => Some((audio_index, subtitle_index, secondary_subtitle_index)),
+                _ => None,
+            })
+        };
+        app.active_decision = Some(
+            serde_json::from_value(serde_json::json!({
+                "item_id": "e1", "series_id": null, "audio_index": 2, "subtitle_index": 3,
+                "secondary_subtitle_index": null, "reason": "", "source": "", "confidence": 1.0,
+                "stream_signature": ""
+            }))
+            .unwrap(),
+        );
+        let second = pick(&mut app, "e1", Slot::Second, Some((2, Some(0))));
+        assert_eq!(second, Some((Some(2), Some(3), Some(0))));
+        let audio = pick(&mut app, "e1", Slot::Audio, Some((1, Some(2))));
+        assert_eq!(audio, second, "audio keeps both subtitles");
+        assert_eq!(pick(&mut app, "e1", Slot::Subtitle, Some((3, None))), None);
+        let swapped = pick(&mut app, "e1", Slot::Subtitle, Some((2, Some(0))));
+        assert_eq!(swapped, Some((Some(2), Some(0), None)));
+        let off = pick(&mut app, "e1", Slot::Subtitle, None);
+        assert_eq!(off, Some((Some(2), None, None)));
+        assert_eq!(pick(&mut app, "stale", Slot::Subtitle, None), None);
+    }
+
+    /// The single-character keys in `groups`.
+    fn listed(groups: &[&[Shortcut]]) -> BTreeSet<char> {
+        groups
+            .iter()
+            .flat_map(|g| g.iter())
+            .flat_map(|(keys, _)| keys.split_whitespace())
+            .filter_map(|key| match key {
+                "Space" => Some(' '),
+                _ if key.len() == 1 => key.to_lowercase().chars().next(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every printable key the app acts on in the state `prepare` sets up.
+    fn handled(prepare: impl Fn(&mut App)) -> BTreeSet<char> {
+        (' '..='~')
+            .filter(|c| !c.is_ascii_uppercase())
+            .filter(|c| {
+                let mut app = App::new();
+                app.playback.active = true;
+                app.playback.item_id = Some("playing".into());
+                prepare(&mut app);
+                let ev = KeyEvent {
+                    key: Key::Text(c.to_string()),
+                    mods: Mods::default(),
+                };
+                crate::on_key(&mut app, &ev, &mut Tx::default())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sheet_lists_exactly_the_keys_the_cinema_handles() {
+        assert_eq!(
+            handled(|app| app.route = Route::Player),
+            listed(&[ANYWHERE, CINEMA, PANELS])
+        );
+    }
+
+    #[test]
+    fn sheet_lists_exactly_the_keys_browsing_handles() {
+        let mut keys = handled(|app| {
+            app.route = Route::Library("lib".into());
+            let item = MediaItem {
+                id: "m".into(),
+                ..Default::default()
+            };
+            app.library_items.insert("lib".into(), vec![item]);
+        });
+        keys.extend(handled(|app| app.route = Route::Admin(AdminTab::Users)));
+        let mut sheet = listed(&[ANYWHERE, BROWSE]);
+        sheet.insert('g');
+        assert_eq!(keys, sheet);
+    }
+
+    fn window(app: App, size: (f32, f32)) -> Runtime<App> {
+        let spec = AppSpec {
+            fonts: rune_ui::fonts::FONTS,
+            families: rune_ui::fonts::FAMILIES,
+            on_key: Some(crate::on_key),
+            ..AppSpec::new("runefin-dialog-test", size, App::new, crate::view)
+        };
+        let mut rt = rune::App::new(spec).headless_runtime(size, Env::new(true, 1.0));
+        rt.state = app;
+        settle(&mut rt);
+        rt
+    }
+
+    fn settle(rt: &mut Runtime<App>) {
+        rt.update(|_, _| {});
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn enter(rt: &mut Runtime<App>, focus: &'static str) {
+        rt.update(|_, tx| tx.focus(focus, true));
+        settle(rt);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        settle(rt);
+    }
+
+    #[test]
+    fn enter_submits_from_either_user_field() {
+        for field in ["new-user-name-input", "new-user-pass-input"] {
+            let (mut app, requests) = fixture(Dialog::CreateUser);
+            app.admin_forms.new_user_name = TextEdit::new("two words");
+            app.admin_forms.new_user_password = TextEdit::new("secret").secure();
+            let mut rt = window(app, (900.0, 700.0));
+            enter(&mut rt, field);
+            let f = &rt.state.admin_forms;
+            assert!(f.new_user_error.is_some(), "{field}");
+            assert_eq!(f.new_user_name.text, "two words");
+            assert_eq!(f.new_user_password.text, "secret");
+            rt.state.admin_forms.new_user_name = TextEdit::new("william");
+            enter(&mut rt, field);
+            assert!(rt.state.dialog.is_none(), "{field}");
+            let created = requests
+                .try_iter()
+                .filter(|r| matches!(r, DaemonReq::AdminUserCreate { .. }))
+                .count();
+            assert_eq!(created, 1, "{field}");
+        }
+    }
+
+    #[test]
+    fn sheets_keep_their_height_and_fit_the_smallest_window() {
+        let size = (760.0, 520.0);
+        for (dialog, panel) in [
+            (Dialog::CreateUser, "create-user-dlg"),
+            (Dialog::CreateApiKey, "create-key-dlg"),
+            (Dialog::TrackPicker, "track-dlg"),
+            (Dialog::Shortcuts, "shortcuts-dlg"),
+        ] {
+            let (mut app, _requests) = playing();
+            app.dialog = Some(dialog);
+            let rt = window(app, size);
+            let all = rt.elements();
+            let rect = |key: &str| {
+                all.iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} is not mounted"))
+                    .rect
+            };
+            let [x, y, w, h] = rect("runefin-dialog-carrier");
+            assert!(h > 120.0, "{panel} collapsed to {h}");
+            assert!(
+                x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1,
+                "{panel}"
+            );
+            let [_, inner_y, _, inner_h] = rect(panel);
+            assert!(
+                inner_y + inner_h <= y + h + 0.5,
+                "{panel} overflows its clip"
+            );
+        }
     }
 }
