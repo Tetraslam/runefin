@@ -1,8 +1,10 @@
 //! Picks the audio and subtitle track for an item.
 //!
-//! Each slot resolves on its own: a remembered Jellyfin selection first, then a deterministic
-//! original-language ranking. Perplexity's decision model (`pplx-decider` via OpenRouter, same
-//! wire format as `post/daemon/src/decider.rs`) only breaks ties the ranking cannot.
+//! Each slot resolves on its own: a credible Jellyfin default first, then a deterministic
+//! original-language ranking. A default that only echoes container flags is not credible against
+//! an original Korean, Japanese or Chinese track; see [`flags_hide_original`]. Perplexity's
+//! decision model (`pplx-decider` via OpenRouter, same wire format as
+//! `post/daemon/src/decider.rs`) only breaks ties the ranking cannot.
 //!
 //! `runefind` caches results by [`decision_signature`]. Stored user overrides are applied there,
 //! before this module is consulted.
@@ -16,12 +18,15 @@ use crate::models::{MediaItem, MediaStream, TrackDecision};
 
 const ENDPOINT: &str = "https://openrouter.ai/api/alpha/decisions";
 const DEFAULT_MODEL: &str = "~perplexity/pplx-decider-flash-latest";
+/// Format of [`stream_signature`]. Stored user overrides are matched by it, so changing it
+/// orphans them.
+const LAYOUT: &str = "v2";
 /// Bump when the ranking changes so inferences cached under the old policy are dropped.
-const POLICY: &str = "v2";
+const POLICY: u32 = 3;
 /// Below this, a saved position is more likely a misclick than a real viewing.
 const RESUME_AFTER_SECS: f64 = 10.0;
 
-/// Fingerprint of the track layout and ranking policy.
+/// Fingerprint of the track layout, independent of the ranking policy.
 pub fn stream_signature(streams: &[MediaStream]) -> String {
     let mut parts: Vec<String> = streams
         .iter()
@@ -45,16 +50,19 @@ pub fn stream_signature(streams: &[MediaStream]) -> String {
         })
         .collect();
     parts.sort();
-    format!("{POLICY}|{}", parts.join("|"))
+    format!("{LAYOUT}|{}", parts.join("|"))
 }
 
-/// [`stream_signature`] plus whatever server selection applies to this item. Use it as the cache
-/// key: a remembered choice belongs to one episode and must not leak across a series.
+/// [`stream_signature`] plus the ranking policy and any server default applied to this item. Use
+/// it as the cache key: a server default belongs to one episode and must not leak across a series.
 pub fn decision_signature(item: &MediaItem) -> String {
     let plan = plan(item);
-    let mut sig = stream_signature(&item.streams);
+    let mut sig = format!("{}|policy={POLICY}", stream_signature(&item.streams));
     if let Some(l) = original_language(item, &audio_of(item)) {
         sig.push_str(&format!("|orig={}{}", l.family, u8::from(l.cantonese)));
+    }
+    if let Some(s) = plan.overruled {
+        sig.push_str(&format!("|not={}", s.index));
     }
     if plan.audio_from_server {
         sig.push_str(&format!("|a={:?}", plan.audio.map(|s| s.index)));
@@ -87,8 +95,12 @@ pub async fn decide_tracks(
             }
             Slot::Subtitle => plan.subtitle = Some(choice),
         }
+        let basis = plan.server_note();
         let mut d = plan.into_decision(item, &sig);
-        d.reason = format!("pplx-decider ({:.0}% confidence)", confidence * 100.0);
+        d.reason = format!(
+            "pplx-decider ({:.0}% confidence){basis}",
+            confidence * 100.0
+        );
         d.source = "decider".into();
         d.confidence = confidence;
         return d;
@@ -96,7 +108,7 @@ pub async fn decide_tracks(
     plan.into_decision(item, &sig)
 }
 
-/// Deterministic ranking over the given streams, honouring remembered Jellyfin selections.
+/// Deterministic ranking over the given streams, honouring credible Jellyfin defaults.
 pub fn heuristic_decision(
     item: &MediaItem,
     audio_streams: &[&MediaStream],
@@ -137,6 +149,8 @@ struct Plan<'a> {
     subtitle: Option<&'a MediaStream>,
     audio_from_server: bool,
     subtitle_from_server: bool,
+    /// The server default passed over for the original language on resume.
+    overruled: Option<&'a MediaStream>,
 }
 
 impl<'a> Plan<'a> {
@@ -151,6 +165,7 @@ impl<'a> Plan<'a> {
             subtitle: None,
             audio_from_server: false,
             subtitle_from_server: false,
+            overruled: None,
             audio_streams,
             sub_streams,
             original,
@@ -160,7 +175,12 @@ impl<'a> Plan<'a> {
             .iter()
             .copied()
             .max_by_key(|s| audio_rank(s, plan.original.as_ref()));
-        let server = server_audio(item, &plan.audio_streams);
+        let mut server = server_audio(item, &plan.audio_streams);
+        if let Some(s) = server
+            && flags_hide_original(s, &plan.audio_streams, plan.original.as_ref())
+        {
+            plan.overruled = server.take();
+        }
         plan.audio_from_server = server.is_some();
         plan.audio = server.or(ranked);
         plan.resolve_subtitle(item);
@@ -170,7 +190,9 @@ impl<'a> Plan<'a> {
     /// Depends on the chosen audio, so rerun it when that changes.
     fn resolve_subtitle(&mut self, item: &MediaItem) {
         let ranked = self.ranked_subtitle(item);
-        let server = server_subtitle(item, &self.sub_streams);
+        // A flagged subtitle that came with an overruled dub is no more credible than the dub.
+        let trust_flags = resuming(item) && self.overruled.is_none();
+        let server = server_subtitle(item, &self.sub_streams, trust_flags);
         self.subtitle_from_server = server.is_some();
         self.subtitle = server.unwrap_or(ranked);
     }
@@ -258,13 +280,30 @@ impl<'a> Plan<'a> {
         (tied.len() > 1).then_some((Slot::Subtitle, tied))
     }
 
-    fn into_decision(self, item: &MediaItem, sig: &str) -> TrackDecision {
-        let from_server = match (self.audio_from_server, self.subtitle_from_server) {
-            (true, true) => " (audio and subtitles remembered by Jellyfin)",
-            (true, false) => " (audio remembered by Jellyfin)",
-            (false, true) => " (subtitles remembered by Jellyfin)",
-            (false, false) => "",
+    /// What Jellyfin contributed. Its defaults don't say who picked them, so neither does this.
+    fn server_note(&self) -> String {
+        let audio = match self.overruled {
+            Some(s) => Some(format!(
+                "original audio preferred over server default {}",
+                s.language.as_deref().unwrap_or("und")
+            )),
+            None => self
+                .audio_from_server
+                .then(|| "audio from server default".into()),
         };
+        let subtitle = self
+            .subtitle_from_server
+            .then(|| "subtitles from server default".to_string());
+        let notes: Vec<String> = audio.into_iter().chain(subtitle).collect();
+        if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", notes.join(", "))
+        }
+    }
+
+    fn into_decision(self, item: &MediaItem, sig: &str) -> TrackDecision {
+        let note = self.server_note();
         let label =
             |s: &MediaStream| format!("{} {}", s.language.as_deref().unwrap_or("und"), s.codec);
         let reason = match (self.audio, self.subtitle) {
@@ -285,7 +324,7 @@ impl<'a> Plan<'a> {
             audio_index: self.audio.map(|s| s.index),
             subtitle_index: self.subtitle.map(|s| s.index),
             secondary_subtitle_index: None,
-            reason: reason + from_server,
+            reason: reason + &note,
             source: "heuristic".into(),
             confidence: 0.85,
             stream_signature: sig.to_string(),
@@ -293,14 +332,15 @@ impl<'a> Plan<'a> {
     }
 }
 
-// ---- Jellyfin selections ----
+// ---- Jellyfin defaults ----
 
 fn resuming(item: &MediaItem) -> bool {
     item.position_secs > RESUME_AFTER_SECS
 }
 
-/// On resume any valid server default wins, dubs included. Before that, Jellyfin's default may
-/// just echo container flags, so it only counts when the flags could not have produced it.
+/// On resume a valid server default counts, dubs included, unless [`flags_hide_original`].
+/// Before that, Jellyfin's default may just echo container flags, so it only counts when the flags
+/// could not have produced it.
 fn server_audio<'a>(item: &MediaItem, streams: &[&'a MediaStream]) -> Option<&'a MediaStream> {
     let index = item.default_audio_index?;
     let s = streams.iter().copied().find(|s| s.index == index)?;
@@ -312,11 +352,38 @@ fn server_audio<'a>(item: &MediaItem, streams: &[&'a MediaStream]) -> Option<&'a
     (resuming(item) || !automatic).then_some(s)
 }
 
-/// Same rule as [`server_audio`]. `Some(None)` is a remembered Off: Jellyfin sends `-1` only for
-/// that, and omits the field when it has nothing to select.
+/// Whether a resumed default is as likely to be a container flag as a choice, while an original
+/// Korean, Japanese or Chinese track is available. That is the case when several tracks are
+/// flagged, or when the only flag sits on the first audio track, where muxers put it by habit.
+fn flags_hide_original(
+    server: &MediaStream,
+    streams: &[&MediaStream],
+    original: Option<&Original>,
+) -> bool {
+    let Some(original) = original.filter(|o| matches!(o.family.as_str(), "ko" | "ja" | "zh"))
+    else {
+        return false;
+    };
+    let is_original = |s: &MediaStream| stream_lang(s).as_ref() == Some(&original.family);
+    let flagged = streams.iter().filter(|s| s.is_default).count();
+    let first = streams.iter().map(|s| s.index).min() == Some(server.index);
+    server.is_default
+        && (flagged > 1 || first)
+        // Unlabelled audio may well be the original.
+        && stream_lang(server).is_some()
+        && !is_original(server)
+        && streams
+            .iter()
+            .any(|s| is_original(s) && !is_secondary_audio(s) && !has(s, &["dub", "dubbed"]))
+}
+
+/// Same evidence rule as [`server_audio`]; `trust_flags` also accepts flagged tracks.
+/// `Some(None)` is a remembered Off: Jellyfin sends `-1` only for that, and omits the field when
+/// it has nothing to select.
 fn server_subtitle<'a>(
     item: &MediaItem,
     streams: &[&'a MediaStream],
+    trust_flags: bool,
 ) -> Option<Option<&'a MediaStream>> {
     let index = item.default_subtitle_index?;
     if index == -1 {
@@ -324,7 +391,7 @@ fn server_subtitle<'a>(
     }
     let s = streams.iter().copied().find(|s| s.index == index)?;
     let automatic = s.is_default || s.is_forced || s.is_external;
-    (resuming(item) || !automatic).then_some(Some(s))
+    (trust_flags || !automatic).then_some(Some(s))
 }
 
 // ---- Languages ----
@@ -1101,11 +1168,10 @@ mod tests {
     }
 
     #[test]
-    fn any_valid_default_wins_on_resume() {
+    fn credible_defaults_win_on_resume() {
         // Flagged dub, external, forced and other-language tracks alike.
         for (mut i, audio, subtitle) in [
             (kung_fu_hustle(), 3, 0),
-            (lovely_runner(), 1, 3),
             (nichijou(), 5, 6),
             (nichijou(), 4, 2),
             (mr_robot(), 2, 0),
@@ -1123,6 +1189,80 @@ mod tests {
         i.default_audio_index = Some(4);
         i.default_subtitle_index = Some(3);
         check(&i, 2, Some(4));
+    }
+
+    #[test]
+    fn resumed_flags_do_not_hide_the_original_language() {
+        // Live: French and Korean both flagged, server default 1/4, resumed at 300 s.
+        let mut i = lovely_runner();
+        i.position_secs = 300.0;
+        i.default_audio_index = Some(1);
+        i.default_subtitle_index = Some(4);
+        check(&i, 2, None);
+        i.original_language = None;
+        check(&i, 2, None);
+        let reason = plan(&i).into_decision(&i, "").reason;
+        assert!(
+            reason.contains("original audio preferred over server default fra"),
+            "{reason}"
+        );
+
+        // The only flag sits on the first track, a dub.
+        let mut i = evangelion();
+        i.position_secs = 300.0;
+        i.default_audio_index = Some(1);
+        i.default_subtitle_index = Some(4);
+        check(&i, 2, Some(5));
+        // An unflagged subtitle or Off is still a choice.
+        i.default_subtitle_index = Some(6);
+        check(&i, 2, Some(6));
+        i.default_subtitle_index = Some(-1);
+        check(&i, 2, None);
+    }
+
+    #[test]
+    fn resume_keeps_defaults_that_flags_do_not_explain() {
+        let resumed = |mut i: MediaItem, audio| {
+            i.position_secs = 300.0;
+            i.default_audio_index = Some(audio);
+            i
+        };
+        // Unflagged dub.
+        let mut i = resumed(lovely_runner(), 1);
+        i.streams[0].is_default = false;
+        check(&i, 1, None);
+        // Flagged alone, but not first.
+        check(&resumed(kung_fu_hustle(), 3), 3, None);
+        // Already the original language, though not the best-ranked track.
+        let mut i = resumed(nichijou(), 5);
+        i.streams[4].is_default = true;
+        check(&i, 5, Some(0));
+        // The original is only present as commentary.
+        let mut i = resumed(lovely_runner(), 1);
+        i.streams[1].title = Some("Commentary".into());
+        check(&i, 1, None);
+        // Outside Korean, Japanese and Chinese the server default stands.
+        let mut i = resumed(lovely_runner(), 1);
+        i.original_language = Some("de".into());
+        i.streams[1].language = Some("deu".into());
+        check(&i, 1, None);
+        let reason = plan(&i).into_decision(&i, "").reason;
+        assert!(reason.contains("audio from server default"), "{reason}");
+        assert!(!reason.contains("remembered"), "{reason}");
+    }
+
+    #[test]
+    fn policy_changes_drop_inferences_but_not_overrides() {
+        let mut i = lovely_runner();
+        // Overrides are stored under this prefix.
+        assert!(stream_signature(&i.streams).starts_with("v2|"));
+        assert!(!stream_signature(&i.streams).contains("policy="));
+        let fresh = decision_signature(&i);
+        assert!(fresh.contains("|policy=3"));
+        // Same tracks, different rationale.
+        i.position_secs = 300.0;
+        i.default_audio_index = Some(1);
+        assert_ne!(decision_signature(&i), fresh);
     }
 
     #[test]

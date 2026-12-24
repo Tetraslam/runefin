@@ -14,6 +14,10 @@ use crate::theme::{floating_sheet, ghost_action, primary_cta, sans, serif};
 /// Runtime presets: segment label and the text it puts in the minutes field.
 const RUNTIMES: [(&str, &str); 4] = [("90m", "90"), ("120m", "120"), ("150m", "150"), ("Any", "")];
 
+const CHIP_H: f32 = 30.;
+/// Height of the rooms card while nobody is watching together.
+const ROOM_BAR_H: f32 = 52.;
+
 fn guest_names(csv: &str) -> impl Iterator<Item = &str> {
     csv.split(',').map(str::trim).filter(|n| !n.is_empty())
 }
@@ -52,9 +56,9 @@ fn guest_chip(name: &str, on: bool, p: Paint) -> El {
         } else {
             format!("{name}, not included")
         })
-        .h(30.)
+        .h(CHIP_H)
         .px(13.)
-        .radius(15.)
+        .radius(CHIP_H / 2.)
         .center_y()
         .cursor(Cursor::Pointer)
         .focusable(true)
@@ -72,24 +76,35 @@ fn guest_chip(name: &str, on: bool, p: Paint) -> El {
         .child(text(name.to_owned()).font(sans(13., 550., 17.)).color(ink))
 }
 
+/// One chip tall from the first frame, so the form holds still when the users arrive.
 fn guest_picker(s: &App, p: Paint) -> El {
-    let mut chips = row().w_full().gap(8.).center_y().flex_wrap();
+    let chips = row().w_full().min_h(CHIP_H).gap(8.).center_y().flex_wrap();
+    let note = |copy: &str| text(copy.to_owned()).font(p.description()).color(p.muted());
     let Some(admin) = &s.admin else {
-        return chips.child(
-            ghost_action("room-load-users", "Load Jellyfin users", None, p)
-                .on_press(|app: &mut App| app.send(DaemonReq::FetchAdminOverview)),
-        );
+        return chips
+            .key("room-users-loading")
+            .role("status")
+            .label("Loading guests")
+            .children([64., 82., 56.].map(|w| {
+                rune::el()
+                    .w(w)
+                    .h(CHIP_H)
+                    .radius(CHIP_H / 2.)
+                    .fill(p.spec.ink.alpha(0.05))
+            }))
+            .child(note("Loading guests…"));
     };
     // Your own history is always excluded.
-    let guests = admin
+    let guests: Vec<El> = admin
         .users
         .iter()
-        .filter(|u| !u.is_disabled && !u.name.eq_ignore_ascii_case(&s.config.jellyfin_user));
-    for user in guests {
-        let on = has_guest(&s.room_other_users.text, &user.name);
-        chips = chips.child(guest_chip(&user.name, on, p));
+        .filter(|u| !u.is_disabled && !u.name.eq_ignore_ascii_case(&s.config.jellyfin_user))
+        .map(|u| guest_chip(&u.name, has_guest(&s.room_other_users.text, &u.name), p))
+        .collect();
+    if guests.is_empty() {
+        return chips.child(note("No other Jellyfin users"));
     }
-    chips
+    chips.children(guests)
 }
 
 /// `App` prefetches only the first posters, so ask for the rest once each result set mounts.
@@ -155,6 +170,115 @@ fn find_movies(app: &mut App, tx: &mut rune::Tx) {
     tx.blur();
 }
 
+// Playback may not have started yet. The room list also reports Jellyfin usernames.
+fn joined_room(s: &App) -> Option<&str> {
+    s.playback.syncplay_group_id.as_deref().or_else(|| {
+        let user = s.config.jellyfin_user.trim();
+        s.syncplay_groups.iter().find_map(|g| {
+            (!user.is_empty() && g.participants.iter().any(|n| n.eq_ignore_ascii_case(user)))
+                .then_some(g.group_id.as_str())
+        })
+    })
+}
+
+fn rooms_card(s: &App, p: Paint) -> El {
+    let title = |copy: String| text(copy).font(sans(15., 600., 20.)).color(p.text());
+    let name = rune::el().grow(1.).min_w(0.).child(
+        TextField::new("sp-room-name", &s.syncplay_new_room, |app: &mut App| {
+            &mut app.syncplay_new_room
+        })
+        .placeholder("Room name")
+        .on_submit(create_room)
+        .build(p),
+    );
+    let create = primary_cta("sp-create", "Create room", None, p)
+        .h(34.)
+        .on_press(create_room);
+
+    let join = |id: &str, label: String| {
+        let gid = id.to_owned();
+        Button::new(label)
+            .key(format!("sp-join-{id}"))
+            .size(ButtonSize::Small)
+            .tone(ButtonTone::Primary)
+            .on_press(move |app: &mut App| app.send(DaemonReq::SyncPlayJoin(gid.clone())))
+            .build(p)
+    };
+    let Some(active) = joined_room(s) else {
+        let available = if s.syncplay_groups.is_empty() {
+            title("No active rooms".into())
+        } else {
+            let mut buttons = row().gap(8.).center_y();
+            for g in &s.syncplay_groups {
+                buttons = buttons.child(join(&g.group_id, format!("Join {}", g.group_name)));
+            }
+            rune::el()
+                .grow(1.)
+                .min_w(0.)
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .scroll_edge_fade(12.)
+                .child(buttons)
+        };
+        return floating_sheet(p).key("sp-rooms").w_full().child(
+            row()
+                .w_full()
+                .h(ROOM_BAR_H)
+                .px(16.)
+                .gap(12.)
+                .center_y()
+                .child(available)
+                .child(name)
+                .child(create),
+        );
+    };
+
+    let mut groups = col().w_full().gap(4.);
+    for g in &s.syncplay_groups {
+        groups = groups.child(
+            row()
+                .w_full()
+                .gap(8.)
+                .center_y()
+                .child(
+                    rune::el().grow(1.).min_w(0.).child(
+                        ListRow::new(format!("sp-g-{}", g.group_id), g.group_name.clone())
+                            .secondary(g.participants.join(", "))
+                            .tag(g.state.clone(), Tone::Accent)
+                            .build(p),
+                    ),
+                )
+                .child(if g.group_id == active {
+                    title("Joined".into())
+                } else {
+                    join(&g.group_id, "Join".into())
+                }),
+        );
+    }
+    floating_sheet(p)
+        .key("sp-rooms")
+        .w_full()
+        .padding(16.)
+        .gap(12.)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(title(format!(
+                    "SyncPlay rooms · {}",
+                    s.syncplay_groups.len()
+                )))
+                .child(spacer())
+                .child(
+                    ghost_action("sp-leave", "Leave room", None, p)
+                        .on_press(|app: &mut App| app.send(DaemonReq::SyncPlayLeave)),
+                ),
+        )
+        .child(groups)
+        .child(p.divider())
+        .child(row().w_full().gap(10.).center_y().child(name).child(create))
+}
+
 pub fn view(s: &App, p: Paint) -> El {
     let header = row()
         .w_full()
@@ -169,66 +293,16 @@ pub fn view(s: &App, p: Paint) -> El {
         )
         .child(spacer())
         .child(
-            ghost_action("sp-refresh", "Refresh", None, p)
-                .on_press(|app: &mut App| app.send(DaemonReq::FetchSyncPlay)),
+            ghost_action("sp-refresh", "Refresh", None, p).on_press(|app: &mut App| {
+                app.send(DaemonReq::FetchSyncPlay);
+                // Also the way back from a failed guest load.
+                if app.admin.is_none() {
+                    app.send(DaemonReq::FetchAdminOverview);
+                }
+            }),
         );
 
-    let create_row = row()
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .child(
-            rune::el().grow(1.).min_w(0.).child(
-                TextField::new("sp-room-name", &s.syncplay_new_room, |app: &mut App| {
-                    &mut app.syncplay_new_room
-                })
-                .placeholder("Room name")
-                .on_submit(create_room)
-                .build(p),
-            ),
-        )
-        .child(
-            primary_cta("sp-create", "Create SyncPlay room", None, p)
-                .h(34.)
-                .on_press(create_room),
-        );
-
-    let groups_el = if s.syncplay_groups.is_empty() {
-        EmptyState::new("sp-empty", &icons::GLOBE, "No active SyncPlay rooms")
-            .description("Create a room to watch together on tetrapod.")
-            .build(p)
-    } else {
-        let mut c = col().w_full().gap(4.0);
-        for g in &s.syncplay_groups {
-            let gid = g.group_id.clone();
-            c = c.child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        rune::el().grow(1.0).min_w(0.0).child(
-                            ListRow::new(format!("sp-g-{}", g.group_id), g.group_name.clone())
-                                .secondary(g.participants.join(", "))
-                                .tag(g.state.clone(), Tone::Accent)
-                                .build(p),
-                        ),
-                    )
-                    .child(
-                        Button::new("Join")
-                            .key(format!("sp-join-{}", g.group_id))
-                            .size(ButtonSize::Small)
-                            .tone(ButtonTone::Primary)
-                            .on_press(move |app: &mut App| {
-                                app.send(DaemonReq::SyncPlayJoin(gid.clone()))
-                            })
-                            .build(p),
-                    ),
-            );
-        }
-        c
-    };
-
+    let rooms = rooms_card(s, p);
     let room_fields = row()
         .w_full()
         .gap(12.)
@@ -288,56 +362,35 @@ pub fn view(s: &App, p: Paint) -> El {
         )
         .child(spacer())
         .child(
-            primary_cta("room-find", "Find movies for room", None, p)
+            primary_cta("room-find", "Find movies", None, p)
                 .h(34.)
                 .on_press(find_movies),
         );
-    let card = || floating_sheet(p).w_full().padding(20.).gap(14.);
-    let mut body = col()
-        .w_full()
-        .px(28.)
-        .py(20.)
-        .gap(24.)
-        .child(
-            card()
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .child(
-                            text(format!("SyncPlay rooms · {}", s.syncplay_groups.len()))
-                                .font(sans(15., 600., 20.))
-                                .color(p.text()),
-                        )
-                        .child(spacer())
-                        .child(
-                            ghost_action("sp-leave", "Leave room", None, p)
-                                .on_press(|app: &mut App| app.send(DaemonReq::SyncPlayLeave)),
-                        ),
-                )
-                .child(create_row)
-                .child(p.divider())
-                .child(groups_el),
-        )
-        .child(
-            card()
-                .child(
-                    text("Room-night picker")
-                        .font(sans(15., 600., 20.))
-                        .color(p.text()),
-                )
-                .child(
-                    text(
-                        "Find movies nobody in the room has watched. Pick guests or type their Jellyfin usernames.",
+    let mut body = col().w_full().px(28.).py(14.).gap(14.).child(rooms).child(
+        floating_sheet(p)
+            .w_full()
+            .padding(16.)
+            .gap(10.)
+            .child(
+                col()
+                    .w_full()
+                    .gap(2.)
+                    .child(
+                        text("Room-night picker")
+                            .font(sans(15., 600., 20.))
+                            .color(p.text()),
                     )
-                    .font(p.description())
-                    .color(p.muted())
-                    .wrap(),
-                )
-                .child(guest_picker(s, p))
-                .child(room_fields)
-                .child(room_actions),
-        );
+                    .child(
+                        text("Find movies nobody in the room has watched.")
+                            .font(p.description())
+                            .color(p.muted())
+                            .wrap(),
+                    ),
+            )
+            .child(guest_picker(s, p))
+            .child(room_fields)
+            .child(room_actions),
+    );
     let n = s.room_results.len();
     body = if n == 0 {
         // The bridge reports neither an empty match nor a failed search.
@@ -370,6 +423,45 @@ pub fn view(s: &App, p: Paint) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unjoined_bar_keeps_find_movies_above_the_fold() {
+        let mut app = App::new();
+        app.route = crate::state::Route::SyncPlay;
+        let mut rt = rune::Runtime::new(app, crate::view, (900., 700.), rune::Env::new(true, 1.));
+        rt.update(|_, _| {});
+        rt.frame(1. / 60.);
+        let bounds = |key: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .target
+        };
+        assert!(rt.find("sp-leave").is_none());
+        assert!(bounds("sp-rooms")[3] <= ROOM_BAR_H + 2.);
+        let [x, y, w, h] = bounds("room-find");
+        assert!(x + w <= 900. && y + h <= 600., "{x} {y} {w} {h}");
+    }
+
+    #[test]
+    fn another_users_room_does_not_offer_leave() {
+        let mut app = App::new();
+        app.config.jellyfin_user = "Sam".into();
+        app.syncplay_groups
+            .push(runefin_core::models::SyncPlayGroup {
+                group_id: "room".into(),
+                group_name: "Friday".into(),
+                participants: vec!["Sammy".into()],
+                state: String::new(),
+                last_updated_at: String::new(),
+            });
+        assert_eq!(joined_room(&app), None);
+        app.syncplay_groups[0].participants.push("sam".into());
+        assert_eq!(joined_room(&app), Some("room"));
+        app.playback.syncplay_group_id = Some("current".into());
+        assert_eq!(joined_room(&app), Some("current"));
+    }
 
     #[test]
     fn toggling_a_guest_keeps_custom_names() {

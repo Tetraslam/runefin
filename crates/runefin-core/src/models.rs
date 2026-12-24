@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub use crate::episodes::{inferred_episode_number, sort_episodes};
+
 pub const TICKS_PER_SEC: i64 = 10_000_000;
 
 pub fn ticks_to_secs(ticks: i64) -> f64 {
@@ -179,16 +181,16 @@ impl MediaItem {
     pub fn video_badge(&self) -> Option<String> {
         let v = self.streams.iter().find(|s| s.stream_type == "Video")?;
         let mut parts = Vec::new();
-        if let Some(h) = v.height {
-            if h >= 2000 {
-                parts.push("4K".to_string());
-            } else if h >= 1000 {
-                parts.push("1080p".to_string());
-            } else if h >= 700 {
-                parts.push("720p".to_string());
-            } else {
-                parts.push(format!("{h}p"));
-            }
+        // Either side qualifies: cropped masters lose height, 4:3 ones lose width.
+        let at_least = |w, h| v.width.is_some_and(|x| x >= w) || v.height.is_some_and(|x| x >= h);
+        if at_least(3800, 2000) {
+            parts.push("4K".to_string());
+        } else if at_least(1800, 1000) {
+            parts.push("1080p".to_string());
+        } else if at_least(1200, 680) {
+            parts.push("720p".to_string());
+        } else if let Some(h) = v.height {
+            parts.push(format!("{h}p"));
         }
         let codec = v.codec.to_uppercase();
         if !codec.is_empty() {
@@ -586,6 +588,38 @@ mod tests {
             assert!(map.remove(*field).is_some(), "missing field {field}");
         }
         raw
+    }
+
+    #[test]
+    fn video_badge_tiers_use_either_dimension() {
+        for (width, height, expected) in [
+            (Some(1920), Some(804), Some("1080p")),
+            (Some(3840), Some(1600), Some("4K")),
+            (Some(1280), Some(720), Some("720p")),
+            (Some(720), Some(480), Some("480p")),
+            (Some(1440), Some(1080), Some("1080p")),
+            (Some(1280), Some(536), Some("720p")),
+            (Some(3800), None, Some("4K")),
+            (Some(3799), Some(1999), Some("1080p")),
+            (Some(1799), Some(999), Some("720p")),
+            (Some(1199), Some(679), Some("679p")),
+            (None, Some(2000), Some("4K")),
+            (Some(640), None, None),
+        ] {
+            let item = MediaItem {
+                streams: vec![MediaStream {
+                    stream_type: "Video".into(),
+                    codec: "hevc".into(),
+                    width,
+                    height,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let badge = item.video_badge().unwrap();
+            let tier = badge.strip_suffix("HEVC").unwrap().strip_suffix(" · ");
+            assert_eq!(tier, expected, "{width:?}x{height:?}");
+        }
     }
 
     #[test]

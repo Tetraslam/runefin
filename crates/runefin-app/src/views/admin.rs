@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
+use rune::{Cursor, El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
 use rune_ui::{
     Button, ButtonSize, ButtonTone, Callout, ConfirmButton, ConfirmState, EmptyState, FactRow,
-    Paint, SettingsRow, SettingsSection, StatusPill, SurfaceLevel, TabBar, TabItem, TextField,
-    Tone, icons, surface,
+    Paint, SettingsCard, SettingsRow, StatusPill, SurfaceLevel, TabBar, TabItem, TextField, Tone,
+    icons, surface,
 };
 
 use runefin_core::models::{
@@ -44,6 +44,7 @@ pub fn view(s: &App, p: Paint, tab: AdminTab) -> El {
                         .as_ref()
                         .map(|a| {
                             StatusPill::new(format!("Jellyfin {}", a.server.version))
+                                .key("admin-version")
                                 .tone(Tone::Neutral)
                                 .build(p)
                         })
@@ -54,10 +55,10 @@ pub fn view(s: &App, p: Paint, tab: AdminTab) -> El {
                     ghost_action("admin-refresh", "Refresh", None, p)
                         .on_press(|app: &mut App| app.send(DaemonReq::FetchAdminOverview)),
                 )
-                .child(
+                .children((tab == AdminTab::DailyOps).then(|| {
                     primary_cta("admin-scan", "Scan all libraries", None, p)
-                        .on_press(|app: &mut App| app.send(DaemonReq::AdminScan)),
-                ),
+                        .on_press(|app: &mut App| app.send(DaemonReq::AdminScan))
+                })),
         )
         .child(
             row().px(28.0).child(
@@ -94,13 +95,54 @@ pub fn view(s: &App, p: Paint, tab: AdminTab) -> El {
         },
     };
 
-    col().w_full().h_full().child(header).child(
-        col()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .child(content),
-    )
+    // Logs fill the pane and scroll inside it. Every other tab scrolls as one page.
+    let fills = tab == AdminTab::Logs && s.admin.is_some();
+    let mut body = col().w_full().grow(1.0).min_h(0.0);
+    if !fills {
+        body = body.scroll(ScrollSpec::default());
+    }
+    col()
+        .w_full()
+        .h_full()
+        .child(header)
+        .child(body.child(content))
+}
+
+/// A section label on the same left edge as the cards under it.
+fn heading(title: &str, accessory: Option<El>, p: Paint) -> El {
+    row()
+        .key("heading")
+        .w_full()
+        .h(30.)
+        .gap(GUT)
+        .center_y()
+        .child(p.section_label(title).grow(1.))
+        .children(accessory)
+}
+
+fn section(
+    key: impl Into<String>,
+    title: &str,
+    accessory: Option<El>,
+    rows: Vec<El>,
+    p: Paint,
+) -> El {
+    col()
+        .key(key.into())
+        .w_full()
+        .gap(GUT)
+        .child(heading(title, accessory, p))
+        .child(SettingsCard::new("card").rows(rows).build(p))
+}
+
+/// Sets a destructive control apart from the routine ones beside it.
+fn set_apart(control: El, p: Paint) -> El {
+    row()
+        .key("destructive")
+        .gap(12.)
+        .center_y()
+        .child(el().w(1.).h(18.).ml(4.).fill(p.spec.border_strong))
+        .child(control)
 }
 
 fn meter(p: Paint, fraction: f64) -> El {
@@ -159,7 +201,6 @@ fn work(s: &RemoteSession) -> Work {
             "RefFramesNotSupported",
             "AnamorphicVideoNotSupported",
             "InterlacedVideoNotSupported",
-            "ContainerBitrateExceedsLimit",
         ])
     {
         return Work::Video;
@@ -197,7 +238,11 @@ fn transcode_facts(s: &RemoteSession, work: Work) -> String {
     };
     match work {
         Work::Video | Work::Unknown => {
-            facts.extend(codec(&s.transcode_video_codec).map(|c| format!("to {c}")));
+            // Jellyfin names an output codec even when it copies the video.
+            facts.extend(codec(&s.transcode_video_codec).map(|c| match work {
+                Work::Video => format!("to {c}"),
+                _ => format!("{c} output"),
+            }));
             facts.extend(
                 s.transcode_fps
                     .filter(|f| f.is_finite() && *f > 0.)
@@ -211,6 +256,22 @@ fn transcode_facts(s: &RemoteSession, work: Work) -> String {
     }
     facts.extend(s.transcode_reasons.iter().map(|r| humanize(r)));
     facts.join(" · ")
+}
+
+/// Every distinct reason Jellyfin gave for these sessions, in the order it gave them.
+fn reported_reasons(sessions: &[&RemoteSession]) -> String {
+    let mut reasons: Vec<String> = Vec::new();
+    for reason in sessions.iter().flat_map(|s| &s.transcode_reasons) {
+        let reason = humanize(reason);
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    if reasons.is_empty() {
+        "no reason reported".to_owned()
+    } else {
+        reasons.join(", ")
+    }
 }
 
 fn now_playing(s: &RemoteSession) -> String {
@@ -229,8 +290,14 @@ fn daily_ops(s: &App, ov: &AdminOverview, p: Paint) -> El {
         .filter(|s| work(s) == Work::Video)
         .copied()
         .collect();
-    let unknown = active.iter().filter(|s| work(s) == Work::Unknown).count();
+    let unknown: Vec<_> = active
+        .iter()
+        .filter(|s| work(s) == Work::Unknown)
+        .copied()
+        .collect();
     let audio = active.iter().filter(|s| work(s) == Work::Audio).count();
+
+    let transcoding = video.len() + unknown.len() + audio;
 
     let mut metrics = row().w_full().center_y();
     for (i, (label, value, ink)) in [
@@ -245,11 +312,11 @@ fn daily_ops(s: &App, ov: &AdminOverview, p: Paint) -> El {
         ),
         (
             "TRANSCODING",
-            video.len() + unknown + audio,
-            if video.is_empty() {
+            transcoding,
+            if transcoding == 0 {
                 p.text()
             } else {
-                p.danger()
+                p.tone_mark(Tone::Warning)
             },
         ),
         ("USERS", ov.users.len(), p.text()),
@@ -261,6 +328,18 @@ fn daily_ops(s: &App, ov: &AdminOverview, p: Paint) -> El {
         if i > 0 {
             metrics = metrics.child(el().w(1.).h(44.).fill(p.spec.border));
         }
+        let mut count = row().h(26.).center_y().child(
+            text(value.to_string())
+                .font(num(22.0, 600.0, 26.0))
+                .color(ink),
+        );
+        if label == "TRANSCODING" && value > 0 {
+            count = count
+                .px(10.)
+                .radius(13.)
+                .fill(ink.alpha(0.16))
+                .border(1., ink.alpha(0.45));
+        }
         metrics = metrics.child(
             col()
                 .w(0.)
@@ -268,11 +347,7 @@ fn daily_ops(s: &App, ov: &AdminOverview, p: Paint) -> El {
                 .px(16.)
                 .gap(4.)
                 .child(text(label).font(mono(10.5, 500., 14.)).color(p.muted()))
-                .child(
-                    text(value.to_string())
-                        .font(num(22.0, 600.0, 26.0))
-                        .color(ink),
-                ),
+                .child(row().child(count)),
         );
     }
     let mut c = col()
@@ -309,14 +384,26 @@ fn daily_ops(s: &App, ov: &AdminOverview, p: Paint) -> El {
             .build(p),
         );
     }
-    if unknown > 0 {
+    if !unknown.is_empty() {
+        let lines: Vec<_> = unknown
+            .iter()
+            .map(|s| format!("{}, {}", s.user_name, now_playing(s)))
+            .collect();
         c = c.child(
             Callout::warning(
                 "transcode-unknown",
-                format!("{unknown} {} transcoding, cause unclear", plural(unknown)),
+                format!(
+                    "{} {} transcoding: {}",
+                    unknown.len(),
+                    plural(unknown.len()),
+                    reported_reasons(&unknown)
+                ),
             )
             .role("status")
-            .description("Jellyfin has not reported whether the video is being re-encoded.")
+            .description(format!(
+                "{}\nJellyfin has not said whether the video itself is re-encoded.",
+                lines.join("\n")
+            ))
             .build(p),
         );
     }
@@ -324,7 +411,7 @@ fn daily_ops(s: &App, ov: &AdminOverview, p: Paint) -> El {
     let mut sessions = col()
         .w_full()
         .gap(GUT)
-        .child(p.section_label("active sessions"));
+        .child(heading("Active sessions", None, p));
     if active.is_empty() {
         sessions = sessions.child(
             text("Nothing is playing.")
@@ -339,9 +426,9 @@ fn daily_ops(s: &App, ov: &AdminOverview, p: Paint) -> El {
 
     let idle: Vec<_> = ov.sessions.iter().filter(|s| !is_playing(s)).collect();
     if !idle.is_empty() {
-        let mut sec = SettingsSection::new("admin-idle", "Connected, idle");
+        let mut rows = Vec::new();
         for sess in idle {
-            sec = sec.row(
+            rows.push(
                 FactRow::new(
                     format!("idle-{}", sess.id),
                     if sess.user_name.is_empty() {
@@ -354,16 +441,17 @@ fn daily_ops(s: &App, ov: &AdminOverview, p: Paint) -> El {
                 .build(p),
             );
         }
-        c = c.child(sec.build(p));
+        c = c.child(section("admin-idle", "Connected, idle", None, rows, p));
     }
 
-    let mut server_sec = SettingsSection::new("admin-server", "Server")
-        .row(FactRow::new("name", "Server name", &ov.server.server_name).build(p))
-        .row(FactRow::new("ver", "Jellyfin version", &ov.server.version).build(p))
-        .row(FactRow::new("addr", "Local address", &ov.server.local_address).build(p));
+    let mut server = vec![
+        FactRow::new("name", "Server name", &ov.server.server_name).build(p),
+        FactRow::new("ver", "Jellyfin version", &ov.server.version).build(p),
+        FactRow::new("addr", "Local address", &ov.server.local_address).build(p),
+    ];
 
     for lib in &ov.libraries {
-        server_sec = server_sec.row(
+        server.push(
             FactRow::new(
                 format!("vf-{}", lib.item_id),
                 format!("Library · {}", lib.name),
@@ -373,7 +461,7 @@ fn daily_ops(s: &App, ov: &AdminOverview, p: Paint) -> El {
         );
     }
 
-    c.child(server_sec.build(p))
+    c.child(section("admin-server", "Server", None, server, p))
 }
 
 fn session_card(s: &App, sess: &RemoteSession, p: Paint) -> El {
@@ -420,7 +508,12 @@ fn session_card(s: &App, sess: &RemoteSession, p: Paint) -> El {
                         .min_w(0.)
                         .truncate(),
                 )
-                .child(StatusPill::new(label).tone(tone).build(p)),
+                .child(
+                    StatusPill::new(label)
+                        .key(format!("sess-work-{}", sess.id))
+                        .tone(tone)
+                        .build(p),
+                ),
         )
         .child(
             row()
@@ -500,7 +593,7 @@ fn session_card(s: &App, sess: &RemoteSession, p: Paint) -> El {
                     })
                     .build(p),
             )
-            .child(
+            .child(set_apart(
                 ConfirmButton::new(
                     format!("sess-stop-{confirm_key}"),
                     "Stop",
@@ -513,6 +606,7 @@ fn session_card(s: &App, sess: &RemoteSession, p: Paint) -> El {
                     },
                 )
                 .confirm_label("Stop playback?")
+                .danger_at_rest(true)
                 .on_confirm(move |app: &mut App, tx| {
                     let current = app.admin.as_ref().is_some_and(|a| {
                         a.sessions.iter().any(|s| {
@@ -528,7 +622,8 @@ fn session_card(s: &App, sess: &RemoteSession, p: Paint) -> El {
                     }
                 })
                 .build(p),
-            ),
+                p,
+            )),
     )
 }
 
@@ -602,19 +697,23 @@ fn message_form(s: &App, session_id: &str, p: Paint) -> El {
 fn users_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
     let add_user = primary_cta("admin-new-user", "+ New user", None, p)
         .h(30.)
+        .focusable(true)
+        .focus_on_press()
+        .focus_ring(2., 2., p.spec.accent)
         .on_press(|app: &mut App| {
             app.admin_forms.new_user_name = TextEdit::new("");
             app.admin_forms.new_user_password = TextEdit::new("").secure();
             app.admin_forms.new_user_error = None;
             app.dialog = Some(Dialog::CreateUser);
         });
-    let mut sec =
-        SettingsSection::new("admin-users-sec", "Accounts & playback policies").accessory(add_user);
-    for u in &ov.users {
-        sec = sec.row(user_row(s, ov, u, p));
-    }
-
-    col().w_full().px(28.).py(20.).child(sec.build(p))
+    let rows = ov.users.iter().map(|u| user_row(s, ov, u, p)).collect();
+    col().w_full().px(28.).py(20.).child(section(
+        "admin-users-sec",
+        "Accounts & playback policies",
+        Some(add_user),
+        rows,
+        p,
+    ))
 }
 
 fn user_row(s: &App, ov: &AdminOverview, u: &JellyfinUser, p: Paint) -> El {
@@ -630,17 +729,28 @@ fn user_row(s: &App, ov: &AdminOverview, u: &JellyfinUser, p: Paint) -> El {
 
     let mut badges = row().gap(6.).center_y();
     if u.is_admin {
-        badges = badges.child(StatusPill::new("admin").tone(Tone::Neutral).build(p));
+        badges = badges.child(
+            StatusPill::new("admin")
+                .key(format!("u-pill-admin-{}", u.id))
+                .tone(Tone::Neutral)
+                .build(p),
+        );
     }
     if is_self {
         badges = badges.child(
             StatusPill::new("current account")
+                .key(format!("u-pill-self-{}", u.id))
                 .tone(Tone::Warning)
                 .build(p),
         );
     }
     if u.is_disabled {
-        badges = badges.child(StatusPill::new("disabled").tone(Tone::Danger).build(p));
+        badges = badges.child(
+            StatusPill::new("disabled")
+                .key(format!("u-pill-disabled-{}", u.id))
+                .tone(Tone::Danger)
+                .build(p),
+        );
     }
 
     let resetting = s.admin_forms.reset_user_id.as_deref() == Some(&u.id);
@@ -700,7 +810,7 @@ fn user_row(s: &App, ov: &AdminOverview, u: &JellyfinUser, p: Paint) -> El {
                 })
                 .build(p),
             )
-            .child(
+            .child(set_apart(
                 ConfirmButton::new(
                     format!("u-del-{}", u.id),
                     "Delete",
@@ -713,12 +823,14 @@ fn user_row(s: &App, ov: &AdminOverview, u: &JellyfinUser, p: Paint) -> El {
                     },
                 )
                 .confirm_label("Confirm delete?")
+                .danger_at_rest(true)
                 .disabled(last_admin)
                 .on_confirm(move |app: &mut App, _| {
                     app.send(DaemonReq::AdminUserDelete(uid_del.clone()));
                 })
                 .build(p),
-            );
+                p,
+            ));
     }
 
     let mut desc = format!(
@@ -847,14 +959,12 @@ fn tasks_tab(ov: &AdminOverview, p: Paint) -> El {
     }
     let mut body = col().w_full().px(28.).py(20.).gap(18.);
     for (category, tasks) in groups {
-        let mut sec = SettingsSection::new(
-            format!("admin-tasks-{category}"),
-            if category.is_empty() {
-                "Other"
-            } else {
-                category
-            },
-        );
+        let title = if category.is_empty() {
+            "Other"
+        } else {
+            category
+        };
+        let mut rows = Vec::new();
         for t in tasks {
             let tid = t.id.clone();
             let is_running = t.state.eq_ignore_ascii_case("Running");
@@ -882,18 +992,25 @@ fn tasks_tab(ov: &AdminOverview, p: Paint) -> El {
                 .filter(|n| n.is_finite())
                 .map(|n| n.clamp(0., 100.));
             if stopping {
-                task = task.tag(StatusPill::new("stopping").tone(Tone::Warning).build(p));
+                task = task.tag(
+                    StatusPill::new("stopping")
+                        .key(format!("task-pill-{}", t.id))
+                        .tone(Tone::Warning)
+                        .build(p),
+                );
             } else if is_running {
                 task = task.tag(
                     StatusPill::new(
                         pct.map_or_else(|| "starting".into(), |n| format!("running · {n:.0}%")),
                     )
+                    .key(format!("task-pill-{}", t.id))
                     .tone(Tone::Accent)
                     .build(p),
                 );
             } else if let Some(last) = &t.last_execution_status {
                 task = task.tag(
                     StatusPill::new(format!("last: {last}"))
+                        .key(format!("task-pill-{}", t.id))
                         .tone(if last.eq_ignore_ascii_case("Failed") {
                             Tone::Danger
                         } else {
@@ -906,9 +1023,15 @@ fn tasks_tab(ov: &AdminOverview, p: Paint) -> El {
             if is_running && let Some(n) = pct {
                 line = line.child(meter(p, n / 100.));
             }
-            sec = sec.row(line);
+            rows.push(line);
         }
-        body = body.child(sec.build(p));
+        body = body.child(section(
+            format!("admin-tasks-{category}"),
+            title,
+            None,
+            rows,
+            p,
+        ));
     }
     body
 }
@@ -921,7 +1044,7 @@ fn keys_plugins_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
             app.admin_forms.new_key_error = None;
             app.dialog = Some(Dialog::CreateApiKey);
         });
-    let mut key_sec = SettingsSection::new("admin-keys-sec", "API keys").accessory(create);
+    let mut key_rows = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     for k in &ov.api_keys {
         // Rows are told apart by name and date, never by any part of the key itself.
@@ -933,31 +1056,40 @@ fn keys_plugins_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
         let id_state = id.clone();
         let (tok_copy, tok_revoke) = (k.access_token.clone(), k.access_token.clone());
         let copyable = !k.access_token.is_empty() && !k.access_token.contains('•');
-        key_sec = key_sec.row(
-            SettingsRow::new(format!("key-{id}"), k.app_name.clone())
-                .description(format!(
-                    "{} · created {}",
-                    mask_key(&k.access_token),
-                    k.date_created.chars().take(10).collect::<String>()
-                ))
-                .control(
-                    Button::new("Copy")
-                        .key(format!("key-copy-{id}"))
-                        .disabled(!copyable)
-                        .help(if copyable {
-                            "Copy the full key"
-                        } else {
-                            "runefind only sends the masked key"
-                        })
-                        .on_press_tx(move |app: &mut App, tx| {
-                            if copyable {
-                                app.copy_pending = Some(tok_copy.clone());
-                                tx.wake_after(std::time::Duration::ZERO);
-                            }
-                        })
-                        .build(p),
+        // runefind sends masked keys, which are no use on a clipboard.
+        let secret = if copyable {
+            Button::new("Copy")
+                .key(format!("key-copy-{id}"))
+                .help("Copy the full key")
+                .on_press_tx(move |app: &mut App, tx| {
+                    app.copy_pending = Some(tok_copy.clone());
+                    tx.wake_after(std::time::Duration::ZERO);
+                })
+                .build(p)
+        } else {
+            row()
+                .key(format!("key-mask-{id}"))
+                .h(24.)
+                .px(8.)
+                .radius(p.m.radii.sm)
+                .center_y()
+                .fill(p.spec.ink.alpha(0.06))
+                .child(
+                    text(mask_key(&k.access_token))
+                        .font(mono(11.5, 500., 16.))
+                        .color(p.muted()),
                 )
-                .control(
+        };
+        let created: String = k.date_created.chars().take(10).collect();
+        key_rows.push(
+            SettingsRow::new(format!("key-{id}"), k.app_name.clone())
+                .description(if copyable {
+                    format!("{} · created {created}", mask_key(&k.access_token))
+                } else {
+                    format!("created {created}")
+                })
+                .control(secret)
+                .control(set_apart(
                     ConfirmButton::new(
                         format!("key-rev-{id}"),
                         "Revoke",
@@ -970,37 +1102,45 @@ fn keys_plugins_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
                         },
                     )
                     .confirm_label("Confirm revoke?")
+                    .danger_at_rest(true)
                     .on_confirm(move |app: &mut App, _| {
                         app.send(DaemonReq::AdminApiKeyRevoke(tok_revoke.clone()));
                     })
                     .build(p),
-                )
+                    p,
+                ))
                 .build(p),
         );
     }
+    let mut key_sec = section("admin-keys-sec", "API keys", Some(create), key_rows, p);
     if ov.api_keys.iter().any(|k| k.access_token.contains('•')) {
-        key_sec = key_sec.below(
+        key_sec = key_sec.child(
             text("Full keys stay on the server. Copy them from Jellyfin's own dashboard.")
                 .font(p.meta())
                 .color(p.muted())
-                .mx(p.m.row_px),
+                .wrap(),
         );
     }
 
-    let mut plugin_sec = SettingsSection::new("admin-plugins-sec", "Installed plugins");
+    let mut plugins = Vec::new();
     for pl in &ov.plugins {
         let tone = if pl.status.eq_ignore_ascii_case("Active") {
             Tone::Success
         } else {
             Tone::Warning
         };
-        plugin_sec = plugin_sec.row(
+        plugins.push(
             SettingsRow::new(
                 format!("pl-{}", pl.id),
                 format!("{}  v{}", pl.name, pl.version),
             )
             .description(pl.description.clone())
-            .control(StatusPill::new(pl.status.clone()).tone(tone).build(p))
+            .control(
+                StatusPill::new(pl.status.clone())
+                    .key(format!("pl-pill-{}", pl.id))
+                    .tone(tone)
+                    .build(p),
+            )
             .build(p),
         );
     }
@@ -1010,8 +1150,14 @@ fn keys_plugins_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
         .px(28.0)
         .py(20.0)
         .gap(20.0)
-        .child(key_sec.build(p))
-        .child(plugin_sec.build(p))
+        .child(key_sec)
+        .child(section(
+            "admin-plugins-sec",
+            "Installed plugins",
+            None,
+            plugins,
+            p,
+        ))
 }
 
 /// `••••` and the last four characters. A short key shows none of itself.
@@ -1059,15 +1205,107 @@ fn log_lines(content: &str) -> Vec<(Level, bool, &str)> {
         .collect()
 }
 
-/// Newest first, with the server's own `log_*` files ahead of FFmpeg and plugin logs.
+/// Where a log came from, by Jellyfin's file naming, and its place in the picker.
+fn log_kind(name: &str) -> (u8, &'static str) {
+    if name.starts_with("log_") {
+        (4, "Server")
+    } else if name.starts_with("FFmpeg.Transcode") {
+        (3, "FFmpeg transcode")
+    } else if name.starts_with("FFmpeg.Remux") {
+        (2, "FFmpeg remux")
+    } else if name.starts_with("FFmpeg.DirectStream") {
+        (1, "FFmpeg direct stream")
+    } else {
+        (0, "Other")
+    }
+}
+
+/// Grouped by source, the server's own files first, and newest first within each.
 fn newest_logs(logs: &[ServerLogFile]) -> Vec<&ServerLogFile> {
     let mut logs: Vec<_> = logs.iter().collect();
     logs.sort_by_cached_key(|l| {
         let at = chrono::DateTime::parse_from_rfc3339(&l.date_modified)
             .map_or(i64::MIN, |t| t.timestamp_millis());
-        std::cmp::Reverse((l.name.starts_with("log_"), at))
+        std::cmp::Reverse((log_kind(&l.name).0, at))
     });
     logs
+}
+
+/// Local date and time of the last write.
+fn log_when(log: &ServerLogFile) -> (String, String) {
+    chrono::DateTime::parse_from_rfc3339(&log.date_modified).map_or_else(
+        |_| ("no date".to_owned(), String::new()),
+        |t| {
+            let t = t.with_timezone(&chrono::Local);
+            (
+                t.format("%b %-d, %Y").to_string(),
+                t.format("%H:%M").to_string(),
+            )
+        },
+    )
+}
+
+fn log_size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{} KB", bytes / 1024),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.),
+    }
+}
+
+/// `ERR 3`, or `ERR —` until the file has been read.
+fn count_label(tag: &str, count: Option<usize>) -> String {
+    count.map_or_else(|| format!("{tag} —"), |n| format!("{tag} {n}"))
+}
+
+fn log_row(log: &ServerLogFile, selected: bool, p: Paint) -> El {
+    let (_, kind) = log_kind(&log.name);
+    let (date, time) = log_when(log);
+    let size = log_size(log.size);
+    let name = log.name.clone();
+    let cell = |copy: String| {
+        text(copy)
+            .font(mono(11.5, 400., 16.))
+            .color(p.muted())
+            .nowrap()
+    };
+    let mut line = row()
+        .key(format!("log-file-{}", log.name))
+        .w_full()
+        .h(26.)
+        .px(12.)
+        .gap(12.)
+        .center_y()
+        .role("button")
+        .label(format!("{kind}, {date} {time}, {size}, {}", log.name))
+        .help(log.name.clone())
+        .cursor(Cursor::Pointer)
+        .hover_fill(p.spec.ink.alpha(0.06))
+        .focusable(true)
+        .focus_ring(2., -2., p.spec.accent)
+        .on_press(move |app: &mut App| read_log(app, name.clone()));
+    if selected {
+        line = line
+            .description("Selected")
+            .fill(p.accent_fill().alpha(0.14));
+    }
+    line.child(
+        // An unfamiliar file is only told apart by its name.
+        text(if kind == "Other" {
+            log.name.clone()
+        } else {
+            kind.to_owned()
+        })
+        .font(sans(12.5, if selected { 600. } else { 500. }, 16.))
+        .color(if selected { p.accent() } else { p.text() })
+        .grow(1.)
+        .shrink()
+        .min_w(0.)
+        .truncate(),
+    )
+    .child(row().w(92.).justify_end().child(cell(date)))
+    .child(row().w(40.).justify_end().child(cell(time)))
+    .child(row().w(60.).justify_end().child(cell(size)))
 }
 
 fn read_log(app: &mut App, name: String) {
@@ -1078,12 +1316,7 @@ fn read_log(app: &mut App, name: String) {
 fn logs_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
     let f = &s.admin_forms;
     let logs = newest_logs(&ov.logs);
-    let page = col()
-        .w_full()
-        .px(28.0)
-        .py(20.0)
-        .gap(16.0)
-        .child(p.section_label("jellyfin server logs"));
+    let page = col().w_full().px(28.0).pt(16.0).pb(16.0).gap(12.0);
     let Some(newest) = logs.first().map(|l| l.name.clone()) else {
         return page.child(
             text("The server listed no log files.")
@@ -1094,34 +1327,36 @@ fn logs_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
 
     let shown = f.log_requested.as_ref().or(f.selected_log.as_ref());
     let loading = shown != f.selected_log.as_ref() || shown.is_none();
-    let mut files = row().w_full().gap(GUT).flex_wrap();
+    let mut files = col().w_full();
     for log in &logs {
-        let name = log.name.clone();
-        files = files.child(
-            Button::new(format!("{} ({} KB)", log.name, log.size / 1024))
-                .key(format!("log-file-{}", log.name))
-                .size(ButtonSize::Small)
-                .tone(if shown == Some(&log.name) {
-                    ButtonTone::Primary
-                } else {
-                    ButtonTone::Neutral
-                })
-                .on_press(move |app: &mut App| read_log(app, name.clone()))
-                .build(p),
-        );
+        files = files.child(log_row(log, shown == Some(&log.name), p));
     }
+    let picker = surface::apply(
+        col()
+            .key("log-files")
+            .w_full()
+            // Short windows keep the room for the log itself.
+            .max_h(if s.win_h < 620. { 80. } else { 120. })
+            .fill(p.spec.bg_card)
+            .border(p.hair.max(1.0), p.spec.border)
+            .scroll(ScrollSpec::default())
+            .child(files),
+        p,
+        SurfaceLevel::Card,
+        p.m.radii.md,
+    );
 
     let entries = if loading {
         Vec::new()
     } else {
         log_lines(&f.log_content)
     };
-    let count = |level| entries.iter().filter(|e| e.1 && e.0 == level).count();
-    let mut filters = row().w_full().gap(GUT).flex_wrap();
+    let count = |level| (!loading).then(|| entries.iter().filter(|e| e.1 && e.0 == level).count());
+    let mut filters = row().gap(GUT).center_y();
     for (id, label) in [
         (0u8, "All".to_owned()),
-        (1, format!("ERR {}", count(Level::Error))),
-        (2, format!("WRN {}", count(Level::Warning))),
+        (1, count_label("ERR", count(Level::Error))),
+        (2, count_label("WRN", count(Level::Warning))),
     ] {
         filters = filters.child(
             Button::new(label)
@@ -1158,12 +1393,13 @@ fn logs_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
                     Level::Warning => p.tone_mark(Tone::Warning),
                     Level::Other => p.text(),
                 })
-                .wrap(),
+                .wrap()
+                .wrap_anywhere(),
         );
     }
     if empty {
         let note = if loading {
-            format!("Reading {}…", shown.unwrap_or(&newest))
+            "Reading…".to_owned()
         } else if entries.is_empty() {
             "This log is empty.".to_owned()
         } else {
@@ -1183,7 +1419,8 @@ fn logs_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
             .padding(16.0)
             .fill(p.spec.bg_card)
             .border(p.hair.max(1.0), p.spec.border)
-            .max_h(510.)
+            .grow(1.)
+            .min_h(0.)
             .scroll(ScrollSpec::stick_bottom())
             .child(lines),
         p,
@@ -1191,18 +1428,121 @@ fn logs_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
         p.m.radii.md,
     );
 
+    let viewer_head = row()
+        .key("log-head")
+        .w_full()
+        .gap(16.)
+        .center_y()
+        .child(
+            text(shown.unwrap_or(&newest).clone())
+                .key("log-name")
+                .role("heading")
+                .level(2)
+                .font(mono(12.5, 600., 18.))
+                .color(p.text())
+                .grow(1.)
+                .shrink()
+                .min_w(0.)
+                .wrap()
+                .wrap_anywhere(),
+        )
+        .child(filters);
+
     page.key("admin-logs")
+        .h_full()
+        .min_h(0.)
         .on_mount(move |app: &mut App, _: &mut Tx| {
             read_log(app, newest.clone());
         })
-        .child(files)
-        .child(filters)
+        .child(picker)
+        .child(viewer_head)
         .child(log_box)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn overview() -> AdminOverview {
+        AdminOverview {
+            server: Default::default(),
+            sessions: vec![],
+            transcoding_count: 0,
+            libraries: vec![],
+            users: vec![],
+            tasks: vec![],
+            plugins: vec![],
+            api_keys: vec![],
+            logs: vec![],
+        }
+    }
+
+    #[test]
+    fn new_user_escape_restores_the_actual_opener() {
+        let mut app = App::new();
+        app.route = Route::Admin(AdminTab::Users);
+        app.admin = Some(overview());
+        let mut rt = rune::Runtime::new(app, crate::view, (900., 700.), rune::Env::new(true, 1.));
+        rt.update(|_, _| {});
+        rt.frame(1. / 60.);
+        rt.click("admin-new-user");
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.dialog, Some(Dialog::CreateUser));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(1. / 60.);
+        assert!(rt.state.dialog.is_none());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.focused && e.key.as_deref() == Some("admin-new-user"))
+        );
+    }
+
+    #[test]
+    fn log_viewer_stays_above_fold_with_47_files() {
+        for size in [(900., 700.), (1440., 900.)] {
+            let mut app = App::new();
+            app.route = Route::Admin(AdminTab::Logs);
+            let mut ov = overview();
+            for index in 0..47 {
+                ov.logs.push(ServerLogFile {
+                    name: format!(
+                        "FFmpeg.Transcode-2026-12-24_{}.log",
+                        "1234567890".repeat(6) + &index.to_string()
+                    ),
+                    date_created: String::new(),
+                    date_modified: "2026-12-24T18:00:00Z".into(),
+                    size: 320_000,
+                });
+            }
+            app.admin = Some(ov);
+            let mut rt = rune::Runtime::new(app, crate::view, size, rune::Env::new(true, 1.));
+            rt.update(|_, _| {});
+            for _ in 0..4 {
+                rt.frame(1. / 60.);
+            }
+            let all = rt.elements();
+            let rect = |prefix: &str| {
+                all.iter()
+                    .find(|e| e.key.as_deref().is_some_and(|key| key.starts_with(prefix)))
+                    .unwrap_or_else(|| panic!("missing {prefix}"))
+                    .rect
+            };
+            assert!(rect("log-files")[3] <= 120.);
+            let [_, y, _, h] = rect("log-view-");
+            assert!(
+                y < 350. && h > size.1 - 410. && y + h <= size.1,
+                "{size:?}: {y}, {h}"
+            );
+            for key in ["log-name", "log-filter-2", "log-file-"] {
+                let [x, _, w, _] = rect(key);
+                assert!(x + w <= size.0 - 8., "{key}: {x}, {w}");
+            }
+        }
+    }
 
     fn stream(method: &str, reasons: &[&str]) -> RemoteSession {
         RemoteSession {
@@ -1230,7 +1570,38 @@ mod tests {
             Work::Unknown
         );
         assert_eq!(work(&RemoteSession::default()), Work::Idle);
+        assert_eq!(
+            of("Transcode", &["ContainerBitrateExceedsLimit"]),
+            Work::Unknown
+        );
         assert_eq!(humanize(video), "video codec not supported");
+    }
+
+    #[test]
+    fn unproven_transcodes_show_the_reported_reason() {
+        let subs = stream("Transcode", &["SubtitleCodecNotSupported"]);
+        let silent = stream("Transcode", &[]);
+        assert_eq!(
+            reported_reasons(&[&subs, &silent, &subs]),
+            "subtitle codec not supported"
+        );
+        assert_eq!(reported_reasons(&[&silent]), "no reason reported");
+    }
+
+    #[test]
+    fn unread_logs_have_unknown_counts() {
+        assert_eq!(count_label("ERR", None), "ERR —");
+        assert_eq!(count_label("ERR", Some(0)), "ERR 0");
+    }
+
+    #[test]
+    fn log_rows_are_concise() {
+        let name = "FFmpeg.Transcode-2026-12-24_18-00-00_abc_def.log";
+        assert_eq!(log_kind(name).1, "FFmpeg transcode");
+        assert_eq!(log_kind("log_20261224.log").1, "Server");
+        assert_eq!(log_size(900), "900 B");
+        assert_eq!(log_size(2048), "2 KB");
+        assert_eq!(log_size(3 * 1_048_576 / 2), "1.5 MB");
     }
 
     #[test]

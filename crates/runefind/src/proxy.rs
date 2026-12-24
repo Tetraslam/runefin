@@ -64,6 +64,12 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+/// Jellyfin ids are plain hex, so anything else in a media URL is a caller's mistake and must not
+/// reach Jellyfin. Looser than hex only to tolerate other id schemes.
+pub(crate) fn valid_media_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 /// Only the startup owner runs this, before workers can claim jobs. Neither old partials nor
 /// a file renamed before a crash prove that the video and its sidecars committed together.
 pub(crate) fn recover(state: &AppState) -> Result<()> {
@@ -1038,7 +1044,7 @@ pub async fn stream_handler(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    if !valid_id(&item_id) {
+    if !valid_media_id(&item_id) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let head_only = method == Method::HEAD;

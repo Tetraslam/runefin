@@ -104,7 +104,8 @@ fn screening_room_spec(dark: bool) -> &'static ThemeSpec {
                 .surfaces(0xece8df, 0xe6e1d7, 0xf4f1ea, 0xfaf8f3, 0xffffff)
                 // burnt amber, dark enough for 4.5:1 on every surface above
                 .inks(0x171614, 0x9f4d18)
-                .quiet_inks(0x615c54, 0x79736a)
+                // muted ink clears 5.5:1 on every surface above
+                .quiet_inks(0x5a554d, 0x79736a)
                 .shadow(PAPER_SHADOW)
                 .build_of(SurfaceStyle::TechnicalHairline, 0.35, RADII, false)
                 .voice(
@@ -325,7 +326,7 @@ const GLOW_STOPS: [(f32, f32); 4] = [(0.0, 1.0), (0.35, 0.62), (0.70, 0.18), (1.
 
 fn glow_peak(tint: Color, dark: bool) -> Color {
     let c = crate::ambient::tone(tint, dark);
-    c.alpha(c.a * if dark { 0.50 } else { 0.45 })
+    c.alpha(c.a * if dark { 0.18 } else { 0.10 })
 }
 
 /// Artwork light spilling behind a hero, detail or peek panel. Colours spring in Oklab.
@@ -352,41 +353,83 @@ pub fn glass_popover(p: Paint) -> El {
         .box_shadow(drop_layer(Color::BLACK, (18.0, 44.0, -8.0, 0.62)))
 }
 
-/// Multi-stop eased vertical vignette that melts a hero/detail backdrop seamlessly into `sheet_bg`.
-pub fn hero_vignette_vertical(sheet_bg: Color) -> El {
-    el().absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .linear_gradient(
-            PI,
-            [
-                (0.00, sheet_bg.alpha(0.06)),
-                (0.28, sheet_bg.alpha(0.14)),
-                (0.52, sheet_bg.alpha(0.42)),
-                (0.74, sheet_bg.alpha(0.76)),
-                (0.90, sheet_bg.alpha(0.95)),
-                (1.00, sheet_bg.alpha(1.00)),
-            ],
-        )
-        .a11y_hidden()
+/// `(stop, sheet alpha)`, top to bottom. Paper veils art far more than obsidian does, so its upper
+/// half stays nearly clear. Both land solid on the sheet.
+const fn vertical_stops(dark: bool) -> [(f32, f32); 6] {
+    if dark {
+        [
+            (0.00, 0.06),
+            (0.28, 0.14),
+            (0.52, 0.42),
+            (0.74, 0.76),
+            (0.90, 0.95),
+            (1.00, 1.00),
+        ]
+    } else {
+        [
+            (0.00, 0.00),
+            (0.28, 0.03),
+            (0.52, 0.20),
+            (0.74, 0.62),
+            (0.90, 0.93),
+            (1.00, 1.00),
+        ]
+    }
 }
 
-/// Left-to-right optical scrim keeping hero serif display type razor-sharp while letting artwork breathe on the right.
+/// `(stop, sheet alpha)`, left to right. Paper is denser under the copy, since dark ink has to
+/// survive dark film, then clears quickly over the picture.
+const fn left_stops(dark: bool) -> [(f32, f32); 5] {
+    if dark {
+        [
+            (0.00, 0.86),
+            (0.28, 0.68),
+            (0.54, 0.26),
+            (0.80, 0.04),
+            (1.00, 0.00),
+        ]
+    } else {
+        [
+            (0.00, 0.92),
+            (0.30, 0.84),
+            (0.52, 0.60),
+            (0.70, 0.16),
+            (1.00, 0.00),
+        ]
+    }
+}
+
+fn is_dark_sheet(sheet_bg: Color) -> bool {
+    rune_ui::color::luminance(sheet_bg) < 0.18
+}
+
+/// Multi-stop eased vertical vignette that melts a hero/detail backdrop seamlessly into `sheet_bg`.
+/// The curve follows the sheet's own lightness, so any direction theme lands on its own panel.
+pub fn hero_vignette_vertical(sheet_bg: Color) -> El {
+    let stops = vertical_stops(is_dark_sheet(sheet_bg));
+    cover().linear_gradient(PI, stops.map(|(at, a)| (at, sheet_bg.alpha(a))))
+}
+
+/// [`hero_vignette_vertical`] onto the Screening Room panel. Other themes must pass their panel.
+pub fn hero_vignette_vertical_for(dark: bool) -> El {
+    hero_vignette_vertical(screening_room_spec(dark).bg_panel)
+}
+
+/// Left-to-right optical scrim keeping hero serif display type razor-sharp while letting artwork
+/// breathe on the right. The curve follows the sheet's own lightness.
 pub fn hero_vignette_left(sheet_bg: Color) -> El {
-    el().absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .linear_gradient(
-            FRAC_PI_2,
-            [
-                (0.00, sheet_bg.alpha(0.86)),
-                (0.28, sheet_bg.alpha(0.68)),
-                (0.54, sheet_bg.alpha(0.26)),
-                (0.80, sheet_bg.alpha(0.04)),
-                (1.00, sheet_bg.alpha(0.00)),
-            ],
-        )
-        .a11y_hidden()
+    let stops = left_stops(is_dark_sheet(sheet_bg));
+    cover().linear_gradient(FRAC_PI_2, stops.map(|(at, a)| (at, sheet_bg.alpha(a))))
+}
+
+/// [`hero_vignette_left`] onto the Screening Room panel. Other themes must pass their panel.
+pub fn hero_vignette_left_for(dark: bool) -> El {
+    hero_vignette_left(screening_room_spec(dark).bg_panel)
+}
+
+/// `p.divider()` under its own key, for parents that hold more than one.
+pub fn divider_keyed(p: &Paint, key: impl Into<String>) -> El {
+    p.divider().key(key.into())
 }
 
 /// Feathered cinema HUD top gradient (softly dissolves into transparent, never a hard bar).
@@ -445,7 +488,7 @@ pub fn hint_pair(key: &str, label: &str, p: Paint) -> El {
     row().gap(5.0).center_y().child(keycap(key, p)).child(
         text(label.to_string())
             .font(sans(11.5, 450.0, 15.0))
-            .color(p.faint()),
+            .color(p.muted()),
     )
 }
 
@@ -518,6 +561,13 @@ pub fn primary_cta(
             Color::BLACK.alpha(if p.dark() { 0.45 } else { 0.14 }),
         )
         .child(text(label.into()).font(sans(13.0, 600.0, 16.0)).color(fg));
+    // The modal restores the last focused element. Give pointer-opened forms an opener too.
+    if matches!(r.key_ref(), Some("admin-new-key" | "admin-new-user")) {
+        r = r
+            .focusable(true)
+            .focus_on_press()
+            .focus_ring(2.0, 2.0, p.spec.accent);
+    }
     if let Some(sc) = shortcut {
         r = r.child(
             row()
@@ -912,6 +962,9 @@ mod tests {
     fn accent_and_copy_pass_wcag_on_every_surface() {
         for dark in [true, false] {
             let t = screening_room_spec(dark);
+            if dark {
+                assert!(contrast(t.ink_muted, t.bg_panel) >= 6.5);
+            }
             for bg in [
                 t.bg_window,
                 t.bg_sidebar,
@@ -928,7 +981,22 @@ mod tests {
                         bg.hex()
                     );
                 }
+                // `hint_pair` labels are small, so they hold a higher floor.
+                let hint = contrast(t.ink_muted, bg);
+                assert!(
+                    hint >= 5.5,
+                    "dark={dark} hint {} on {}: {hint}",
+                    t.ink_muted.hex(),
+                    bg.hex()
+                );
             }
+        }
+    }
+
+    #[test]
+    fn hero_vignettes_pick_their_curve_from_the_sheet() {
+        for dark in [true, false] {
+            assert_eq!(is_dark_sheet(screening_room_spec(dark).bg_panel), dark);
         }
     }
 

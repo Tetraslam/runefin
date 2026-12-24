@@ -206,16 +206,20 @@ fn build_top_hud(s: &App, p: Paint) -> El {
     let subtitle_line = sub_parts.join(" · ");
 
     let telemetry = build_telemetry_text(s);
+    // Mounted but unpainted under a tall sheet: the title keeps its room and tools their nodes.
+    let covered = sheet_covers_top_hud(s);
+    let seen = if covered { 0.0 } else { 1.0 };
     let dot_color = if pb.buffering { amber() } else { emerald() };
 
     let telemetry_pill = row()
         .key("hud-telemetry")
+        .opacity(seen)
         .h(32.0)
         .px(12.0)
         .gap(8.0)
         .radius(8.0)
         .center_y()
-        .backdrop_blur(14.0)
+        .backdrop_blur(if covered { 0.0 } else { 14.0 })
         .fill(Color::srgba_u8(12, 12, 15, 176))
         .cursor(Cursor::Pointer)
         .hover_fill(Color::srgba_u8(35, 33, 31, 220))
@@ -246,6 +250,7 @@ fn build_top_hud(s: &App, p: Paint) -> El {
     let stop_btn = maybe_motion(
         row()
             .key("hud-stop")
+            .opacity(seen)
             .h(32.0)
             .px(12.0)
             .radius(8.0)
@@ -273,6 +278,11 @@ fn build_top_hud(s: &App, p: Paint) -> El {
                 .color(muted())
                 .truncate(),
         );
+    }
+
+    if covered {
+        // The sheet reaches about this far left of the pills.
+        title_col = title_col.pr(200.0);
     }
 
     hud_top_gradient()
@@ -326,6 +336,25 @@ thread_local! {
     static TIMELINE_HOVER: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
     static PENDING_SEEK: std::cell::Cell<Option<PendingSeek>> = const { std::cell::Cell::new(None) };
     static VOLUME: std::cell::Cell<Option<VolumeHold>> = const { std::cell::Cell::new(None) };
+    /// Whether the open sheet has content below its fold, as its viewport last reported.
+    static MORE_BELOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The item the engine is playing, once both sides agree on it.
+fn playing_item(s: &App) -> Option<&MediaItem> {
+    let id = s.playback.item_id.as_deref();
+    s.active_item
+        .as_ref()
+        .filter(|item| id.is_none_or(|id| id == item.id))
+}
+
+/// Length to draw: the engine's, else the library's runtime while the file is still opening.
+/// Seeking always needs the engine's own duration.
+fn shown_duration(s: &App) -> Option<f64> {
+    let known = |secs: &f64| secs.is_finite() && *secs > 0.5;
+    Some(s.playback.duration_secs)
+        .filter(known)
+        .or_else(|| playing_item(s).map(|i| i.runtime_secs).filter(known))
 }
 
 /// Position to draw: the drag, then a seek the engine has not reached yet, then the engine.
@@ -460,8 +489,10 @@ fn volume_slider(s: &App, width: f32, p: Paint) -> El {
 fn build_bottom_hud(s: &App, p: Paint) -> El {
     let pb = &s.playback;
     let display_pos = shown_position(s);
-    let duration = pb.duration_secs.max(0.0);
-    let remaining = (duration - display_pos).max(0.0);
+    let remaining = shown_duration(s).map_or_else(
+        || "--:--".to_string(),
+        |total| format!("-{}", format_duration((total - display_pos).max(0.0))),
+    );
     let roomy = s.win_w >= 1350.0;
     let clip_times = s.win_w >= 1500.0;
     let compact = s.win_w < 1090.0;
@@ -482,11 +513,10 @@ fn build_bottom_hud(s: &App, p: Paint) -> El {
         )
         .child(build_timeline(s, p))
         .child(
-            row().min_w(60.0).justify_end().child(
-                text(format!("-{}", format_duration(remaining)))
-                    .font(mono(12.0, 500.0, 16.0))
-                    .color(muted()),
-            ),
+            row()
+                .min_w(60.0)
+                .justify_end()
+                .child(text(remaining).font(mono(12.0, 500.0, 16.0)).color(muted())),
         );
 
     let play_label = match (pb.paused, compact) {
@@ -742,10 +772,11 @@ fn build_timeline(s: &App, p: Paint) -> El {
     let pb = &s.playback;
     let is_scrubbing = s.scrub_preview_secs.is_some();
     let display_pos = shown_position(s);
-    let duration = pb.duration_secs;
-    let seekable = duration.is_finite() && duration > 0.5;
+    let seekable = pb.duration_secs.is_finite() && pb.duration_secs > 0.5;
+    let known = shown_duration(s);
+    let duration = known.unwrap_or(0.0);
     let frac_at = |secs: f64| {
-        if seekable {
+        if known.is_some() {
             (secs / duration).clamp(0.0, 1.0) as f32
         } else {
             0.0
@@ -789,7 +820,7 @@ fn build_timeline(s: &App, p: Paint) -> El {
     );
 
     let mut clip_span = None;
-    if seekable {
+    if known.is_some() {
         // Segment bands. One that overlaps an earlier band takes the lower half of the rail.
         let mut drawn: Vec<(f32, f32)> = Vec::new();
         for (i, seg) in s.active_segments.iter().enumerate() {
@@ -1084,9 +1115,27 @@ fn build_popover(s: &App, p: Paint) -> El {
 const POPOVER_BOTTOM: f32 = 126.0;
 const POPOVER_HEADER_H: f32 = 44.0;
 const POPOVER_FOOTER_H: f32 = 50.0;
+/// Foot of the telemetry and Stop pills, with a little air.
+const TOP_HUD_BOTTOM: f32 = 64.0;
 
-/// A dark glass sheet with a fixed header, a scrolling body and an optional fixed footer. Never
-/// taller than 380 pt or the room above the HUD.
+/// Tallest a sheet may be: 380 pt or the room above the HUD.
+fn popover_max_h(s: &App) -> f32 {
+    (s.win_h - POPOVER_BOTTOM - 14.0).clamp(180.0, 380.0)
+}
+
+/// Whether the open sheet can reach up into the telemetry and Stop pills.
+fn sheet_covers_top_hud(s: &App) -> bool {
+    let sheet_h = match s.player_popover {
+        PlayerPopover::None => return false,
+        // Two preset rows, one row of steps and a note.
+        PlayerPopover::Speed => popover_max_h(s).min(240.0),
+        _ => popover_max_h(s),
+    };
+    s.win_h - POPOVER_BOTTOM - sheet_h < TOP_HUD_BOTTOM
+}
+
+/// A dark glass sheet with an opaque fixed header, a scrolling body and an optional fixed footer.
+/// The body fades at a cut edge, and says so while there is more below.
 fn popover_shell(
     s: &App,
     p: Paint,
@@ -1100,6 +1149,7 @@ fn popover_shell(
     let mut header = row()
         .w_full()
         .h(POPOVER_HEADER_H)
+        .fill(Color::srgb(0x0e0e11))
         .pl(16.0)
         .pr(10.0)
         .gap(8.0)
@@ -1132,16 +1182,45 @@ fn popover_shell(
             }),
     );
 
-    let max_h = (s.win_h - POPOVER_BOTTOM - 14.0).clamp(180.0, 380.0);
+    let max_h = popover_max_h(s);
     let footer_h = footer.as_ref().map_or(0.0, |_| POPOVER_FOOTER_H + 1.0);
-    let mut content = col().w_full().child(header).child(rule()).child(
+    let mut viewport = col().w_full().child(
         col()
             .key(format!("{key}-scroll"))
             .w_full()
             .max_h(max_h - POPOVER_HEADER_H - 1.0 - footer_h)
             .scroll(ScrollSpec::default())
+            .scroll_edge_fade(24.0)
+            // A focused row stops clear of the fade and the hint.
+            .scroll_margin(30.0)
+            // The body's own bottom padding does not count as more.
+            .on_scroll_tail_gap_if(12.0, |_: &mut App, more| MORE_BELOW.replace(more) != more)
             .child(body),
     );
+    if MORE_BELOW.get() {
+        viewport = viewport.child(
+            row()
+                .key(format!("{key}-more"))
+                .pin(Some(0.0), None, Some(0.0), Some(5.0))
+                .justify_center()
+                .inert()
+                .child(
+                    row()
+                        .h(20.0)
+                        .px(9.0)
+                        .radius(10.0)
+                        .center_y()
+                        .fill(Color::srgb(0x232227))
+                        .border(1.0, Color::WHITE.alpha(0.14))
+                        .child(
+                            text("↓ Scroll for more")
+                                .font(sans(10.5, 500.0, 13.0))
+                                .color(muted()),
+                        ),
+                ),
+        );
+    }
+    let mut content = col().w_full().child(header).child(rule()).child(viewport);
     if let Some(footer) = footer {
         content = content
             .child(rule())
@@ -1749,13 +1828,70 @@ fn step_sub_delay(app: &mut App, tx: &mut Tx, by: Option<f64>) {
     );
 }
 
+/// ALSA plugins mpv lists beside real outputs. They resample or remix; nothing is plugged in there.
+const ALSA_CONVERTERS: [&str; 6] = [
+    "alsa/lavrate",
+    "alsa/samplerate",
+    "alsa/speexrate",
+    "alsa/speex",
+    "alsa/upmix",
+    "alsa/vdownmix",
+];
+
+/// The PipeWire sink behind an mpv device name. mpv lists each sink once per API.
+fn sink_identity(name: &str) -> &str {
+    name.strip_prefix("pipewire/")
+        .or_else(|| name.strip_prefix("pulse/"))
+        .unwrap_or(name)
+}
+
+/// One row per sink: the active name if it is one of the duplicates, else the native PipeWire one.
+fn distinct_audio_devices(devs: &[AudioDeviceInfo], current: &str) -> Vec<AudioDeviceInfo> {
+    let label = |d: &AudioDeviceInfo| {
+        d.description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let sound_server =
+        |d: &AudioDeviceInfo| d.name.starts_with("pipewire/") || d.name.starts_with("pulse/");
+    let mut out: Vec<AudioDeviceInfo> = Vec::new();
+    for d in devs {
+        let active = d.name == current;
+        if !active && ALSA_CONVERTERS.contains(&d.name.as_str()) {
+            continue;
+        }
+        let description = label(d);
+        let twin = out.iter_mut().find(|kept| {
+            sink_identity(&kept.name) == sink_identity(&d.name)
+                || (sound_server(kept)
+                    && sound_server(d)
+                    && !description.is_empty()
+                    && label(kept) == description)
+        });
+        match twin {
+            None => out.push(d.clone()),
+            Some(kept) => {
+                let native = |name: &str| name.starts_with("pipewire/");
+                if kept.name != current && (active || native(&d.name) && !native(&kept.name)) {
+                    *kept = d.clone();
+                }
+            }
+        }
+    }
+    out
+}
+
 fn popover_audio_output(s: &App, p: Paint) -> El {
     let current = match s.playback.audio_device.as_str() {
         "" => "auto",
         name => name,
     };
-    let mut devs: Vec<(AudioDeviceInfo, bool)> =
-        s.audio_devices.iter().map(|d| (d.clone(), true)).collect();
+    let mut devs: Vec<(AudioDeviceInfo, bool)> = distinct_audio_devices(&s.audio_devices, current)
+        .into_iter()
+        .map(|d| (d, true))
+        .collect();
     if !devs.iter().any(|(d, _)| d.name == "auto") {
         let auto = AudioDeviceInfo {
             name: "auto".into(),
@@ -1979,24 +2115,30 @@ fn popover_chapters(s: &App, p: Paint) -> El {
             "" => format!("Chapter {}", idx + 1),
             name => name.to_string(),
         };
-        list = list.child(
-            popover_row(format!("pop-ch-{idx}"), active, p)
-                .w_full()
-                .help(name.clone())
-                .child(
-                    text(format_duration(start))
-                        .font(mono(11.5, 500.0, 15.0))
-                        .color(if active { amber() } else { faint() })
-                        .w(58.0),
-                )
-                .child(popover_row_title(&name, active).grow(1.0).min_w(0.0))
-                .on_press(move |app: &mut App| {
-                    app.touch_hud();
-                    if let Some(ref pl) = app.player {
-                        pl.send(PlayerCmd::SeekAbsolute(start));
-                    }
-                }),
-        );
+        let key = format!("pop-ch-{idx}");
+        let mut line = popover_row(key.clone(), active, p)
+            .w_full()
+            .help(name.clone())
+            .child(
+                text(format_duration(start))
+                    .font(mono(11.5, 500.0, 15.0))
+                    .color(if active { amber() } else { faint() })
+                    .w(58.0),
+            )
+            .child(popover_row_title(&name, active).grow(1.0).min_w(0.0))
+            .on_press(move |app: &mut App| {
+                app.touch_hud();
+                if let Some(ref pl) = app.player {
+                    pl.send(PlayerCmd::SeekAbsolute(start));
+                }
+            });
+        if active {
+            // Runs as the sheet opens, not when playback crosses into the next chapter.
+            line = line.on_mount(move |_: &mut App, tx: &mut Tx| {
+                tx.scroll_into_view_in("pop-chapters-scroll", key.clone());
+            });
+        }
+        list = list.child(line);
     }
 
     let count = (!chapters.is_empty()).then(|| chapters.len().to_string());
@@ -2013,8 +2155,47 @@ fn popover_chapters(s: &App, p: Paint) -> El {
 
 // ---- Stats and Up Next ----
 
-/// Measured playback numbers, top left. Takes no input, so presses reach the video under it.
-fn stats_card(s: &App, p: Paint) -> El {
+/// Until mpv describes a frame: what the library knows about the file, labelled as such.
+fn waiting_stats(s: &App) -> Vec<(&'static str, String)> {
+    let pb = &s.playback;
+    let audio_only = !pb.tracks.is_empty() && pb.tracks.iter().all(|t| t.kind != "video");
+    let status = if audio_only {
+        "No video track"
+    } else {
+        "Waiting for first frame…"
+    };
+    let mut rows = vec![("Status", status.to_string())];
+    let source = playing_item(s)
+        .and_then(|item| item.streams.iter().find(|st| st.stream_type == "Video"))
+        .filter(|_| !audio_only);
+    if let Some(v) = source {
+        let mut format = Vec::new();
+        if !v.codec.trim().is_empty() {
+            format.push(v.codec.trim().to_ascii_uppercase());
+        }
+        if let Some(bits) = v.bit_depth.filter(|bits| *bits > 0) {
+            format.push(format!("{bits}-bit"));
+        }
+        if let Some(range) = v.video_range_type.as_deref().filter(|r| !r.is_empty()) {
+            format.push(range.to_string());
+        }
+        if !format.is_empty() {
+            rows.push(("Source", format.join(" · ")));
+        }
+        if let (Some(w @ 1..), Some(h @ 1..)) = (v.width, v.height) {
+            rows.push(("Size", format!("{w}×{h}")));
+        }
+        if let Some(rate) = v.bit_rate.filter(|rate| *rate > 0) {
+            rows.push(("Bitrate", format!("{:.2} Mb/s", rate as f64 / 1e6)));
+        }
+    }
+    if pb.cache_ahead_secs > 0.0 {
+        rows.push(("Cache", format!("{:.1}s ahead", pb.cache_ahead_secs)));
+    }
+    rows
+}
+
+fn measured_stats(s: &App) -> Vec<(&'static str, String)> {
     let st = &s.playback.stats;
     let text_or_na = |v: &str| {
         let v = v.trim();
@@ -2028,7 +2209,7 @@ fn stats_card(s: &App, p: Paint) -> El {
     };
     // Zero means mpv has no measurement, except for drops, which really can be zero.
     let measured = |known: bool, v: String| if known { v } else { "n/a".to_string() };
-    let rows = [
+    vec![
         ("Video", text_or_na(&st.video_codec)),
         ("Size", text_or_na(&st.video_dims)),
         ("FPS", measured(st.fps > 0.0, format!("{:.3}", st.fps))),
@@ -2054,7 +2235,17 @@ fn stats_card(s: &App, p: Paint) -> El {
                 s.playback.cache_ahead_secs.max(0.0)
             ),
         ),
-    ];
+    ]
+}
+
+/// Playback numbers, top left. Takes no input, so presses reach the video under it.
+fn stats_card(s: &App, p: Paint) -> El {
+    let st = &s.playback.stats;
+    let rows = if st.video_codec.trim().is_empty() && st.video_dims.trim().is_empty() {
+        waiting_stats(s)
+    } else {
+        measured_stats(s)
+    };
 
     let mut body = col().w_full().px(14.0).py(12.0).gap(5.0).child(
         row()
@@ -2246,11 +2437,10 @@ pub fn pip_overlay(s: &App, p: Paint) -> Option<El> {
     let pb = &s.playback;
     let w = 328.0;
     let h = 224.0;
-    let frac = if pb.duration_secs > 0.5 {
-        (pb.position_secs / pb.duration_secs).clamp(0.0, 1.0) as f32
-    } else {
-        0.0
-    };
+    let duration = shown_duration(s);
+    let frac = duration.map_or(0.0, |total| {
+        (pb.position_secs / total).clamp(0.0, 1.0) as f32
+    });
 
     let display_title = clean_display_title(if !pb.title.is_empty() {
         pb.title.as_str()
@@ -2260,11 +2450,11 @@ pub fn pip_overlay(s: &App, p: Paint) -> Option<El> {
             .map(|i| i.name.as_str())
             .unwrap_or("Now Playing")
     });
-    let timecode = if pb.duration_secs > 0.5 {
+    let timecode = if let Some(total) = duration {
         format!(
             "{} / {}",
             format_duration(pb.position_secs),
-            format_duration(pb.duration_secs)
+            format_duration(total)
         )
     } else {
         format_duration(pb.position_secs)
@@ -2535,13 +2725,17 @@ mod tests {
     use super::*;
 
     fn cinema() -> rune::Runtime<App> {
+        cinema_at(760.0, 520.0)
+    }
+
+    fn cinema_at(w: f32, h: f32) -> rune::Runtime<App> {
         let mut app = App::new();
         app.route = Route::Player;
         app.playback.active = true;
         app.playback.duration_secs = 120.0;
         app.active_item = Some(MediaItem::default());
-        app.win_w = 760.0;
-        app.win_h = 520.0;
+        app.win_w = w;
+        app.win_h = h;
         let size = (app.win_w, app.win_h);
         let spec = rune::AppSpec {
             fonts: crate::fonts::FONTS,
@@ -2565,7 +2759,10 @@ mod tests {
             x >= 0.0 && y >= 0.0 && w >= 24.0 && h >= 24.0,
             "{key}: {x} {y} {w} {h}"
         );
-        assert!(x + w <= 760.0 && y + h <= 520.0, "{key}: {x} {y} {w} {h}");
+        assert!(
+            x + w <= rt.state.win_w && y + h <= rt.state.win_h,
+            "{key}: {x} {y} {w} {h}"
+        );
         [x, y, w, h]
     }
 
@@ -2679,5 +2876,204 @@ mod tests {
         assert!(!rt.state.stats_for_nerds);
         rt.click("hud-telemetry");
         assert!(rt.state.stats_for_nerds);
+    }
+
+    const PANELS: [(PlayerPopover, &str, &str); 4] = [
+        (PlayerPopover::Tracks, "hud-tracks", "pop-tracks"),
+        (PlayerPopover::AudioOutput, "hud-audio-out", "pop-audio"),
+        (PlayerPopover::Speed, "hud-speed", "pop-speed"),
+        (PlayerPopover::Chapters, "hud-chapters", "pop-chapters"),
+    ];
+
+    fn add_chapters(rt: &mut rune::Runtime<App>, count: usize) {
+        rt.update(|s, _| {
+            s.active_item.as_mut().unwrap().chapters = (0..count)
+                .map(|i| Chapter {
+                    start_secs: i as f64 * 5.0,
+                    name: String::new(),
+                })
+                .collect();
+        });
+        settle(rt);
+    }
+
+    fn settle(rt: &mut rune::Runtime<App>) {
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn tap_at(rt: &mut rune::Runtime<App>, x: f32, y: f32) {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    /// No engine runs here, so a leaked play/pause press is not observable. Every other control
+    /// under the backdrop would change the state checked below.
+    #[test]
+    fn every_sheet_keeps_inside_presses_and_consumes_outside_ones() {
+        for (w, h) in [(800.0, 600.0), (1360.0, 860.0)] {
+            let mut rt = cinema_at(w, h);
+            add_chapters(&mut rt, 3);
+            for (panel, button, sheet) in PANELS {
+                let at = format!("{sheet} at {w}x{h}");
+                rt.click(button);
+                settle(&mut rt);
+                assert_eq!(rt.state.player_popover, panel, "{at}");
+                let [x, y, _, sheet_h] = bounds(&rt, sheet);
+                for (px, py) in [(x + 60.0, y + 22.0), (x + 5.0, y + sheet_h / 2.0)] {
+                    tap_at(&mut rt, px, py);
+                    assert_eq!(rt.state.player_popover, panel, "inside {at}");
+                }
+                rt.click(&format!("{sheet}-close"));
+                assert_eq!(rt.state.player_popover, PlayerPopover::None, "{at}");
+
+                for outside in [
+                    "video",
+                    button,
+                    "hud-telemetry",
+                    "hud-stop",
+                    "hud-play-toggle",
+                    "hud-mute",
+                    "hud-clip",
+                    "scrub-track",
+                ] {
+                    rt.click(button);
+                    rt.frame(1.0 / 60.0);
+                    assert_eq!(rt.state.player_popover, panel, "{at}");
+                    if outside == "video" {
+                        tap_at(&mut rt, w * 0.2, h * 0.42);
+                    } else {
+                        rt.click(outside);
+                    }
+                    let s = &rt.state;
+                    assert_eq!(s.player_popover, PlayerPopover::None, "{outside}, {at}");
+                    assert!(s.playback.active && s.active_item.is_some(), "{at}");
+                    assert_eq!(s.route, Route::Player, "{outside}, {at}");
+                    assert!(!s.stats_for_nerds, "{outside}, {at}");
+                    assert!(!s.playback.muted, "{outside}, {at}");
+                    assert_eq!(s.playback.clip_mark_in, None, "{outside}, {at}");
+                    assert_eq!(s.scrub_preview_secs, None, "{outside}, {at}");
+                    assert!(PENDING_SEEK.get().is_none(), "{outside}, {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tall_sheet_unpaints_the_pills_it_covers_but_keeps_them_mounted() {
+        for (size, shown) in [((760.0, 520.0), 0.0), ((800.0, 600.0), 1.0)] {
+            let mut rt = cinema_at(size.0, size.1);
+            rt.click("hud-tracks");
+            settle(&mut rt);
+            for key in ["hud-telemetry", "hud-stop"] {
+                let elements = rt.elements();
+                let pill = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"));
+                assert!((pill.opacity - shown).abs() < 0.02, "{key} at {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn chapters_hint_shows_only_while_rows_are_hidden_below() {
+        let mut rt = cinema();
+        add_chapters(&mut rt, 3);
+        rt.click("hud-chapters");
+        settle(&mut rt);
+        assert!(rt.find("pop-chapters-more").is_none());
+
+        add_chapters(&mut rt, 24);
+        assert!(rt.find("pop-chapters-more").is_some());
+        let [x, y, w, h] = bounds(&rt, "pop-chapters");
+        rt.wheel(x + w / 2.0, y + h / 2.0, -5_000.0);
+        settle(&mut rt);
+        assert!(rt.find("pop-chapters-more").is_none());
+        // The layout target is unscrolled. Check the painted row.
+        let last = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("pop-ch-23"))
+            .unwrap()
+            .rect;
+        assert!(
+            last[1] >= y + POPOVER_HEADER_H && last[1] + last[3] <= y + h,
+            "{last:?}"
+        );
+    }
+
+    #[test]
+    fn library_runtime_fills_in_until_the_engine_knows_the_duration() {
+        let mut app = App::new();
+        app.playback.item_id = Some("film".into());
+        app.playback.duration_secs = 0.0;
+        assert_eq!(shown_duration(&app), None);
+        app.active_item = Some(MediaItem {
+            id: "film".into(),
+            runtime_secs: 5_940.0,
+            ..Default::default()
+        });
+        assert_eq!(shown_duration(&app), Some(5_940.0));
+        app.playback.duration_secs = 5_932.5;
+        assert_eq!(shown_duration(&app), Some(5_932.5));
+        app.playback.duration_secs = 0.0;
+        app.playback.item_id = Some("another".into());
+        assert_eq!(shown_duration(&app), None);
+    }
+
+    #[test]
+    fn stats_wait_for_a_frame_with_library_metadata() {
+        let mut app = App::new();
+        app.active_item = Some(MediaItem {
+            streams: vec![runefin_core::models::MediaStream {
+                stream_type: "Video".into(),
+                codec: "hevc".into(),
+                bit_depth: Some(10),
+                width: Some(1920),
+                height: Some(804),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let rows = waiting_stats(&app);
+        assert_eq!(rows[0].1, "Waiting for first frame…");
+        assert!(rows.contains(&("Source", "HEVC · 10-bit".into())));
+        assert!(rows.contains(&("Size", "1920×804".into())));
+        assert!(rows.iter().all(|(_, value)| value != "n/a"));
+    }
+
+    #[test]
+    fn audio_sinks_are_listed_once_and_keep_the_active_name() {
+        let devs: Vec<_> = [
+            "auto",
+            "pulse/usb-dac",
+            "pipewire/usb-dac",
+            "pipewire/usb-dac.2",
+            "alsa/speex",
+        ]
+        .map(|name| AudioDeviceInfo {
+            name: name.into(),
+            description: match name {
+                "auto" => "System default",
+                "pipewire/usb-dac.2" => "  usb   DAC ",
+                _ => "USB DAC",
+            }
+            .into(),
+        })
+        .into();
+        let names = |current: &str| -> Vec<String> {
+            distinct_audio_devices(&devs, current)
+                .into_iter()
+                .map(|d| d.name)
+                .collect()
+        };
+        assert_eq!(names("auto"), ["auto", "pipewire/usb-dac"]);
+        assert_eq!(names("pulse/usb-dac"), ["auto", "pulse/usb-dac"]);
+        assert_eq!(names("pipewire/usb-dac.2"), ["auto", "pipewire/usb-dac.2"]);
+        assert!(names("alsa/speex").contains(&"alsa/speex".to_string()));
     }
 }

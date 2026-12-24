@@ -3,7 +3,7 @@ use rune_ui::{EmptyState, Paint, StatusPill, Tone, icons};
 use runefin_core::models::{DownloadJob, format_duration};
 
 use crate::client::DaemonReq;
-use crate::state::App;
+use crate::state::{App, Route};
 use crate::theme::{clean_display_title, ghost_action, num, primary_cta, sans, serif};
 
 fn heading(title: &'static str, summary: String, p: Paint) -> El {
@@ -33,6 +33,41 @@ fn page(header: El, list: El, p: Paint) -> El {
                 .scroll(ScrollSpec::default())
                 .child(list.px(24.).py(16.)),
         )
+}
+
+/// A page with nothing in it: the message sits mid-pane.
+fn empty_page(header: El, empty: El, p: Paint) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .child(header)
+        .child(p.divider())
+        .child(col().w_full().grow(1.).min_h(0.).center().child(empty))
+}
+
+/// The first film or TV library, or Home before the libraries have loaded.
+fn browse_route(s: &App) -> Route {
+    let libraries = s
+        .home
+        .as_ref()
+        .map(|h| h.libraries.as_slice())
+        .unwrap_or(&[]);
+    libraries
+        .iter()
+        .find(|l| !l.is_youtube)
+        .or(libraries.first())
+        .map_or(Route::Home, |l| Route::Library(l.id.clone()))
+}
+
+fn browse_cta(key: &'static str, p: Paint) -> El {
+    primary_cta(key, "Browse library", None, p)
+        .role("button")
+        .focusable(true)
+        .focus_ring(2., 2., p.spec.accent)
+        .on_press(|app: &mut App| {
+            let next = browse_route(app);
+            app.navigate(next);
+        })
 }
 
 fn entry(key: String, selected: bool, p: Paint) -> El {
@@ -82,14 +117,11 @@ pub fn view_queue(s: &App, p: Paint) -> El {
         p,
     );
     if n == 0 {
-        return page(
+        return empty_page(
             header,
             EmptyState::new("queue-empty", &icons::INBOX, "Nothing queued for tonight")
                 .description("Press Q on a movie, episode or video to add it here.")
-                .action(
-                    primary_cta("queue-browse", "Search library", None, p)
-                        .on_press(|app: &mut App| app.palette.open()),
-                )
+                .action(browse_cta("queue-browse", p))
                 .build(p),
             p,
         );
@@ -285,24 +317,21 @@ fn file_info(d: &DownloadJob, p: Paint) -> El {
 pub fn view_downloads(s: &App, p: Paint) -> El {
     let storage = Storage::of(&s.downloads);
     let n = s.downloads.len();
-    let header = heading(
-        "offline downloads",
-        format!(
-            "{n} {} · {} on disk",
-            if n == 1 { "file" } else { "files" },
-            size_label(storage.completed + storage.partial)
-        ),
-        p,
-    )
-    .child(
+    let mut summary = format!("{n} {}", if n == 1 { "file" } else { "files" });
+    let on_disk = storage.completed + storage.partial;
+    if on_disk > 0 {
+        summary.push_str(&format!(" · {} on disk", size_label(on_disk)));
+    }
+    let header = heading("offline downloads", summary, p).child(
         ghost_action("dl-refresh", "Refresh", None, p)
             .on_press(|app: &mut App| app.send(DaemonReq::FetchDownloads)),
     );
     if n == 0 {
         let empty = EmptyState::new("dl-empty", &icons::DOWNLOAD, "No offline copies yet")
             .description("Press D on a title to save it. Watch progress syncs when you reconnect.")
+            .action(browse_cta("dl-browse", p))
             .build(p);
-        return page(header, empty, p);
+        return empty_page(header, empty, p);
     }
     let mut list = col().w_full().gap(4.);
     if storage != Storage::default() {
@@ -346,6 +375,28 @@ pub fn view_downloads(s: &App, p: Paint) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_messages_sit_at_pane_center() {
+        for (route, key) in [
+            (Route::Queue, "queue-empty"),
+            (Route::Downloads, "dl-empty"),
+        ] {
+            let mut app = App::new();
+            app.route = route;
+            let mut rt =
+                rune::Runtime::new(app, crate::view, (1440., 900.), rune::Env::new(true, 1.));
+            rt.update(|_, _| {});
+            rt.frame(1. / 60.);
+            let [_, y, _, h] = rt
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .target;
+            assert!((y + h / 2. - 470.).abs() < 20., "{key}: y={y}, h={h}");
+        }
+    }
 
     fn job(status: &str, bytes_downloaded: u64, total_bytes: u64) -> DownloadJob {
         DownloadJob {

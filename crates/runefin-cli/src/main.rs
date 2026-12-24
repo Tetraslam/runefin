@@ -92,7 +92,7 @@ enum Commands {
     /// Filter movies/shows for a room watch-night (unwatched by you + named friends)
     RoomFilter {
         /// Comma-separated Jellyfin usernames who also shouldn't have seen it (e.g. arav)
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, visible_alias = "users", value_delimiter = ',')]
         unwatched_by: Vec<String>,
         #[arg(long)]
         max_mins: Option<f64>,
@@ -513,7 +513,9 @@ fn report_error(j: bool, code: &str, message: &str, status: Option<u16>) {
             json!({"error":{"code":code,"message":message,"status":status,"retryable":false}})
         );
     } else {
-        eprintln!("error: {message}");
+        // clap's messages already start with the prefix.
+        let message = message.strip_prefix("error: ").unwrap_or(&message);
+        eprintln!("error: {}", message.trim_end());
     }
 }
 
@@ -525,10 +527,14 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::Status => {
-            let health = api.get("/health").await?;
+            let mut health = api.get("/health").await?;
             let mut playback = api.get("/playback").await?;
             anyhow::ensure!(playback["active"].is_boolean(), "invalid playback snapshot");
-            let disconnected = health["ui_connected"] == false || playback["ui_connected"] == false;
+            // Older daemons omit this. Report null rather than guess.
+            if let Some(map) = health.as_object_mut() {
+                map.entry("ui_connected").or_insert(Value::Null);
+            }
+            let disconnected = health["ui_connected"] == false;
             playback["stale"] =
                 json!(playback["active"] == true && (disconnected || power::stale(&playback)));
             if playback["stale"] == true {
@@ -542,6 +548,14 @@ async fn run(cli: Cli) -> Result<()> {
                 println!(
                     "jellyfin configured: {} · last sync (epoch ms): {}",
                     health["jellyfin_configured"], health["last_sync_epoch_ms"]
+                );
+                println!(
+                    "ui: {}",
+                    match health["ui_connected"].as_bool() {
+                        Some(true) => "connected",
+                        Some(false) => "disconnected",
+                        None => "unknown (runefind does not report it)",
+                    }
                 );
                 let pb = &v["playback"];
                 if pb["stale"] == true {

@@ -1,13 +1,37 @@
 use std::collections::HashSet;
 
-use rune::Tx;
-use rune_ui::{DirectionTheme, PaletteItem, icons};
+use rune::{El, Tx, text};
+use rune_ui::{DirectionTheme, Paint, PaletteItem, icons};
 
-use runefin_core::models::MediaItem;
+use runefin_core::models::{HomePayload, MediaItem};
 
 use crate::client::DaemonReq;
 use crate::state::{AdminTab, App, Dialog, Route};
 use crate::theme::{RunefinTheme, clean_display_title};
+
+/// Rune UI's footer calls every match a command, even when listing films.
+/// Keep its ranked count and change only the label in this app's palette.
+pub fn label_results(layer: &mut [El], p: Paint) {
+    let mut nodes = layer;
+    for key in ["palette-layer", "palette", "palette-foot", "count"] {
+        let Some(node) = nodes.iter_mut().find(|el| el.key_ref() == Some(key)) else {
+            return;
+        };
+        if key == "count" {
+            if let Some(spec) = &node.text
+                && let Some((count, _)) = spec.content.split_once(' ')
+            {
+                let noun = if count == "1" { "result" } else { "results" };
+                *node = text(format!("{count} {noun}"))
+                    .key("count")
+                    .font(p.tabular(p.meta()))
+                    .color(p.faint());
+            }
+            return;
+        }
+        nodes = &mut node.children;
+    }
+}
 
 pub fn items(s: &App) -> Vec<PaletteItem> {
     let mut out = Vec::new();
@@ -19,35 +43,34 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
     let live = query.chars().count() >= 2;
     let ranked = |item: PaletteItem| item.aliases(&[query.as_str()]);
 
-    // 1. Local FTS5 hits: Enter opens. The same titles follow as explicit Play rows.
+    // The palette scores a label that starts with the query above everything else, so rows that
+    // must stay under a title's Open lead with a verb the query doesn't start.
+    let open = verb(&query, "Open", "Quick open");
+    let play = verb(&query, "Play", "Quick play");
+
+    // 1. Titles open first, then everything else opens, then the same hits as explicit Play rows.
     if live {
-        let mut hits = Vec::new();
-        for it in &s.search_local {
-            if seen.insert(it.id.clone()) {
-                hits.push((it, clean_display_title(&it.name)));
-            }
-        }
-        for (it, title) in &hits {
-            let mut item =
-                PaletteItem::new(format!("open:{}", it.id), title, "Matches").icon(&icons::FILE);
-            let detail = hit_detail(it);
-            if !detail.is_empty() {
-                item = item.subtitle(detail);
+        let hits = live_hits(s, &query);
+        for hit in &hits {
+            let label = if hit.is_title {
+                hit.title.clone()
+            } else {
+                format!("{open} · {}", hit.title)
+            };
+            let id = format!("open:{}", hit.id);
+            seen.insert(id.clone());
+            let mut item = PaletteItem::new(id, label, "Matches").icon(&icons::FILE);
+            if !hit.detail.is_empty() {
+                item = item.subtitle(hit.detail.clone());
             }
             out.push(ranked(item));
         }
-        for (it, title) in hits
-            .iter()
-            .filter(|(it, _)| it.item_type != "Season")
-            .take(6)
-        {
+        for hit in hits.iter().filter(|hit| hit.playable).take(6) {
+            let id = format!("play:{}", hit.id);
+            seen.insert(id.clone());
             out.push(ranked(
-                PaletteItem::new(
-                    format!("play:{}", it.id),
-                    format!("Play · {title}"),
-                    "Matches",
-                )
-                .icon(&icons::MONITOR),
+                PaletteItem::new(id, format!("{play} · {}", hit.title), "Matches")
+                    .icon(&icons::MONITOR),
             ));
         }
 
@@ -93,35 +116,28 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
                 .icon(&icons::FOLDER),
             );
         }
-        for it in home
-            .continue_watching
-            .iter()
-            .chain(home.next_up.iter())
-            .chain(home.recently_added.iter())
-        {
-            if seen.insert(it.id.clone()) {
-                let clean = clean_display_title(&it.name);
-                let label = if let Some(ref sn) = it.series_name {
-                    format!("{sn} — {clean}")
-                } else {
-                    clean
-                };
-                out.push(
-                    PaletteItem::new(
-                        format!("play:{}", it.id),
-                        format!("Play · {label}"),
-                        "Quick Play",
-                    )
-                    .icon(&icons::MONITOR),
-                );
-                out.push(
-                    PaletteItem::new(
-                        format!("open:{}", it.id),
-                        format!("Open · {label}"),
-                        "Archive",
-                    )
-                    .icon(&icons::FILE),
-                );
+        // Titles lead here too: equal scores keep this order.
+        let (titles, rest): (Vec<_>, Vec<_>) = home_items(home).partition(|it| is_title(it));
+        for it in titles.into_iter().chain(rest) {
+            let clean = clean_display_title(&it.name);
+            let label = if let Some(ref sn) = it.series_name {
+                format!("{sn} — {clean}")
+            } else {
+                clean
+            };
+            let mut rows = [
+                ("open", open, "Archive", &icons::FILE),
+                ("play", play, "Quick Play", &icons::MONITOR),
+            ];
+            // Unsearched, the first row decides which section comes first: Quick Play.
+            if query.is_empty() {
+                rows.reverse();
+            }
+            for (action, verb, group, icon) in rows {
+                let id = format!("{action}:{}", it.id);
+                if seen.insert(id.clone()) {
+                    out.push(PaletteItem::new(id, format!("{verb} · {label}"), group).icon(icon));
+                }
             }
         }
     }
@@ -169,6 +185,122 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
     }));
 
     out
+}
+
+/// One archive match for the typed query.
+struct LiveHit {
+    id: String,
+    title: String,
+    detail: String,
+    /// A series or movie: listed ahead of the episodes and videos.
+    is_title: bool,
+    playable: bool,
+}
+
+impl LiveHit {
+    fn new(it: &MediaItem) -> Self {
+        Self {
+            id: it.id.clone(),
+            title: clean_display_title(&it.name),
+            detail: hit_detail(it),
+            is_title: is_title(it),
+            playable: it.item_type != "Season",
+        }
+    }
+}
+
+/// Every archive match: series and movies, then seasons and videos, then episodes in season order.
+/// Titles on Home, and the series of any known episode, count before the daemon has answered, so
+/// Enter opens the same series whether or not the search has finished.
+fn live_hits(s: &App, query: &str) -> Vec<LiveHit> {
+    let mut seen = HashSet::new();
+    let (mut titles, mut others, mut episodes) = (Vec::new(), Vec::new(), Vec::new());
+    for it in &s.search_local {
+        if !seen.insert(it.id.clone()) {
+            continue;
+        }
+        if is_title(it) {
+            titles.push(LiveHit::new(it));
+        } else if it.item_type == "Episode" {
+            episodes.push(it);
+        } else {
+            others.push(LiveHit::new(it));
+        }
+    }
+
+    let known = || {
+        s.search_local
+            .iter()
+            .chain(s.home.iter().flat_map(home_items))
+    };
+    for it in known().filter(|it| is_title(it) && names(query, &it.name)) {
+        if seen.insert(it.id.clone()) {
+            titles.push(LiveHit::new(it));
+        }
+    }
+    for it in known().filter(|it| it.item_type == "Episode") {
+        if (names(query, &it.name) || it.series_name.as_deref().is_some_and(|n| names(query, n)))
+            && seen.insert(it.id.clone())
+        {
+            episodes.push(it);
+        }
+        if let (Some(id), Some(name)) = (&it.series_id, &it.series_name)
+            && names(query, name)
+            && seen.insert(id.clone())
+        {
+            titles.push(LiveHit {
+                id: id.clone(),
+                title: clean_display_title(name),
+                detail: String::new(),
+                is_title: true,
+                playable: true,
+            });
+        }
+    }
+
+    episodes.sort_by(|a, b| episode_order(a).cmp(&episode_order(b)));
+    titles.extend(others);
+    titles.extend(episodes.into_iter().map(LiveHit::new));
+    titles
+}
+
+/// Season, episode, name, then id. Unnumbered episodes go last.
+fn episode_order(it: &MediaItem) -> (i32, i32, &str, &str) {
+    (
+        it.season_number.unwrap_or(i32::MAX),
+        it.episode_number.unwrap_or(i32::MAX),
+        &it.name,
+        &it.id,
+    )
+}
+
+fn is_title(it: &MediaItem) -> bool {
+    matches!(it.item_type.as_str(), "Series" | "Movie")
+}
+
+fn home_items(home: &HomePayload) -> impl Iterator<Item = &MediaItem> {
+    home.continue_watching
+        .iter()
+        .chain(&home.next_up)
+        .chain(&home.recently_added)
+}
+
+/// Whether every word of `query` is in `name`.
+fn names(query: &str, name: &str) -> bool {
+    let name = name.to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| name.contains(word))
+}
+
+/// `usual`, or `other` while the query is typing `usual` itself.
+fn verb(query: &str, usual: &'static str, other: &'static str) -> &'static str {
+    let query = query.to_lowercase();
+    match query.split_whitespace().next() {
+        Some(word) if usual.to_lowercase().starts_with(word) => other,
+        _ => usual,
+    }
 }
 
 fn hit_detail(it: &MediaItem) -> String {
@@ -246,6 +378,144 @@ pub fn run(app: &mut App, id: &str, tx: &mut Tx) {
             }
             "act:shortcuts" => app.dialog = Some(Dialog::Shortcuts),
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, name: &str, kind: &str) -> MediaItem {
+        MediaItem {
+            id: id.into(),
+            name: name.into(),
+            item_type: kind.into(),
+            ..MediaItem::default()
+        }
+    }
+
+    fn episode(id: &str, name: &str, season: Option<i32>, number: Option<i32>) -> MediaItem {
+        MediaItem {
+            series_id: Some("show".into()),
+            series_name: Some("Nichijou".into()),
+            season_number: season,
+            episode_number: number,
+            ..item(id, name, "Episode")
+        }
+    }
+
+    fn searching(query: &str, local: Vec<MediaItem>, next_up: Vec<MediaItem>) -> App {
+        let mut app = App::new();
+        app.palette.open();
+        app.palette.set_query(query);
+        app.search_local = local;
+        app.home = Some(HomePayload {
+            hero: None,
+            continue_watching: Vec::new(),
+            next_up,
+            recently_added: Vec::new(),
+            queue: Vec::new(),
+            libraries: Vec::new(),
+            last_sync_epoch_ms: 0,
+            offline_mode: false,
+        });
+        app
+    }
+
+    /// Row ids in the order the palette shows them.
+    fn shown(app: &App) -> Vec<String> {
+        let items = items(app);
+        let hits = app.palette.hits(&items);
+        hits.iter().map(|h| items[h.item].id.clone()).collect()
+    }
+
+    #[test]
+    fn rendered_footer_counts_results() {
+        let app = searching("nichijou", vec![item("show", "Nichijou", "Series")], vec![]);
+        let mut rt = rune::Runtime::new(app, crate::view, (1360., 860.), rune::Env::new(true, 1.));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some("count") && e.text.as_deref() == Some("2 results")
+        }));
+    }
+
+    #[test]
+    fn series_opens_first_and_episodes_follow_in_season_order() {
+        let mut local = vec![
+            episode("x", "Nichijou", None, None),
+            episode("s2e1", "Nichijou 27", Some(2), Some(1)),
+            episode("s1e10", "Nichijou 10", Some(1), Some(10)),
+            episode("s1e2b", "Nichijou 2", Some(1), Some(2)),
+            episode("s1e2a", "Nichijou 2", Some(1), Some(2)),
+            item("show", "Nichijou", "Series"),
+        ];
+        let want = [
+            "open:show",
+            "open:s1e2a",
+            "open:s1e2b",
+            "open:s1e10",
+            "open:s2e1",
+            "open:x",
+            "play:show",
+            "play:s1e2a",
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                shown(&searching("nichijou", local.clone(), vec![]))[..8],
+                want
+            );
+            local.reverse();
+        }
+    }
+
+    #[test]
+    fn enter_opens_the_series_before_and_after_the_daemon_answers() {
+        let next = vec![episode("e2", "Episode 2", Some(1), Some(2))];
+        let pending = shown(&searching("nichijou", vec![], next.clone()));
+        assert_eq!(pending[0], "open:show");
+        assert!(pending.contains(&"play:e2".to_string()));
+        for local in [
+            next.clone(),
+            vec![next[0].clone(), item("show", "Nichijou", "Series")],
+        ] {
+            assert_eq!(
+                shown(&searching("nichijou", local, next.clone()))[0],
+                "open:show"
+            );
+        }
+    }
+
+    #[test]
+    fn titles_lead_even_when_the_query_starts_an_episode_or_a_verb() {
+        for query in ["pl", "play", "op", "open", "episode", "Nichijou", "ni"] {
+            let local = vec![
+                episode("e1", "Episode 1", Some(1), Some(1)),
+                episode("e2", "Nichijou 2", Some(1), Some(2)),
+                item(
+                    "film",
+                    "A Film With a Much Longer Name Than Any Episode",
+                    "Movie",
+                ),
+            ];
+            let ids = shown(&searching(query, local.clone(), local));
+            let at = |id: &str| ids.iter().position(|i| i == id).expect(id);
+            for row in ["open:e1", "open:e2", "play:e1", "play:e2"] {
+                assert!(at("open:film") < at(row), "{query}: {ids:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_are_unique() {
+        let all = vec![
+            item("show", "Nichijou", "Series"),
+            episode("e1", "Nichijou 1", Some(1), Some(1)),
+        ];
+        for query in ["", "nichijou"] {
+            let ids = shown(&searching(query, all.clone(), all.clone()));
+            let unique: HashSet<_> = ids.iter().collect();
+            assert_eq!(unique.len(), ids.len(), "{ids:?}");
         }
     }
 }

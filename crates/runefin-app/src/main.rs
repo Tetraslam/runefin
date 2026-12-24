@@ -6,10 +6,12 @@ mod state;
 pub mod theme;
 mod views;
 
-use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx, Waker, col, el, row, spacer, text};
+use rune::{
+    AppSpec, Current, Cx, El, Icon, Key, KeyEvent, Tx, Waker, col, el, icon, row, spacer, text,
+};
 use rune_ui::{
-    AppShell, ChordBar, ChordHint, CommandPalette, NavItem, Paint, ToastOverlay, fonts, icons,
-    nav_group, surface,
+    AppShell, ChordBar, ChordHint, CommandPalette, NavItem, PANEL_INSET, PANEL_RADIUS, Paint,
+    ShellStyle, SurfaceLevel, ToastOverlay, fonts, icons, nav_group, surface,
 };
 
 use runefin_core::models::MediaItem;
@@ -220,7 +222,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Some('/') if matches!(s.route, Route::Library(_)) => {
-            s.search_bar.open_and_focus("lib-filter-input", tx);
+            s.focus_library_filter(tx);
             true
         }
         Some(',') => {
@@ -282,12 +284,13 @@ fn step_back(s: &mut App, tx: &mut Tx) -> bool {
     if s.route == Route::Player && s.dismiss_up_next() {
         return true;
     }
-    if s.peek_focus && matches!(s.route, Route::Library(_)) {
-        s.peek_focus = false;
-        return true;
-    }
+    // A filter hides titles, so it goes first, even one already applied and with Peek focused.
     if s.search_bar.is_active() && matches!(s.route, Route::Library(_)) {
         clear_library_filter(s, tx);
+        return true;
+    }
+    if s.peek_focus && matches!(s.route, Route::Library(_)) {
+        s.peek_focus = false;
         return true;
     }
     if s.route == Route::Home {
@@ -300,6 +303,7 @@ fn step_back(s: &mut App, tx: &mut Tx) -> bool {
 fn clear_library_filter(s: &mut App, tx: &mut Tx) {
     let had_query = !s.search_bar.query().is_empty();
     s.search_bar.clear_and_close(tx);
+    s.peek_focus = false;
     if let Route::Library(id) = &s.route
         && had_query
     {
@@ -521,7 +525,7 @@ fn focused_card(s: &App, tx: &Tx) -> Option<usize> {
     items.iter().position(|it| it.id == id)
 }
 
-fn move_collection(s: &App, dx: isize, dy: isize, tx: &mut Tx) -> bool {
+fn move_collection(s: &mut App, dx: isize, dy: isize, tx: &mut Tx) -> bool {
     let Some((prefix, items)) = collection(s).filter(|(_, items)| !items.is_empty()) else {
         return false;
     };
@@ -530,6 +534,7 @@ fn move_collection(s: &App, dx: isize, dy: isize, tx: &mut Tx) -> bool {
         Some(at) => grid_step(at, items.len(), s.compute_lib_cols(false), dx, dy),
     };
     let key = format!("{prefix}{}", items[next].id);
+    s.remember_collection_cursor(next);
     tx.focus(key.clone(), true);
     tx.scroll_into_view(key);
     true
@@ -585,14 +590,19 @@ fn target_id(s: &App, tx: &Tx) -> Option<String> {
     }
 }
 
-fn play_or_pause(s: &mut App, tx: &mut Tx) -> bool {
-    let target = target_id(s, tx);
-    // In a library Space plays the selection even while something else sits in PiP.
+/// Whether Space pauses what is loaded rather than playing `target`. On a shelf or in a library it
+/// plays the selection even while something else sits in PiP.
+fn space_pauses(s: &App, target: Option<&str>) -> bool {
     let replaces = (matches!(s.route, Route::Library(_))
         || s.route == Route::Home && s.home_shelf != 0)
         && target.is_some()
-        && target != s.playback.item_id;
-    if s.playback.active && !replaces {
+        && target != s.playback.item_id.as_deref();
+    s.playback.active && !replaces
+}
+
+fn play_or_pause(s: &mut App, tx: &mut Tx) -> bool {
+    let target = target_id(s, tx);
+    if space_pauses(s, target.as_deref()) {
         if let Some(ref pl) = s.player {
             pl.send(PlayerCmd::TogglePause);
         }
@@ -628,15 +638,42 @@ fn find_library_id(s: &App, name_hint: &str) -> Option<String> {
     })
 }
 
+/// Below this the sidebar folds into a rail above the page.
+const COMPACT_W: f32 = 840.0;
+/// The sheet's left edge at each window width, widest first. The sidebar ends one inset before it.
+const SHEET_LEFT: [(f32, f32); 3] = [(1200.0, 232.0), (1040.0, 210.0), (0.0, 188.0)];
+
+fn sidebar_width(win_w: f32) -> f32 {
+    let (_, left) = SHEET_LEFT
+        .into_iter()
+        .find(|(from, _)| win_w >= *from)
+        .unwrap_or(SHEET_LEFT[2]);
+    left - PANEL_INSET
+}
+
+/// Follows the window with the sidebar, unless the viewer dragged it to a width of their own.
+fn fit_sidebar(s: &mut App, win_w: f32) -> bool {
+    let ours = SHEET_LEFT
+        .iter()
+        .any(|(_, left)| (s.sidebar.width - (left - PANEL_INSET)).abs() < 0.5);
+    let width = sidebar_width(win_w);
+    if !ours || s.sidebar.is_dragging() || s.sidebar.width == width {
+        return false;
+    }
+    s.sidebar.set_width(width);
+    true
+}
+
+/// A count beside a sidebar item. The compact rail has no room for them.
 fn count_trailing(n: usize, p: Paint) -> Option<El> {
-    (n > 0).then(|| {
+    (n > 0 && !p.layout.compact_nav).then(|| {
         text(n.to_string())
             .font(p.tabular(p.meta()))
             .color(p.faint())
     })
 }
 
-fn nav_items(s: &App, p: Paint) -> Vec<El> {
+fn nav_items(s: &App, p: Paint, win_w: f32) -> Vec<El> {
     let shell = s.theme.shell();
     let mut items = Vec::new();
 
@@ -660,9 +697,32 @@ fn nav_items(s: &App, p: Paint) -> Vec<El> {
             } else {
                 &icons::FOLDER
             };
+            let trailing = if lib.is_youtube {
+                if let Some(loaded) = s.library_items.get(&lib.id) {
+                    if !loaded.is_empty() {
+                        Some(
+                            text(format!("{} vid", loaded.len()))
+                                .font(theme::num(11.0, 500.0, 14.0))
+                                .color(p.muted()),
+                        )
+                    } else {
+                        None
+                    }
+                } else if lib.item_count > 0 {
+                    Some(
+                        text(format!("{} ch", lib.item_count))
+                            .font(theme::num(11.0, 500.0, 14.0))
+                            .color(p.muted()),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                count_trailing(lib.item_count.max(0) as usize, p)
+            };
             items.push(
                 NavItem::new(format!("nav-lib-{}", lib.id), ic, lib.name.clone())
-                    .trailing_opt(count_trailing(lib.item_count.max(0) as usize, p))
+                    .trailing_opt(trailing)
                     .selected(selected)
                     .shell(shell)
                     .on_press(move |app: &mut App| app.navigate(Route::Library(lid.clone())))
@@ -706,15 +766,89 @@ fn nav_items(s: &App, p: Paint) -> Vec<El> {
         );
     }
 
+    let admin = NavItem::new("nav-admin", &icons::SHIELD, "Admin")
+        .selected(matches!(s.route, Route::Admin(_)))
+        .shell(shell)
+        .on_press(|app: &mut App| app.navigate(Route::Admin(AdminTab::DailyOps)))
+        .build(p);
+    if p.layout.compact_nav {
+        return vec![compact_rail(s, p, win_w, items, admin)];
+    }
     items.push(nav_group(p, "grp-server", "Server"));
-    items.push(
-        NavItem::new("nav-admin", &icons::SHIELD, "Admin")
-            .selected(matches!(s.route, Route::Admin(_)))
-            .shell(shell)
-            .on_press(|app: &mut App| app.navigate(Route::Admin(AdminTab::DailyOps)))
-            .build(p),
-    );
+    items.push(admin);
     items
+}
+
+/// The narrow window's one row of navigation: places scroll sideways, while Admin, Commands and
+/// Settings stay put at its end.
+fn compact_rail(s: &App, p: Paint, win_w: f32, places: Vec<El>, admin: El) -> El {
+    let h = p.m.row_h_compact;
+    row()
+        .key("nav-rail")
+        // The shell's strip scrolls, so its child needs a width of its own to pin anything.
+        .w((win_w - 2.0 * PANEL_INSET).max(0.0))
+        .h(h)
+        .gap(2.0)
+        .center_y()
+        .child(
+            row()
+                .key("nav-places")
+                .grow(1.0)
+                .flex_basis(0.0)
+                .min_w(0.0)
+                .h(h)
+                .gap(2.0)
+                .center_y()
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .scroll_edge_fade(24.0)
+                .scroll_margin(24.0)
+                .children(places),
+        )
+        .child(admin)
+        .child(
+            compact_tool("nav-cmd", "Commands", &icons::SEARCH, false, p).on_press(
+                |app: &mut App, tx: &mut Tx| {
+                    app.palette.open();
+                    tx.instant();
+                },
+            ),
+        )
+        .child(
+            compact_tool(
+                "nav-settings",
+                "Settings",
+                &icons::SETTINGS,
+                s.route == Route::Settings,
+                p,
+            )
+            .on_press(|app: &mut App| app.navigate(Route::Settings)),
+        )
+}
+
+fn compact_tool(key: &str, label: &str, glyph: &'static Icon, selected: bool, p: Paint) -> El {
+    let c = &p.k.c;
+    let tool = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .size(34.0, p.m.row_h_compact)
+        .center()
+        .radius(p.m.radii.sm)
+        .hover_fill(c.hover)
+        .focusable(true)
+        .keyboard_focus_only()
+        .focus_ring(2.0, -2.0, p.spec.accent)
+        .child(
+            icon(glyph, p.m.icon)
+                .color(if selected { c.icon_base } else { c.icon_muted })
+                .a11y_hidden(),
+        );
+    if selected {
+        tool.fill(p.spec.ink.alpha(0.11)).current(Current::Page)
+    } else {
+        tool
+    }
 }
 
 fn sidebar_head(s: &App, p: Paint) -> El {
@@ -754,7 +888,11 @@ fn sidebar_foot(s: &App, p: Paint) -> El {
         .child(
             NavItem::new("nav-cmd", &icons::SEARCH, "Commands")
                 .utility(true)
-                .trailing(surface::mini_caps(p, "cmd-cap", &["Ctrl", "K"], 18.0))
+                // The narrowest sidebar has room for the word or the keys, not both.
+                .trailing_opt(
+                    (s.sidebar.width >= 200.0)
+                        .then(|| surface::mini_caps(p, "cmd-cap", &["Ctrl", "K"], 18.0)),
+                )
                 .shell(shell)
                 .on_press_tx(|app: &mut App, tx: &mut Tx| {
                     app.palette.open();
@@ -773,99 +911,171 @@ fn sidebar_foot(s: &App, p: Paint) -> El {
         )
 }
 
+/// Whether Play picks this title up partway, as the hero's own button label says.
+fn resumes(s: &App, item: &MediaItem) -> bool {
+    let pb = &s.playback;
+    let live = pb.active
+        && pb.item_id.as_deref() == Some(item.id.as_str())
+        && pb.duration_secs.is_finite()
+        && pb.duration_secs > 1.0
+        && pb.position_secs.is_finite();
+    let (position, duration) = if live {
+        (pb.position_secs, pb.duration_secs)
+    } else if item.played {
+        return false;
+    } else {
+        (item.position_secs, item.runtime_secs)
+    };
+    position > 10.0 && position < duration
+}
+
+/// What Enter does on Home.
+fn home_enter(s: &App) -> &'static str {
+    if s.home_shelf != 0 {
+        return "open";
+    }
+    match s.home_hero_btn {
+        1 => "open details",
+        2 => "queue",
+        3 => "download",
+        _ => {
+            let hero = s.home.as_ref().and_then(|h| h.hero.as_ref());
+            if hero.is_some_and(|item| resumes(s, item)) {
+                "resume"
+            } else {
+                "play"
+            }
+        }
+    }
+}
+
+/// Enter and Space, as one hint when both would start the same title.
+fn enter_and_space(s: &App, enter: &'static str, hints: &mut Vec<(&'static str, &'static str)>) {
+    if space_pauses(s, s.selected_item_id().as_deref()) {
+        hints.extend([("Enter", enter), ("Space", "pause / resume")]);
+    } else if matches!(enter, "play" | "resume") {
+        hints.push(("Enter", enter));
+    } else {
+        hints.extend([("Enter", enter), ("Space", "play")]);
+    }
+}
+
+/// The `(keys, action)` hints for the screen being shown.
+fn footer_actions(s: &App) -> Vec<(&'static str, &'static str)> {
+    let mut hints = vec![("H J K L", "move")];
+    match &s.route {
+        Route::Library(_) => {
+            let enter = match s.peek_action_btn {
+                0 if s.peek_focus => "play",
+                2 if s.peek_focus => "queue",
+                3 if s.peek_focus => "download",
+                _ => "open",
+            };
+            enter_and_space(s, enter, &mut hints);
+            if s.can_dock_peek() {
+                hints.push(("V", if s.peek_open { "hide peek" } else { "peek" }));
+            }
+            hints.extend([("D", "download"), ("Q", "queue"), ("/", "filter")]);
+        }
+        Route::Detail(_) => {
+            hints.push((
+                "Enter",
+                match s.detail_action_btn {
+                    _ if !s.detail_actions_focus => "play",
+                    1 => "queue",
+                    2 => "download",
+                    3 => "toggle watched",
+                    4 => "identify",
+                    _ => "play",
+                },
+            ));
+            if !s.visible_detail_episodes().is_empty() {
+                hints.push(("[ ]", "season"));
+            }
+            hints.extend([("D", "download"), ("Q", "queue"), ("Esc", "back")]);
+        }
+        Route::SyncPlay | Route::Admin(_) | Route::Settings => {
+            hints.push(("Enter", "activate"));
+            if matches!(s.route, Route::Admin(_)) {
+                hints.push(("[ ]", "tab"));
+            }
+            hints.extend([("Esc", "back"), ("G", "go to")]);
+        }
+        Route::Queue | Route::Downloads => {
+            hints.extend([("Enter", "play"), ("Esc", "back"), ("G", "go to")]);
+        }
+        route => {
+            let enter = if *route == Route::Home {
+                home_enter(s)
+            } else {
+                "open"
+            };
+            enter_and_space(s, enter, &mut hints);
+            hints.extend([("G", "go to"), ("Ctrl K", "search & commands")]);
+        }
+    }
+    hints
+}
+
 /// Quiet `post`-grade footer key hint strip contextual to the active screen.
 fn footer_hints(s: &App, p: Paint) -> El {
-    let mut r = row()
+    row()
         .key("footer-hints")
         .w_full()
         .h(32.0)
-        .px(20.0)
+        .px(28.0)
         .gap(16.0)
         .center_y()
         .fill(p.spec.bg_panel)
-        .child(hint_pair("H J K L", "move", p));
+        .children(
+            footer_actions(s)
+                .into_iter()
+                .map(|(keys, action)| hint_pair(keys, action, p)),
+        )
+        .child(spacer())
+        .child(hint_pair("?", "all keys", p))
+}
 
-    match &s.route {
-        Route::Library(_) => {
-            r = r
-                .child(hint_pair(
-                    "Enter",
-                    match s.peek_action_btn {
-                        0 if s.peek_focus => "play",
-                        2 if s.peek_focus => "queue",
-                        3 if s.peek_focus => "download",
-                        _ => "open",
-                    },
-                    p,
-                ))
-                .child(hint_pair("Space", "play", p))
-                .child(hint_pair(
-                    "V",
-                    if s.peek_open { "hide peek" } else { "peek" },
-                    p,
-                ))
-                .child(hint_pair("D", "download", p))
-                .child(hint_pair("Q", "queue", p))
-                .child(hint_pair("/", "filter", p));
-        }
-        Route::Detail(_) => {
-            let episodes = !s.visible_detail_episodes().is_empty();
-            let label = match s.detail_action_btn {
-                _ if !s.detail_actions_focus => "play",
-                1 => "queue",
-                2 => "download",
-                3 => "toggle watched",
-                4 => "identify",
-                _ => "play",
-            };
-            r = r.child(hint_pair("Enter", label, p));
-            if episodes {
-                r = r.child(hint_pair("[ ]", "season", p));
-            }
-            r = r
-                .child(hint_pair("D", "download", p))
-                .child(hint_pair("Q", "queue", p))
-                .child(hint_pair("Esc", "back", p));
-        }
-        Route::SyncPlay | Route::Admin(_) | Route::Settings => {
-            r = r.child(hint_pair("Enter", "activate", p));
-            if matches!(s.route, Route::Admin(_)) {
-                r = r.child(hint_pair("[ ]", "tab", p));
-            }
-            r = r
-                .child(hint_pair("Esc", "back", p))
-                .child(hint_pair("G", "go to", p));
-        }
-        Route::Queue | Route::Downloads => {
-            r = r
-                .child(hint_pair("Enter", "play", p))
-                .child(hint_pair("Esc", "back", p))
-                .child(hint_pair("G", "go to", p));
-        }
-        route => {
-            let enter = match (route, s.home_shelf, s.home_hero_btn) {
-                (Route::Home, 0, 0) => "play",
-                (Route::Home, 0, 2) => "queue",
-                (Route::Home, 0, 3) => "download",
-                _ => "open",
-            };
-            r = r
-                .child(hint_pair("Enter", enter, p))
-                .child(hint_pair(
-                    "Space",
-                    if s.playback.active {
-                        "pause / resume"
-                    } else {
-                        "play"
-                    },
-                    p,
-                ))
-                .child(hint_pair("G", "go to", p))
-                .child(hint_pair("Ctrl K", "search & commands", p));
-        }
+/// Rounds the page off to the floating sheet's corners. The shell's panel keeps its shadow, and
+/// its rim is drawn again on top, where edge-to-edge artwork would otherwise cover it.
+fn clip_sheet(s: &App, p: Paint, body: El) -> El {
+    let radius = PANEL_RADIUS.min(p.m.radii.xl);
+    if s.theme.shell() != ShellStyle::FloatingPanel || radius == 0.0 {
+        return body;
     }
+    let (top, bottom) = SurfaceLevel::Panel.rim(p);
+    let mut clipped = body.key("sheet-clip").radius(radius).clip_rounded(radius);
+    // Cover the panel's own translucent rim, so the two never add up.
+    if p.spec.material.panel.is_none() {
+        clipped = clipped.fill(p.spec.bg_panel);
+    }
+    col().key("sheet").w_full().h_full().child(clipped).child(
+        el().key("sheet-rim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .radius(radius)
+            .border_gradient(p.spec.border_width.max(surface::RIM), top, bottom)
+            .inert()
+            .a11y_hidden(),
+    )
+}
 
-    r.child(spacer()).child(hint_pair("?", "all keys", p))
+/// Right and bottom insets that hang the toast stack from the top right: under the page's toolbar,
+/// or in the cinema under the top bar and beside any open panel. `stack_h` is its current height.
+fn toast_inset(s: &App, p: Paint, (w, h): (f32, f32), stack_h: f32) -> (f32, f32) {
+    let cinema = s.route == Route::Player;
+    let top = match (cinema, p.layout.compact_nav) {
+        (true, _) => 82.0,
+        (_, true) => 108.0,
+        _ => 72.0,
+    };
+    let right = if cinema && s.player_popover != PlayerPopover::None {
+        480.0_f32.min(w - rune_ui::toast::TOAST_WIDTH - 12.0)
+    } else {
+        20.0
+    };
+    (right.max(12.0), (h - top - stack_h).max(12.0))
 }
 
 // The HUD uses pointer rows rather than kit buttons. Give those same handlers
@@ -901,7 +1111,9 @@ fn player_controls(node: &mut El, p: Paint) {
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     cx.keyboard_focus_only();
     cx.press_on_return();
-    let p = theme::paint_for(cx, s.theme, s.dark, s.density);
+    let (win_w, win_h) = cx.window_size();
+    let mut p = theme::paint_for(cx, s.theme, s.dark, s.density);
+    p.layout.compact_nav = win_w < COMPACT_W;
     let mut layer = Vec::new();
 
     let window = if s.route == Route::Player {
@@ -944,10 +1156,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .w_full()
                     .child(content),
             )
-            .child(p.divider())
+            .child(theme::divider_keyed(&p, "footer-divider"))
             .child(footer_hints(s, p));
 
-        let shell = AppShell::new("Runefin", body)
+        let shell = AppShell::new("Runefin", clip_sheet(s, p, body))
             .fill_body(true)
             .style(s.theme.shell())
             .sidebar_toggle(false)
@@ -956,16 +1168,15 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 
         shell
             .head(sidebar_head(s, p))
-            .nav(nav_items(s, p))
+            .nav(nav_items(s, p, win_w))
             .foot(sidebar_foot(s, p))
             .sidebar(&s.sidebar, |app: &mut App| &mut app.sidebar)
             .build(p)
     };
 
     if let Some(pip) = views::player::pip_overlay(s, p) {
-        let (w, h) = cx.window_size();
-        let pip_x = (w - 344.0).max(20.0);
-        let pip_y = (h - 246.0).max(20.0);
+        let pip_x = (win_w - 344.0).max(20.0);
+        let pip_y = (win_h - 246.0).max(20.0);
         layer.push(row().key("pip-layer").absolute(pip_x, pip_y).child(pip));
     }
 
@@ -998,17 +1209,28 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         )
         .placeholder("Search movies, shows, directors, Seerr, or run any command…")
         .mount(p, &mut layer);
+        commands::label_results(&mut layer, p);
     }
 
-    ToastOverlay::new(&s.toasts, |app: &mut App| &mut app.toasts).mount(p, cx, &mut layer);
+    if !s.toasts.is_empty() {
+        let stack_h = cx.layout_size("toast-region").map_or(54.0, |[_, h]| h);
+        let (right, bottom) = toast_inset(s, p, (win_w, win_h), stack_h);
+        ToastOverlay::new(&s.toasts, |app: &mut App| &mut app.toasts)
+            .inset(right, bottom)
+            .mount(p, cx, &mut layer);
+    }
 
     el().key("runefin-window-root")
         .w_full()
         .h_full()
         .on_key_preview(on_key_preview)
-        .on_layout(|app: &mut App, [_, _, w, h]| {
+        .on_layout_tx(|app: &mut App, [_, _, w, h], tx| {
             app.win_w = w;
             app.win_h = h;
+            // The grids count columns from this width, so it lands with the resize.
+            if fit_sidebar(app, w) {
+                tx.instant();
+            }
         })
         .child(rune_kit::root(window, layer))
 }
@@ -1403,6 +1625,78 @@ mod key_tests {
         assert_eq!(fetches.len(), 1, "{sent:?}");
     }
 
+    #[test]
+    fn escape_clears_an_applied_filter_before_leaving_peek() {
+        let mut rig = Rig::in_library(40);
+        rig.app.search_bar.edit = rune::TextEdit::new("blade");
+        rig.app.search_bar.open = false;
+        rig.app.peek_focus = true;
+        rig.esc();
+        assert!(rig.app.search_bar.query().is_empty());
+        assert!(!rig.app.peek_focus);
+        assert_eq!(rig.app.route, Route::Library("lib-movies".into()));
+    }
+
+    #[test]
+    fn slash_takes_the_keyboard_out_of_peek() {
+        let mut rig = Rig::in_library(40);
+        rig.app.peek_focus = true;
+        rig.keys("/");
+        assert!(rig.app.search_bar.open && !rig.app.peek_focus);
+    }
+
+    // ---- Chrome ----
+
+    #[test]
+    fn footer_names_what_enter_does_and_never_says_play_twice() {
+        let mut rig = Rig::new();
+        let enter = |app: &App| {
+            let hints = footer_actions(app);
+            let find = |key| hints.iter().find(|h| h.0 == key).map(|h| h.1);
+            (find("Enter").unwrap(), find("Space"))
+        };
+        assert_eq!(enter(&rig.app), ("play", None));
+        let hero = rig.app.home.as_mut().unwrap().hero.as_mut().unwrap();
+        (hero.position_secs, hero.runtime_secs) = (1200.0, 5400.0);
+        assert_eq!(enter(&rig.app), ("resume", None));
+        for verb in ["open details", "queue", "download"] {
+            rig.keys("l");
+            assert_eq!(enter(&rig.app), (verb, Some("play")));
+        }
+        rig.keys("j");
+        assert_eq!(enter(&rig.app), ("open", Some("play")));
+        rig.app.home_shelf = 0;
+        rig.app.playback.active = true;
+        assert_eq!(enter(&rig.app).1, Some("pause / resume"));
+    }
+
+    #[test]
+    fn footer_offers_peek_only_where_it_fits() {
+        let mut rig = Rig::in_library(4);
+        let offered = |app: &App| footer_actions(app).iter().any(|h| h.0 == "V");
+        assert!(offered(&rig.app));
+        rig.app.win_w = 960.0;
+        assert!(!offered(&rig.app));
+    }
+
+    #[test]
+    fn sidebar_steps_with_the_window_but_keeps_a_dragged_width() {
+        let mut app = App::new();
+        for (win_w, sheet_left) in [
+            (1360.0, 232.0),
+            (1199.0, 210.0),
+            (1040.0, 210.0),
+            (1039.0, 188.0),
+            (1200.0, 232.0),
+        ] {
+            fit_sidebar(&mut app, win_w);
+            assert_eq!(app.sidebar.width + PANEL_INSET, sheet_left, "at {win_w}");
+        }
+        app.sidebar.set_width(300.0);
+        assert!(!fit_sidebar(&mut app, 1000.0));
+        assert_eq!(app.sidebar.width, 300.0);
+    }
+
     // ---- Detail ----
 
     #[test]
@@ -1678,7 +1972,10 @@ mod key_tests {
     type Rt = rune::Runtime<App>;
 
     fn window(app: App) -> Rt {
-        let size = (1360.0, 860.0);
+        window_at(app, (1360.0, 860.0))
+    }
+
+    fn window_at(app: App, size: (f32, f32)) -> Rt {
         let mut app = Some(app);
         let cell = std::cell::RefCell::new(app.take());
         let spec = AppSpec {
@@ -1703,6 +2000,87 @@ mod key_tests {
     fn tap(rt: &mut Rt, k: Key) {
         rt.key(key(k));
         settle(rt);
+    }
+
+    /// `[x, y, w, h]` of the element keyed `key`.
+    fn rect(rt: &Rt, key: &str) -> [f32; 4] {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} not mounted"))
+            .rect
+    }
+
+    #[test]
+    fn rendered_escape_returns_to_create_key_after_click() {
+        let mut rig = Rig::new();
+        rig.app.route = Route::Admin(AdminTab::KeysPlugins);
+        rig.app.admin = Some(runefin_core::models::AdminOverview {
+            server: Default::default(),
+            sessions: vec![],
+            transcoding_count: 0,
+            libraries: vec![],
+            users: vec![],
+            tasks: vec![],
+            plugins: vec![],
+            api_keys: vec![],
+            logs: vec![],
+        });
+        let mut rt = window(rig.app);
+        rt.click("admin-new-key");
+        settle(&mut rt);
+        assert_eq!(rt.state.dialog, Some(Dialog::CreateApiKey));
+        tap(&mut rt, Key::Escape);
+        assert!(rt.state.dialog.is_none());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.focused && e.key.as_deref() == Some("admin-new-key"))
+        );
+    }
+
+    #[test]
+    fn rendered_minimum_window_keeps_admin_commands_and_settings_in_reach() {
+        for size in [(760.0, 520.0), (839.0, 600.0)] {
+            let mut rt = window_at(Rig::new().app, size);
+            let [px, _, pw, _] = rect(&rt, "nav-places");
+            let mut left = px + pw;
+            for key in ["nav-admin", "nav-cmd", "nav-settings"] {
+                let [x, y, w, h] = rect(&rt, key);
+                assert!(x >= left && w > 0.0, "{key} overlaps at {size:?}");
+                assert!(x + w <= size.0 && y >= 0.0 && y + h < 60.0, "{key} cut off");
+                left = x + w;
+            }
+            settle(&mut rt);
+        }
+    }
+
+    #[test]
+    fn rendered_sheet_starts_where_the_sidebar_tier_says() {
+        for (win_w, left) in [(1360.0, 232.0), (1100.0, 210.0), (960.0, 188.0)] {
+            let mut rt = window_at(Rig::new().app, (win_w, 700.0));
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert_eq!(rect(&rt, "sheet")[0], left, "at {win_w}");
+            assert_eq!(rect(&rt, "sheet"), rect(&rt, "sheet-rim"));
+        }
+    }
+
+    #[test]
+    fn rendered_toast_stays_clear_of_the_player_controls() {
+        for size in [(1360.0, 860.0), (760.0, 520.0)] {
+            let mut rt = window_at(Rig::in_player().app, size);
+            rt.update(|s, tx| s.toast("subtitle delay +0.1s", None, tx));
+            settle(&mut rt);
+            let [x, y, w, h] = rect(&rt, "toast-region");
+            let hud = rect(&rt, "hud-bottom");
+            assert!(
+                y >= 60.0 && y + h <= hud[1],
+                "over the transport at {size:?}"
+            );
+            assert!(x >= 0.0 && x + w <= size.0);
+        }
     }
 
     #[test]

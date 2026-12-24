@@ -32,6 +32,9 @@ const HISTORY_CAP: usize = 64;
 /// Keep the three media shelf indices stable. Queue entries render between Next Up and Recent.
 pub const HOME_QUEUE: usize = 4;
 
+/// Narrowest window with room for the Peek pane beside the grid.
+const PEEK_MIN_W: f32 = 1040.0;
+
 /// A keyboard move whose destination depends on laid-out geometry. `App::poll` measures it, then
 /// glides one axis of `viewport` until `target` clears its margins.
 #[derive(Clone, Debug, PartialEq)]
@@ -181,6 +184,14 @@ pub struct App {
     /// Where Back leads, oldest first. Never holds `Player`, which is left rather than revisited.
     pub route_history: Vec<Route>,
     lib_cursors: HashMap<String, usize>,
+    /// Last card used on each collection page, keyed `person:{name}` or `studio:{name}`.
+    pub collection_cursors: HashMap<String, usize>,
+    /// Keyboard position on each Detail page, by item id.
+    pub detail_action_history: HashMap<String, usize>,
+    /// Present only when the cursor was in the episode list rather than on an action.
+    detail_episode_history: HashMap<String, String>,
+    /// Back opened a collection page whose card still needs keyboard focus.
+    collection_restore: bool,
 
     // Chrome state
     pub sidebar: SidebarState,
@@ -303,6 +314,10 @@ impl App {
             route: Route::Home,
             route_history: Vec::new(),
             lib_cursors: HashMap::new(),
+            collection_cursors: HashMap::new(),
+            detail_action_history: HashMap::new(),
+            detail_episode_history: HashMap::new(),
+            collection_restore: false,
             sidebar: SidebarState::default(),
             palette: PaletteState::default(),
             palette_query_sent: String::new(),
@@ -425,6 +440,7 @@ impl App {
                 "syncplay" => {
                     self.route = Route::SyncPlay;
                     self.send(DaemonReq::FetchSyncPlay);
+                    self.send(DaemonReq::FetchAdminOverview);
                 }
                 "queue" => self.route = Route::Queue,
                 "downloads" => self.route = Route::Downloads,
@@ -499,6 +515,106 @@ impl App {
         self.route_history.push(self.route.clone());
     }
 
+    /// The current collection page's cursor key and card key prefix.
+    fn collection_keys(&self) -> Option<(String, &'static str)> {
+        match &self.route {
+            Route::Person(name) => Some((format!("person:{name}"), "person-card-")),
+            Route::Studio(name) => Some((format!("studio:{name}"), "studio-card-")),
+            _ => None,
+        }
+    }
+
+    /// The titles on the current collection page, once they have loaded.
+    fn collection_items(&self) -> Option<&[MediaItem]> {
+        let (name, page) = match &self.route {
+            Route::Person(name) => (name, &self.person),
+            Route::Studio(name) => (name, &self.studio),
+            _ => return None,
+        };
+        page.as_ref()
+            .filter(|p| p.name.eq_ignore_ascii_case(name))
+            .map(|p| p.items.as_slice())
+    }
+
+    /// Records the card the keyboard is on, so Back can return to it. Does nothing elsewhere.
+    pub fn remember_collection_cursor(&mut self, index: usize) {
+        if let Some((key, _)) = self.collection_keys() {
+            self.collection_cursors.insert(key, index);
+            self.collection_restore = false;
+        }
+    }
+
+    /// Saves the page's selection before leaving it for `next`.
+    fn remember_cursor(&mut self, next: &Route) {
+        match (&self.route, next) {
+            (Route::Library(id), _) => {
+                self.lib_cursors.insert(id.clone(), self.lib_selected);
+            }
+            (Route::Detail(id), _) => {
+                self.detail_action_history
+                    .insert(id.clone(), self.detail_action_btn);
+                if self.detail_actions_focus {
+                    self.detail_episode_history.remove(id);
+                } else if let Some(ep) = self.visible_detail_episodes().get(self.detail_ep_selected)
+                {
+                    self.detail_episode_history
+                        .insert(id.clone(), ep.id.clone());
+                }
+            }
+            // Clicked cards never pass through the keyboard cursor.
+            (Route::Person(_) | Route::Studio(_), Route::Detail(target)) => {
+                let opened = self
+                    .collection_items()
+                    .and_then(|items| items.iter().position(|it| it.id == *target));
+                if let Some(index) = opened {
+                    self.remember_collection_cursor(index);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Puts the keyboard back where it was on this Detail page. The episode needs a loaded page,
+    /// so this runs again when the payload arrives.
+    fn restore_detail_cursor(&mut self, id: &str) {
+        let Some(&action) = self.detail_action_history.get(id) else {
+            return;
+        };
+        self.detail_action_btn = action;
+        self.detail_actions_focus = true;
+        if let Some(episode) = self.detail_episode_history.get(id).cloned() {
+            self.select_episode(&episode);
+            self.detail_actions_focus = self.visible_detail_episodes().is_empty();
+        }
+    }
+
+    /// Focuses the remembered collection card once its page has loaded.
+    fn restore_collection_focus(&mut self, tx: &mut Tx) -> bool {
+        let target = self.collection_items().and_then(|items| {
+            let (key, prefix) = self.collection_keys()?;
+            let index = *self.collection_cursors.get(&key)?;
+            let item = items.get(index).or(items.last())?;
+            Some(format!("{prefix}{}", item.id))
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        self.collection_restore = false;
+        tx.focus_when_shown(target.clone(), true);
+        self.push_reveal(ScrollReveal {
+            viewport: "coll-scroll".into(),
+            target,
+            horizontal: false,
+            lead: 22.0,
+            trail: 22.0,
+            align_start: false,
+            not_before: Instant::now() + Duration::from_millis(16),
+            tries: 3,
+        });
+        tx.wake_after(Duration::from_millis(16));
+        true
+    }
+
     /// Switches page without touching history. `restore` keeps the page's previous selection.
     fn visit(&mut self, next: Route, restore: bool) {
         self.chord.cancel();
@@ -520,9 +636,7 @@ impl App {
         if self.route == Route::Settings && next != Route::Settings {
             self.admin_forms.mal_confirm.disarm();
         }
-        if let Route::Library(id) = &self.route {
-            self.lib_cursors.insert(id.clone(), self.lib_selected);
-        }
+        self.remember_cursor(&next);
         if self.route == Route::Player && self.playback.active {
             self.pip_mode = true;
         }
@@ -536,6 +650,10 @@ impl App {
         self.peek_focus = false;
         self.scroll_target_pending = None;
         self.scroll_reveals.clear();
+        self.collection_restore = restore && matches!(next, Route::Person(_) | Route::Studio(_));
+        if !restore && let Some((key, _)) = self.collection_keys() {
+            self.collection_cursors.remove(&key);
+        }
         match next {
             Route::Home => {
                 if !restore {
@@ -571,6 +689,12 @@ impl App {
                     self.detail_actions_focus = true;
                     self.select_next_episode();
                 }
+                if restore {
+                    self.restore_detail_cursor(&id);
+                } else {
+                    self.detail_action_history.remove(&id);
+                    self.detail_episode_history.remove(&id);
+                }
                 self.send(DaemonReq::FetchDetail(id.clone()));
                 self.send(DaemonReq::Prewarm(id));
             }
@@ -590,7 +714,13 @@ impl App {
                 self.downloads_selected = 0;
                 self.send(DaemonReq::FetchDownloads);
             }
-            Route::SyncPlay => self.send(DaemonReq::FetchSyncPlay),
+            Route::SyncPlay => {
+                self.send(DaemonReq::FetchSyncPlay);
+                // The guest list comes from the server's users.
+                if self.admin.is_none() {
+                    self.send(DaemonReq::FetchAdminOverview);
+                }
+            }
             Route::Admin(_) => self.send(DaemonReq::FetchAdminOverview),
             Route::Player | Route::Settings => {}
         }
@@ -792,8 +922,19 @@ impl App {
         }
     }
 
+    /// Whether the window is wide enough to show Peek beside the grid.
+    pub fn can_dock_peek(&self) -> bool {
+        self.win_w >= PEEK_MIN_W
+    }
+
     pub fn peek_visible(&self) -> bool {
-        self.peek_open && self.win_w >= 1040.0 && matches!(self.route, Route::Library(_))
+        self.peek_open && self.can_dock_peek() && matches!(self.route, Route::Library(_))
+    }
+
+    /// Moves the keyboard into the Library filter, taking it out of Peek first.
+    pub fn focus_library_filter(&mut self, tx: &mut Tx) {
+        self.peek_focus = false;
+        self.search_bar.open_and_focus("lib-filter-input", tx);
     }
 
     pub fn toggle_peek(&mut self) {
@@ -806,21 +947,20 @@ impl App {
         self.reveal_selection(Duration::from_millis(32));
     }
 
-    /// Computes how many columns fit cleanly in the Library grid given current window + peek pane.
+    /// How many columns fit in the current page's grid, beside whichever panes are showing.
     pub fn compute_lib_cols(&self, is_youtube: bool) -> usize {
-        let sidebar_w = if !self.sidebar.open {
+        let sidebar_w = if !self.sidebar.open || self.win_w < crate::COMPACT_W {
             0.0
         } else {
             self.sidebar.width
         };
-        let peek_w = if self.peek_open && self.win_w >= 1040.0 {
-            356.0
-        } else {
-            0.0
-        };
+        let peek_w = if self.peek_visible() { 356.0 } else { 0.0 };
         let avail = (self.win_w - sidebar_w - peek_w - 64.0).max(260.0);
-        let card_step = if is_youtube { 276.0 } else { 176.0 };
-        ((avail / card_step).floor() as usize).clamp(2, if is_youtube { 4 } else { 7 })
+        if is_youtube {
+            (((avail + 12.0) / 264.0).floor() as usize).clamp(2, 4)
+        } else {
+            ((avail / 176.0).floor() as usize).clamp(2, 7)
+        }
     }
 
     /// Returns the currently highlighted item ID across Home, Library, Detail, Queue, or Downloads.
@@ -904,14 +1044,18 @@ impl App {
     fn select_next_episode(&mut self) {
         self.detail_season = 0;
         self.detail_ep_selected = 0;
-        let Some(target) = self.detail_target_id() else {
-            return;
-        };
+        if let Some(target) = self.detail_target_id() {
+            self.select_episode(&target);
+        }
+    }
+
+    /// Moves the episode cursor, and the season with it. Leaves both alone for an unknown episode.
+    fn select_episode(&mut self, id: &str) {
         let Some(season) = self
             .detail
             .iter()
             .flat_map(|d| &d.episodes)
-            .find(|e| e.id == target)
+            .find(|e| e.id == id)
             .map(|e| e.season_number.unwrap_or(1))
         else {
             return;
@@ -921,7 +1065,7 @@ impl App {
         self.detail_ep_selected = self
             .visible_detail_episodes()
             .iter()
-            .position(|e| e.id == target)
+            .position(|e| e.id == id)
             .unwrap_or(0);
     }
 
@@ -1394,8 +1538,18 @@ impl App {
     /// Returns `true` only when visible state changed so Rune rests at 0% CPU when idle.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = self.expire_chord();
+        if self.toasts.tick(tx.clock(), tx) {
+            changed = true;
+        }
 
-        if std::mem::take(&mut self.blur_pending) {
+        // Clicking the filter opens it without going through `focus_library_filter`.
+        if self.peek_focus && self.search_bar.open && tx.text_focused() {
+            self.peek_focus = false;
+            changed = true;
+        }
+
+        let blurred = std::mem::take(&mut self.blur_pending);
+        if blurred {
             tx.blur();
             changed = true;
         }
@@ -1499,7 +1653,12 @@ impl App {
                 DaemonResp::Home(h) => {
                     let mut warm_list = Vec::new();
                     if let Some(ref hero) = h.hero {
-                        warm_list.push((hero.poster_item_id().to_string(), "Backdrop", 1280u32));
+                        let hero_w = if self.win_w > 1360.0 {
+                            1920u32
+                        } else {
+                            1280u32
+                        };
+                        warm_list.push((hero.poster_item_id().to_string(), "Backdrop", hero_w));
                         warm_list.push((hero.poster_item_id().to_string(), "Primary", 320u32));
                     }
                     for it in h.continue_watching.iter().chain(h.next_up.iter()).take(16) {
@@ -1532,7 +1691,12 @@ impl App {
                 }
                 DaemonResp::Detail(det) => {
                     let id = det.item.poster_item_id().to_string();
-                    self.request_artwork(&id, "Backdrop", 1280);
+                    let hero_w = if self.win_w > 1360.0 {
+                        1920u32
+                    } else {
+                        1280u32
+                    };
+                    self.request_artwork(&id, "Backdrop", hero_w);
                     self.request_artwork(&id, "Primary", 400);
                     for ep in det.episodes.iter().take(24) {
                         let (eid, kind, w) = crate::views::card_art_spec(ep, true);
@@ -1549,6 +1713,13 @@ impl App {
                         self.detail = Some(det);
                         if first {
                             self.select_next_episode();
+                            if let Route::Detail(id) = self.route.clone()
+                                && self.detail_action_history.contains_key(&id)
+                            {
+                                self.restore_detail_cursor(&id);
+                                self.reveal_selection(Duration::from_millis(32));
+                                tx.wake_after(Duration::from_millis(32));
+                            }
                         }
                     } else if self.peek_item_id.as_deref() == Some(id) {
                         self.peek_detail = Some(det);
@@ -1647,7 +1818,6 @@ impl App {
                             audio_device_override: self.config.playback.audio_device.clone(),
                         }));
                     }
-                    let reason = decision.reason.clone();
                     self.up_next_countdown = None;
                     self.up_next_item = next_episode.filter(|next| follows(&item, next));
                     self.active_item = Some(item);
@@ -1664,10 +1834,10 @@ impl App {
                     if !stay_docked {
                         self.pip_mode = false;
                         self.push_history();
+                        self.remember_cursor(&Route::Player);
                         self.route = Route::Player;
                         self.touch_hud();
                     }
-                    self.toast("direct play", Some(reason), tx);
                 }
                 DaemonResp::Queue(q) => self.queue = q,
                 DaemonResp::Downloads(d) => self.downloads = d,
@@ -1740,6 +1910,15 @@ impl App {
                 }
                 DaemonResp::RemoteCommand(cmd) => self.handle_remote_command(&cmd, tx),
                 DaemonResp::Toast { title, body, .. } => self.toast(title, body, tx),
+            }
+        }
+
+        if self.collection_restore {
+            if blurred {
+                // Focus asked for alongside a blur could lose to it.
+                tx.wake_after(Duration::ZERO);
+            } else {
+                changed |= self.restore_collection_focus(tx);
             }
         }
 
@@ -2392,6 +2571,270 @@ mod tests {
                 Route::Home,
             ]
         );
+    }
+
+    fn titles(ids: &[&str]) -> Vec<MediaItem> {
+        ids.iter()
+            .map(|id| MediaItem {
+                id: (*id).into(),
+                name: (*id).into(),
+                item_type: "Movie".into(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn page(id: &str, episodes: Vec<MediaItem>) -> ItemDetailPayload {
+        ItemDetailPayload {
+            item: titles(&[id]).remove(0),
+            seasons: Vec::new(),
+            episodes,
+            next_episode: None,
+            track_decision: None,
+            similar: Vec::new(),
+        }
+    }
+
+    fn polled(app: App) -> rune::Runtime<App> {
+        let size = (app.win_w, app.win_h);
+        let mut rt = rune::Runtime::new(app, crate::view, size, rune::Env::new(true, 1.0));
+        rt.poll = Some(|s, _, tx| s.poll(tx));
+        rt
+    }
+
+    #[test]
+    fn toasts_expire_without_input() {
+        let mut rt = polled(App::new());
+        rt.update(|s, tx| s.toast("saved", None, tx));
+        for _ in 0..30 {
+            rt.frame(0.1);
+        }
+        assert!(!rt.state.toasts.is_empty(), "gone after 3 s");
+        for _ in 0..20 {
+            rt.frame(0.1);
+        }
+        assert!(rt.state.toasts.is_empty(), "still open after 5 s");
+    }
+
+    #[test]
+    fn starting_playback_is_silent_and_keeps_the_library_cursor() {
+        let (mut app, _requests, responses) = connected();
+        let library = Route::Library("m".into());
+        app.navigate(library.clone());
+        app.library_items.insert("m".into(), titles(&["a", "b"]));
+        app.lib_selected = 1;
+        app.play_item("b".into(), None);
+        responses
+            .send(DaemonResp::ReadyToPlay {
+                item: titles(&["b"]).remove(0),
+                decision: TrackDecision {
+                    item_id: "b".into(),
+                    series_id: None,
+                    audio_index: None,
+                    subtitle_index: None,
+                    secondary_subtitle_index: None,
+                    reason: "heuristic".into(),
+                    source: "heuristic".into(),
+                    confidence: 1.0,
+                    stream_signature: String::new(),
+                },
+                segments: Vec::new(),
+                start_secs: 0.0,
+                sub_delay_secs: 0.0,
+                speed: 1.0,
+                stream_url: String::new(),
+                external_subtitles: Vec::new(),
+                next_episode: None,
+                play_gen: app.play_gen,
+            })
+            .unwrap();
+        app.poll(&mut Tx::default());
+        assert_eq!(app.route, Route::Player);
+        assert!(app.toasts.is_empty());
+        app.stop_playback();
+        assert_eq!((app.route, app.lib_selected), (library, 1));
+
+        let (mut app, _requests, responses) = connected();
+        responses
+            .send(DaemonResp::PlayFailed {
+                play_gen: app.play_gen,
+                reason: "no file".into(),
+            })
+            .unwrap();
+        app.poll(&mut Tx::default());
+        assert_eq!(app.toasts.len(), 1, "failures still show");
+    }
+
+    #[test]
+    fn filter_takes_focus_from_peek_and_escape_clears_it() {
+        let (mut app, requests, _responses) = connected();
+        let mut tx = Tx::default();
+        app.navigate(Route::Library("m".into()));
+        app.library_items.insert("m".into(), titles(&["a", "b"]));
+        app.peek_focus = true;
+        app.focus_library_filter(&mut tx);
+        assert!(!app.peek_focus && app.search_bar.open);
+
+        // Enter commits the filter, then the keyboard goes back into Peek.
+        app.search_bar.open = false;
+        app.search_bar.edit = TextEdit::new("blade");
+        app.peek_focus = true;
+        app.lib_selected = 1;
+        requests.try_iter().for_each(drop);
+        assert!(crate::step_back(&mut app, &mut tx));
+        assert!(!app.search_bar.is_active() && !app.peek_focus);
+        assert_eq!(app.route, Route::Library("m".into()));
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(DaemonReq::FetchLibrary { filter, .. }) if filter.is_empty()
+        ));
+    }
+
+    #[test]
+    fn nested_back_restores_each_page() {
+        let (mut app, _requests, responses) = connected();
+        let mut tx = Tx::default();
+        let person = |name: &str, ids: &[&str]| PersonPayload {
+            name: name.into(),
+            items: titles(ids),
+        };
+        let episodes = || {
+            let mut eps = titles(&["e1", "e2", "e3"]);
+            for (ep, season) in eps.iter_mut().zip([1, 2, 2]) {
+                ep.season_number = Some(season);
+            }
+            eps
+        };
+        app.navigate(Route::Detail("a".into()));
+        app.detail = Some(page("a", episodes()));
+        app.detail_action_btn = 1;
+        app.detail_actions_focus = false;
+        app.detail_season = 1;
+        app.detail_ep_selected = 1;
+        app.navigate(Route::Person("p".into()));
+        app.person = Some(person("p", &["x", "y", "b"]));
+        app.remember_collection_cursor(1);
+        // Opening a card by pointer moves the cursor to it.
+        app.navigate(Route::Detail("b".into()));
+        app.detail = Some(page("b", Vec::new()));
+        app.detail_action_btn = 2;
+        app.navigate(Route::Person("q".into()));
+        app.person = Some(person("q", &["z"]));
+        assert_eq!(app.collection_cursors["person:p"], 2);
+
+        app.go_back();
+        assert_eq!(app.route, Route::Detail("b".into()));
+        assert_eq!(app.detail_action_btn, 2);
+
+        app.go_back();
+        assert!(app.collection_restore);
+        app.poll(&mut tx);
+        app.poll(&mut tx);
+        assert!(app.collection_restore, "waits for the page to load");
+        responses
+            .send(DaemonResp::Person(person("p", &["x", "y", "b"])))
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(!app.collection_restore);
+        assert!(
+            app.scroll_reveals
+                .iter()
+                .any(|r| r.target == "person-card-b")
+        );
+
+        app.go_back();
+        assert!(app.detail.is_none());
+        responses
+            .send(DaemonResp::Detail(page("a", episodes())))
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(
+            (app.detail_action_btn, app.detail_actions_focus),
+            (1, false)
+        );
+        assert_eq!(app.selected_item_id().as_deref(), Some("e3"));
+
+        // A fresh visit starts over.
+        app.navigate(Route::Home);
+        app.navigate(Route::Detail("a".into()));
+        assert_eq!((app.detail_action_btn, app.detail_actions_focus), (0, true));
+    }
+
+    #[test]
+    fn back_focuses_the_card_that_was_open() {
+        let mut app = App::new();
+        app.navigate(Route::Person("p".into()));
+        app.person = Some(PersonPayload {
+            name: "p".into(),
+            items: titles(&["x", "y"]),
+        });
+        app.navigate(Route::Detail("y".into()));
+        let mut rt = polled(app);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.update(|s, _| s.go_back());
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let focused = Rc::new(Cell::new(false));
+        let seen = focused.clone();
+        rt.update(move |_, tx| seen.set(tx.focused() == Some("person-card-y")));
+        assert!(focused.get());
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.route, Route::Detail("y".into()));
+    }
+
+    #[test]
+    fn collection_columns_ignore_peek() {
+        let mut app = App::new();
+        app.win_w = 1360.0;
+        app.sidebar.open = true;
+        app.sidebar.width = 232.0;
+        app.peek_open = true;
+        app.route = Route::Library("m".into());
+        assert_eq!(app.compute_lib_cols(false), 4);
+        for route in [Route::Person("p".into()), Route::Studio("s".into())] {
+            app.route = route;
+            assert_eq!(app.compute_lib_cols(false), 6);
+        }
+        app.win_w = 1039.0;
+        assert!(!app.can_dock_peek());
+        app.win_w = 1040.0;
+        assert!(app.can_dock_peek());
+        // The compact shell has no sidebar column.
+        app.win_w = 839.0;
+        let open = app.compute_lib_cols(false);
+        app.sidebar.open = false;
+        assert_eq!(app.compute_lib_cols(false), open);
+    }
+
+    #[test]
+    fn syncplay_loads_users_only_when_missing() {
+        let (mut app, requests, _responses) = connected();
+        app.navigate(Route::SyncPlay);
+        let asked = |r: &DaemonReq| matches!(r, DaemonReq::FetchAdminOverview);
+        assert!(requests.try_iter().any(|r| asked(&r)));
+        app.navigate(Route::Home);
+        app.admin = Some(AdminOverview {
+            server: Default::default(),
+            sessions: Vec::new(),
+            transcoding_count: 0,
+            libraries: Vec::new(),
+            users: Vec::new(),
+            tasks: Vec::new(),
+            plugins: Vec::new(),
+            api_keys: Vec::new(),
+            logs: Vec::new(),
+        });
+        app.navigate(Route::SyncPlay);
+        assert!(!requests.try_iter().any(|r| asked(&r)));
     }
 
     #[test]

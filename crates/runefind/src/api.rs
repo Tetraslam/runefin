@@ -47,6 +47,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/items/{id}/favorite", post(post_favorite))
         .route("/items/{id}/segments", get(get_item_segments))
         .route("/items/{id}/artwork/{kind}", get(get_artwork))
+        // `{id}` never matches an empty segment.
+        .route("/items//artwork/{kind}", get(missing_id))
         .route("/people/{name}", get(get_person))
         .route("/studios/{name}", get(get_studio))
         .route("/room-filter", post(post_room_filter))
@@ -86,6 +88,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(post_download_season),
         )
         .route("/proxy/stream/{id}", get(crate::proxy::stream_handler))
+        .route("/proxy/stream/", get(missing_id))
         .route(
             "/proxy/subtitle/{item_id}/{index}",
             get(crate::subtitle::handler),
@@ -197,6 +200,10 @@ fn bad_req(msg: impl std::fmt::Display) -> Response {
     error(StatusCode::BAD_REQUEST, msg)
 }
 
+async fn missing_id() -> Response {
+    bad_req("invalid item id")
+}
+
 /// Looks up a catalog item, or returns the response to send instead.
 fn find_item(state: &AppState, id: &str) -> Result<MediaItem, Response> {
     let found = state
@@ -223,12 +230,16 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         .and_then(|db| db.get_meta("last_sync_epoch_ms"))
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
+    // One load, so the two fields always agree. A gauge orders nothing else.
+    let ui_subscribers = state.ui_clients.load(Ordering::Relaxed);
     Json(json!({
         "ok": true,
         "service": "runefind",
         "version": env!("CARGO_PKG_VERSION"),
         "jellyfin_configured": connected,
         "last_sync_epoch_ms": last_sync,
+        "ui_connected": ui_subscribers > 0,
+        "ui_subscribers": ui_subscribers,
     }))
 }
 
@@ -571,6 +582,9 @@ async fn get_artwork(
     Path((id, kind)): Path<(String, String)>,
     Query(q): Query<ArtworkQuery>,
 ) -> Response {
+    if !crate::proxy::valid_media_id(&id) {
+        return bad_req("invalid item id");
+    }
     match crate::sync::ensure_artwork(&state, &id, &kind, q.w.clamp(120, 1920)).await {
         Ok(path) => match tokio::fs::read(&path).await {
             Ok(bytes) => Response::builder()

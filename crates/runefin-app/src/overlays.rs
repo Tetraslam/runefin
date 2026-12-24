@@ -1,7 +1,10 @@
-use rune::{El, ScrollSpec, Spring, TextEdit, Tx, TxHandler, col, el, row, spacer, text};
+use rune::{
+    El, ScrollFade, ScrollSnapAlign, ScrollSnapType, ScrollSpec, Spring, TextEdit, Tx, TxHandler,
+    col, el, row, spacer, text,
+};
 use rune_ui::{
     Button, ButtonSize, ButtonTone, ListRow, MODAL, ModalPanel, ModalWidth, Paint, TextField,
-    field_error, modal, motion,
+    field_error, modal, motion, ornament,
 };
 
 use runefin_core::TrackMap;
@@ -9,7 +12,7 @@ use runefin_core::models::{MediaItem, MediaStream, MpvTrack, PlaybackSnapshot};
 use runefin_player::PlayerCmd;
 
 use crate::client::DaemonReq;
-use crate::state::{App, Dialog};
+use crate::state::{App, Dialog, Route};
 use crate::theme::{SHEET_RADIUS, floating_sheet, keycap, num, sans};
 
 const SHORTCUTS_WIDTH: f32 = 712.0;
@@ -27,15 +30,17 @@ pub fn mount(s: &App, p: Paint, layer: &mut Vec<El>) {
         Dialog::TrackPicker => (track_picker_panel(s, p), ModalWidth::Medium.px()),
         Dialog::Shortcuts => (shortcuts_panel(s, p), SHORTCUTS_WIDTH),
     };
-    mount_sheet(p, panel, width, layer);
+    // Rune hands focus back to whatever had it. A clicked "New user" never did, so name it.
+    let focus_return = (*dialog == Dialog::CreateUser).then_some("admin-new-user");
+    mount_sheet(p, panel, width, focus_return, layer);
 }
 
 /// Mounts `panel` over a scrim on two layers: an unclipped box that casts the shadow and carries
 /// the rim, and inside it a rounded clip for the content.
 ///
-/// There is no `focus_return`: Rune hands focus back to whatever had it, which is right however
-/// the sheet was opened.
-fn mount_sheet(p: Paint, panel: El, width: f32, layer: &mut Vec<El>) {
+/// `focus_return` names the control that takes focus when the sheet closes. Without one, focus
+/// goes back to whatever had it.
+fn mount_sheet(p: Paint, panel: El, width: f32, focus_return: Option<&str>, layer: &mut Vec<El>) {
     let cover = |e: El| e.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     layer.push(
         cover(el().key("runefin-dialog-scrim"))
@@ -45,7 +50,7 @@ fn mount_sheet(p: Paint, panel: El, width: f32, layer: &mut Vec<El>) {
             .a11y_hidden(),
     );
 
-    let panel = panel
+    let mut panel = panel
         .max_w(width)
         .radius(0.0)
         .fill(p.spec.bg_panel)
@@ -55,6 +60,9 @@ fn mount_sheet(p: Paint, panel: El, width: f32, layer: &mut Vec<El>) {
             true,
             TxHandler::new(|app: &mut App, _: &mut Tx| close_dialog(app)),
         );
+    if let Some(key) = focus_return {
+        panel = panel.focus_return(key);
+    }
     // `theme::clipped_content` grows, which has no height to grow into in a content-sized sheet.
     let clipped = col()
         .key("runefin-dialog-clip")
@@ -718,7 +726,7 @@ fn track_picker_panel(s: &App, p: Paint) -> El {
         .as_ref()
         .filter(|i| pb.active && pb.item_id.as_deref() == Some(i.id.as_str()));
     if let Some(item) = item.filter(|_| !pb.tracks.is_empty()) {
-        body = body.child(p.section_label("Audio"));
+        body = body.child(p.section_label("Audio").key("tr-label-audio"));
         let audio = track_choices(item, pb, "audio");
         if audio.is_empty() {
             body = body.child(note("This file has no audio."));
@@ -728,7 +736,7 @@ fn track_picker_panel(s: &App, p: Paint) -> El {
             body = body.child(track_row(p, &item.id, Slot::Audio, t, on));
         }
 
-        body = body.child(p.section_label("Subtitles"));
+        body = body.child(p.section_label("Subtitles").key("tr-label-subtitles"));
         let off = pb.subtitle_index.is_none();
         let item_id = item.id.clone();
         let off_row = ListRow::new("tr-s-off", "Off")
@@ -867,61 +875,120 @@ const PANELS: &[Shortcut] = &[
     ("Esc", "Close the panel, then leave"),
 ];
 
-fn shortcut_group(p: Paint, title: &str, entries: &[Shortcut]) -> El {
-    let mut group = col().w_full().gap(7.).child(p.section_label(title));
-    for &(keys, label) in entries {
-        let mut caps = row().gap(3.).center_y();
-        for key in keys.split_whitespace() {
-            caps = caps.child(keycap(key, p));
-        }
-        group = group.child(
-            row()
-                .w_full()
-                .gap(8.)
-                .center_y()
-                .min_h(22.)
-                .child(
-                    text(label.to_owned())
-                        .font(sans(12., 450., 16.))
-                        .color(p.text())
-                        .min_w(0.)
-                        .grow(1.)
-                        .wrap(),
-                )
-                .child(caps),
-        );
+type Section = (&'static str, &'static [Shortcut]);
+
+/// Every heading, row and gap in the sheet is one line tall and the list scrolls by whole lines,
+/// so neither edge can cut through a keycap.
+const LINE: f32 = 22.0;
+/// The sheet's margins, title and footer, with a few points to spare.
+const SHORTCUTS_CHROME: f32 = 198.0;
+
+thread_local! {
+    /// Shortcuts remain below the fold. One sheet per UI thread.
+    static MORE_BELOW: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// The two columns, each led by keys for where the viewer is.
+fn shortcut_columns(in_player: bool) -> [Vec<Section>; 2] {
+    let browse = ("Browsing", BROWSE);
+    let go_to = ("Go to", GO_TO);
+    let anywhere = ("Anywhere", ANYWHERE);
+    let cinema = ("Cinema", CINEMA);
+    let panels = ("Cinema panels", PANELS);
+    if in_player {
+        [vec![cinema, browse], vec![panels, anywhere, go_to]]
+    } else {
+        [vec![browse, cinema], vec![go_to, anywhere, panels]]
     }
-    group
+}
+
+/// Lines in a column: a heading per section, its rows, and a gap between sections.
+fn column_lines(sections: &[Section]) -> usize {
+    let rows: usize = sections.iter().map(|(_, entries)| entries.len() + 1).sum();
+    rows + sections.len().saturating_sub(1)
+}
+
+fn shortcut_column(p: Paint, sections: &[Section]) -> El {
+    let line = |key: String| {
+        row()
+            .key(key)
+            .w_full()
+            .h(LINE)
+            .min_h(LINE)
+            .center_y()
+            .scroll_snap_align(ScrollSnapAlign::Start)
+    };
+    let mut column = col().grow(1.).flex_basis(0.).min_w(0.);
+    for (at, (title, entries)) in sections.iter().enumerate() {
+        let slug = title.to_lowercase().replace(' ', "-");
+        if at > 0 {
+            let rule = ornament::divider(p, &format!("shortcut-rule-{slug}"));
+            column = column.child(line(format!("shortcut-gap-{slug}")).child(rule));
+        }
+        column = column.child(
+            line(format!("shortcut-title-{slug}"))
+                .child(p.section_label(title).key(format!("shortcut-label-{slug}"))),
+        );
+        for (i, (keys, label)) in entries.iter().enumerate() {
+            let caps = keys.split_whitespace().map(|key| keycap(key, p));
+            column = column.child(
+                line(format!("shortcut-row-{slug}-{i}"))
+                    .gap(8.)
+                    .child(
+                        text(*label)
+                            .font(sans(12., 450., 16.))
+                            .color(p.text())
+                            .min_w(0.)
+                            .grow(1.)
+                            .truncate(),
+                    )
+                    .child(row().gap(3.).center_y().children(caps)),
+            );
+        }
+    }
+    column
 }
 
 fn shortcuts_panel(s: &App, p: Paint) -> El {
-    let column = |groups: Vec<El>| col().grow(1.).min_w(0.).gap(18.).children(groups);
-    // Room for the sheet's margins, title and footer. Focusable, so Up, Down and Space scroll it.
+    let columns = shortcut_columns(s.route == Route::Player);
+    let sections: usize = columns.iter().map(Vec::len).sum();
+    let lines = columns.iter().map(|c| column_lines(c)).max().unwrap_or(0);
+    let room = ((s.win_h - SHORTCUTS_CHROME) / LINE).floor().max(6.) as usize;
+    let more = lines > room && MORE_BELOW.get();
+
+    // Focusable, so Up, Down and Space scroll it.
     let body = col()
         .key("shortcuts-scroll")
         .w_full()
-        .max_h((s.win_h - 220.).clamp(200., 640.))
+        .h(room.min(lines) as f32 * LINE)
         .scroll(ScrollSpec::default())
+        .scroll_snap_type(ScrollSnapType::y_mandatory())
+        .scroll_fade(ScrollFade::strength(16.).linear())
+        .on_scroll_tail_gap_if(1., |_: &mut App, more| MORE_BELOW.replace(more) != more)
         .focusable(true)
         .label("Shortcut list")
         .child(
             row()
+                .key("shortcuts-columns")
                 .w_full()
                 .px(p.m.row_px)
-                .gap(18.)
+                .gap(28.)
                 .items_start()
-                .child(column(vec![
-                    shortcut_group(p, "Anywhere", ANYWHERE),
-                    shortcut_group(p, "Browsing", BROWSE),
-                    shortcut_group(p, "Go to", GO_TO),
-                ]))
-                .child(column(vec![
-                    shortcut_group(p, "Cinema", CINEMA),
-                    shortcut_group(p, "Cinema panels", PANELS),
-                ])),
+                .children(columns.iter().map(|c| shortcut_column(p, c))),
         );
+    let footer = if more {
+        format!("{sections} sections · Scroll for more")
+    } else {
+        format!("{sections} sections")
+    };
     ModalPanel::new("shortcuts-dlg", "Keyboard shortcuts", ModalWidth::Wide)
         .body(body)
+        .footer_lead(
+            text(footer)
+                .key("shortcuts-footer")
+                .font(num(12., 450., 16.))
+                .color(p.muted()),
+        )
         .button(
             Button::new("Done")
                 .key("shortcuts-close")
@@ -935,7 +1002,7 @@ fn shortcuts_panel(s: &App, p: Paint) -> El {
 mod tests {
     use super::*;
     use crate::client::DaemonBridge;
-    use crate::state::{AdminTab, Route};
+    use crate::state::AdminTab;
     use rune::{AppSpec, Env, Key, KeyEvent, Mods, Runtime};
     use std::collections::BTreeSet;
     use std::sync::mpsc;
@@ -1259,6 +1326,137 @@ mod tests {
             assert!(
                 inner_y + inner_h <= y + h + 0.5,
                 "{panel} overflows its clip"
+            );
+        }
+    }
+
+    /// `(key, top, bottom)` of every shortcut line, and the viewport's own top and bottom.
+    fn shortcut_lines(rt: &Runtime<App>) -> (Vec<(String, f32, f32)>, f32, f32) {
+        let all = rt.elements();
+        let span = |r: [f32; 4]| (r[1], r[1] + r[3]);
+        let (top, bottom) = all
+            .iter()
+            .find(|e| e.key.as_deref() == Some("shortcuts-scroll"))
+            .map(|e| span(e.rect))
+            .expect("the list is mounted");
+        let lines = all
+            .iter()
+            .filter_map(|e| {
+                let key = e.key.as_deref()?;
+                let line = ["shortcut-row-", "shortcut-title-"]
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix));
+                let (y0, y1) = span(e.rect);
+                line.then(|| (key.to_owned(), y0, y1))
+            })
+            .collect();
+        (lines, top, bottom)
+    }
+
+    fn shortcut_footer(rt: &Runtime<App>) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("shortcuts-footer"))
+            .and_then(|e| e.text)
+            .expect("the footer is mounted")
+    }
+
+    #[test]
+    fn shortcuts_lead_with_the_route_and_never_slice_a_row() {
+        let total: usize = [ANYWHERE, BROWSE, GO_TO, CINEMA, PANELS]
+            .iter()
+            .map(|entries| entries.len() + 1)
+            .sum();
+        for (route, first) in [
+            (Route::Player, ["cinema", "cinema-panels"]),
+            (Route::Home, ["browsing", "go-to"]),
+        ] {
+            for size in [(1440.0, 900.0), (760.0, 520.0)] {
+                let (mut app, _requests) = playing();
+                app.dialog = Some(Dialog::Shortcuts);
+                app.route = route.clone();
+                (app.win_w, app.win_h) = size;
+                let mut rt = window(app, size);
+                assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
+
+                let (lines, top, _) = shortcut_lines(&rt);
+                for slug in first {
+                    let title = format!("shortcut-title-{slug}");
+                    let y = lines.iter().find(|l| l.0 == title).expect("mounted").1;
+                    assert!((y - top).abs() < 0.5, "{slug} opens at {y}, not {top}");
+                }
+                let roomy = size.1 > 800.0;
+                assert_eq!(shortcut_footer(&rt).contains("Scroll for more"), !roomy);
+
+                for offset in [0.0, 95.0, 10_000.0] {
+                    rt.update(|_, tx| tx.scroll_to_y("shortcuts-scroll", offset));
+                    settle(&mut rt);
+                    let (lines, top, bottom) = shortcut_lines(&rt);
+                    let whole = lines
+                        .iter()
+                        .filter(|(_, y0, y1)| *y0 >= top - 0.5 && *y1 <= bottom + 0.5)
+                        .count();
+                    for (key, y0, y1) in &lines {
+                        let outside = *y1 <= top + 0.5 || *y0 >= bottom - 0.5;
+                        let inside = *y0 >= top - 0.5 && *y1 <= bottom + 0.5;
+                        assert!(inside || outside, "{key} is sliced at {offset} in {size:?}");
+                    }
+                    assert!(!roomy || whole == total, "{whole} of {total} lines show");
+                }
+                assert!(!shortcut_footer(&rt).contains("Scroll for more"));
+            }
+        }
+    }
+
+    /// Two focusable openers under the real overlay layer.
+    fn openers(s: &App, cx: &mut rune::Cx<App>) -> El {
+        cx.keyboard_focus_only();
+        let p = crate::theme::paint_for(cx, s.theme, s.dark, s.density);
+        let mut layer = Vec::new();
+        mount(s, p, &mut layer);
+        let opener = |key: &str| el().key(key.to_owned()).size(80.0, 30.0).focusable(true);
+        let page = col()
+            .child(opener("admin-new-user"))
+            .child(opener("other-opener"));
+        rune_kit::root(page, layer)
+    }
+
+    #[test]
+    fn escape_returns_focus_to_new_user_and_other_sheets_to_their_opener() {
+        for (dialog, expected) in [
+            (Dialog::CreateUser, "admin-new-user"),
+            (Dialog::CreateApiKey, "other-opener"),
+            (Dialog::AudioOutput, "other-opener"),
+            (Dialog::TrackPicker, "other-opener"),
+            (Dialog::Shortcuts, "other-opener"),
+        ] {
+            let name = format!("{dialog:?}");
+            let (mut app, _requests) = playing();
+            app.dialog = None;
+            let size = (900.0, 700.0);
+            let spec = AppSpec {
+                fonts: rune_ui::fonts::FONTS,
+                families: rune_ui::fonts::FAMILIES,
+                ..AppSpec::new("runefin-focus-test", size, App::new, openers)
+            };
+            let mut rt = rune::App::new(spec).headless_runtime(size, Env::new(true, 1.0));
+            rt.state = app;
+            settle(&mut rt);
+            rt.update(|_, tx| tx.focus("other-opener", true));
+            settle(&mut rt);
+            rt.update(|app, _| app.dialog = Some(dialog));
+            settle(&mut rt);
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            settle(&mut rt);
+            assert!(rt.state.dialog.is_none(), "{name} stayed open");
+            let focused = rt.elements().into_iter().find(|e| e.focused);
+            assert_eq!(
+                focused.and_then(|e| e.key).as_deref(),
+                Some(expected),
+                "{name}"
             );
         }
     }

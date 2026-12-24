@@ -1,5 +1,5 @@
 use rune::{El, ScrollFade, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_ui::{Button, ButtonSize, EmptyState, Paint, SearchBar, Segmented, icons};
+use rune_ui::{Button, EmptyState, Paint, SearchBar, Segmented, icons};
 
 use runefin_core::decider::{decision_signature, heuristic_decision};
 use runefin_core::models::{
@@ -7,19 +7,22 @@ use runefin_core::models::{
 };
 
 use super::{
-    action_focus, backdrop, card_at_width, catalog_register, credits, facts, master_label,
-    upload_date,
+    action_focus, backdrop, card_at_width, catalog_register, credits, detail::back_button, facts,
+    is_container, master_label, sentence_case, upload_date,
 };
 use crate::client::DaemonReq;
 use crate::state::{App, Route};
 use crate::theme::{
-    clean_display_title, clean_episode_title, ends_at_label, ghost_action, num, primary_cta,
-    raised_sheet, sans, serif,
+    clean_display_title, clean_episode_title, divider_keyed, ends_at_label, ghost_action, num,
+    primary_cta, raised_sheet, sans, serif,
 };
 
 /// Width of the Peek column, including the gap to the window edge.
 const PEEK_W: f32 = 356.;
 const PEEK_EDGE: f32 = 10.;
+const PEEK_STILL_H: f32 = 148.;
+/// Side padding of the Library, Person and Studio pages. `App::compute_lib_cols` allows for it.
+const PAGE_X: f32 = 24.;
 const GRID_GAP: f32 = 12.;
 const ROW_GAP: f32 = 22.;
 const SORTS: [&str; 4] = ["title", "recent", "year", "runtime"];
@@ -113,41 +116,40 @@ pub fn view_library(s: &App, p: Paint, library_id: &str) -> El {
                 }),
         );
     // Narrower windows have no room for the pane, so the button would do nothing.
-    if s.win_w >= 1040. {
+    if s.can_dock_peek() {
         controls = controls.child(
             ghost_action("lib-peek", "Peek", Some("V"), p)
                 .fill(p.spec.accent.alpha(if show_peek { 0.17 } else { 0. }))
                 .on_press(|app: &mut App| app.toggle_peek()),
         );
     }
+    let mut heading = row().grow(1.).gap(12.).center_y().child(
+        text(title.to_ascii_lowercase())
+            .font(serif(24., 600., 30.))
+            .color(p.text()),
+    );
+    // The channel row counts its own videos.
+    let channel = is_youtube && !items.is_empty();
+    if loaded.is_some() && !channel {
+        heading = heading.child(
+            text(items.len().to_string())
+                .font(num(12., 500., 16.))
+                .color(p.muted()),
+        );
+    }
     let toolbar = row()
         .flex_wrap()
         .w_full()
-        .px(24.)
+        .px(PAGE_X)
         .py(14.)
         .gap(12.)
         .center_y()
-        .child(
-            row()
-                .grow(1.)
-                .gap(12.)
-                .center_y()
-                .child(
-                    text(title.to_ascii_lowercase())
-                        .font(serif(24., 600., 30.))
-                        .color(p.text()),
-                )
-                .child(
-                    text(items.len().to_string())
-                        .font(num(12., 500., 16.))
-                        .color(p.faint()),
-                ),
-        )
+        .child(heading)
         .child(controls);
 
-    let mut feed = page_scroll("lib-scroll").h_full().px(24.);
-    if is_youtube && !items.is_empty() {
-        feed = feed.child(channel_strip(s, p, items));
+    let mut feed = page_scroll("lib-scroll").h_full().px(PAGE_X);
+    if channel {
+        feed = feed.child(channel_row(p, items));
     }
     let grid = if loaded.is_some() {
         poster_grid(s, p, items, "lib", is_youtube)
@@ -162,27 +164,20 @@ pub fn view_library(s: &App, p: Paint, library_id: &str) -> El {
         .w_full()
         .h_full()
         .child(toolbar)
-        .child(p.divider())
+        .child(divider_keyed(&p, "lib-toolbar-divider"))
         .child(body)
 }
 
 // ---- YouTube / Pinchflat ----
 
-/// Speed and SponsorBlock as far as the app actually knows them. Segments are only looked up on
-/// playback, so a count appears for the playing video and nothing is claimed for the others.
-fn playback_facts(s: &App, only: Option<&str>) -> Vec<(&'static str, String)> {
-    let playing = s
-        .active_item
-        .as_ref()
-        .filter(|i| i.is_youtube && s.playback.active)
-        .filter(|i| only.is_none_or(|id| id == i.id));
-    let speed = match playing {
-        Some(_) => format!("{}× now", s.playback.speed),
-        None => "last used".into(),
-    };
-    let sponsor = if !s.config.playback.sponsorblock_enabled {
-        "off".into()
-    } else if playing.is_some() {
+/// Speed and SponsorBlock for the video that is playing. Segments are only looked up on playback,
+/// so any other video has nothing to report.
+fn playback_facts(s: &App, item: &MediaItem) -> Vec<(&'static str, String)> {
+    let playing = s.playback.active && s.active_item.as_ref().is_some_and(|i| i.id == item.id);
+    if !playing {
+        return Vec::new();
+    }
+    let sponsor = if s.config.playback.sponsorblock_enabled {
         let found = s
             .active_segments
             .iter()
@@ -197,46 +192,62 @@ fn playback_facts(s: &App, only: Option<&str>) -> Vec<(&'static str, String)> {
             n => format!("{n} skips"),
         }
     } else {
-        "checks on play".into()
+        "off".into()
     };
-    vec![("speed", speed), ("sponsorblock", sponsor)]
+    vec![
+        ("speed", format!("{}×", s.playback.speed)),
+        ("sponsorblock", sponsor),
+    ]
 }
 
-fn channel_strip(s: &App, p: Paint, items: &[MediaItem]) -> El {
-    let mut channels: Vec<&str> = items
-        .iter()
-        .filter_map(|i| i.series_name.as_deref())
-        .collect();
+fn counted(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+/// One line above the grid: whose videos these are, how many are listed, and the newest.
+fn channel_row(p: Paint, items: &[MediaItem]) -> El {
+    let videos = || items.iter().filter(|i| !is_container(i));
+    let mut channels: Vec<&str> = videos().filter_map(|i| i.series_name.as_deref()).collect();
     channels.sort_unstable();
     channels.dedup();
     let heading = match channels.as_slice() {
         [] => "Archived videos".to_string(),
         [one] => (*one).to_string(),
-        many => format!("{} channels", many.len()),
+        many => counted(many.len(), "channel"),
     };
     // ISO dates order as text.
-    let latest = items
-        .iter()
+    let latest = videos()
         .filter(|i| i.premiere_date.is_some())
         .max_by(|a, b| a.premiere_date.cmp(&b.premiere_date));
-    let total = items.iter().map(|i| i.runtime_secs.max(0.)).sum();
-    let mut fields = vec![
-        ("videos", items.len().to_string()),
-        ("total", format_duration(total)),
-    ];
-    if let Some(date) = latest.and_then(upload_date) {
-        fields.push(("latest upload", date));
+    let mut summary = vec![counted(videos().count(), "video")];
+    let total: f64 = videos().map(|i| i.runtime_secs.max(0.)).sum();
+    if total > 0. {
+        summary.push(format_duration(total));
     }
-    fields.extend(playback_facts(s, None));
+    if let Some(date) = latest.and_then(upload_date) {
+        summary.push(format!("latest {date}"));
+    }
 
-    let mut line = row().w_full().gap(12.).center_y().child(
-        text(heading)
-            .grow(1.)
-            .min_w(0.)
-            .font(serif(19., 600., 25.))
-            .color(p.text())
-            .truncate(),
-    );
+    let mut line = row()
+        .key("yt-channel")
+        .w_full()
+        .gap(12.)
+        .pb(16.)
+        .center_y()
+        .child(
+            text(heading)
+                .shrink()
+                .min_w(0.)
+                .font(serif(19., 600., 25.))
+                .color(p.text())
+                .truncate(),
+        )
+        .child(
+            text(summary.join(" · "))
+                .font(num(12., 450., 16.))
+                .color(p.muted()),
+        )
+        .child(spacer());
     if let Some(id) = latest.map(|i| i.id.clone()) {
         line = line.child(
             ghost_action("yt-latest", "Play latest", None, p)
@@ -244,13 +255,7 @@ fn channel_strip(s: &App, p: Paint, items: &[MediaItem]) -> El {
                 .on_press(move |app: &mut App| app.play_item(id.clone(), None)),
         );
     }
-    col()
-        .key("yt-channel")
-        .w_full()
-        .gap(10.)
-        .pb(ROW_GAP)
-        .child(line)
-        .child(catalog_register(p, &fields))
+    line
 }
 
 // ---- Peek ----
@@ -300,19 +305,37 @@ fn language(t: &MediaStream) -> String {
     }
 }
 
-/// `JPN 5.1 · ENG ASS`, or `None` when the file has no known audio or subtitle streams.
+/// The speaker layout the server names in the stream's title. A channel count doesn't say how the
+/// channels are laid out, so without a name only the count is shown.
+fn channel_layout(t: &MediaStream) -> Option<String> {
+    let named = t
+        .display_title
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        // The track's own name comes first and may mention another layout.
+        .rev()
+        .find_map(|word| match word.to_ascii_lowercase().as_str() {
+            "mono" => Some("mono"),
+            "stereo" | "2.0" => Some("2.0"),
+            "2.1" => Some("2.1"),
+            "5.1" => Some("5.1"),
+            "6.1" => Some("6.1"),
+            "7.1" => Some("7.1"),
+            _ => None,
+        });
+    named
+        .map(str::to_owned)
+        .or_else(|| t.channels.filter(|n| *n > 0).map(|n| format!("{n}ch")))
+}
+
+/// `JPN 5.1 · ENG ASS · auto`. `None` when the file has no known audio or subtitle streams, or
+/// when `d` was made for a file with different ones.
 fn track_label(item: &MediaItem, d: &TrackDecision) -> Option<String> {
-    let has = |kind: &str| item.streams.iter().any(|t| t.stream_type == kind);
+    if !decision_fits(item, d) {
+        return None;
+    }
     let mut parts = Vec::new();
     if let Some(t) = stream(item, "Audio", d.audio_index) {
-        let layout = match t.channels {
-            Some(1) => " mono".into(),
-            Some(2) => " 2.0".into(),
-            Some(6) => " 5.1".into(),
-            Some(8) => " 7.1".into(),
-            Some(n) if n > 0 => format!(" {n}ch"),
-            _ => String::new(),
-        };
+        let layout = channel_layout(t).map_or_else(String::new, |l| format!(" {l}"));
         parts.push(format!("{}{layout}", language(t)));
     }
     if let Some(t) = stream(item, "Subtitle", d.subtitle_index) {
@@ -322,44 +345,52 @@ fn track_label(item: &MediaItem, d: &TrackDecision) -> Option<String> {
             other => other.to_ascii_uppercase(),
         };
         parts.push(format!("{} {codec}", language(t)).trim_end().to_string());
-    } else if has("Subtitle") {
-        parts.push("SUBS OFF".into());
+    } else if item.streams.iter().any(|t| t.stream_type == "Subtitle") {
+        parts.push("subs off".into());
     }
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    if parts.is_empty() {
+        return None;
+    }
+    let chosen = if d.source == "user_override" {
+        "your pick"
+    } else {
+        "auto"
+    };
+    parts.push(chosen.into());
+    Some(parts.join(" · "))
+}
+
+/// The saved choice if it still fits the file, else what the ranking would pick, marked estimated.
+pub(super) fn track_summary(
+    item: &MediaItem,
+    saved: Option<&TrackDecision>,
+) -> Option<(&'static str, String)> {
+    if let Some(label) = saved.and_then(|d| track_label(item, d)) {
+        return Some(("Tracks", label));
+    }
+    let of = |kind: &str| -> Vec<&MediaStream> {
+        item.streams
+            .iter()
+            .filter(|t| t.stream_type == kind)
+            .collect()
+    };
+    let sig = decision_signature(item);
+    let d = heuristic_decision(item, &of("Audio"), &of("Subtitle"), &sig);
+    Some(("Tracks · estimated", track_label(item, &d)?))
 }
 
 fn track_brain(p: Paint, item: &MediaItem, saved: Option<&TrackDecision>) -> Option<El> {
-    let saved = saved.filter(|d| decision_fits(item, d));
-    let (label, reason) = if let Some(d) = saved {
-        (track_label(item, d)?, d.reason.clone())
-    } else {
-        let of = |kind: &str| -> Vec<&MediaStream> {
-            item.streams
-                .iter()
-                .filter(|t| t.stream_type == kind)
-                .collect()
-        };
-        let d = heuristic_decision(item, &of("Audio"), &of("Subtitle"), "");
-        let label = track_label(item, &d)?;
-        (label, format!("estimate · {}", d.reason))
-    };
+    let (heading, label) = track_summary(item, saved)?;
     Some(
         col()
             .w_full()
             .gap(4.)
-            .child(p.section_label("track brain"))
+            .child(p.section_label(heading))
             .child(
                 text(label)
                     .font(num(12.5, 550., 17.))
                     .color(p.text())
                     .truncate(),
-            )
-            .child(
-                text(reason)
-                    .font(sans(12., 450., 17.))
-                    .color(p.muted())
-                    .wrap()
-                    .max_lines(2),
             ),
     )
 }
@@ -369,7 +400,7 @@ fn peek(s: &App, p: Paint, selected: &MediaItem) -> El {
     let item = detail.map_or(selected, |d| &d.item);
     let target = play_target(item, detail);
 
-    let mut heading = col().w_full().gap(4.).child(
+    let mut heading = col().key("peek-heading").w_full().gap(4.).child(
         text(clean_display_title(&item.name))
             .font(serif(22., 600., 27.))
             .color(p.text())
@@ -398,6 +429,7 @@ fn peek(s: &App, p: Paint, selected: &MediaItem) -> El {
     if let Some(line) = context {
         heading = heading.child(
             text(line)
+                .key("peek-context")
                 .font(sans(12.5, 500., 17.))
                 .color(p.spec.accent)
                 .truncate(),
@@ -410,7 +442,12 @@ fn peek(s: &App, p: Paint, selected: &MediaItem) -> El {
     };
     let ends = ends_at_label(left);
     if !ends.is_empty() {
-        heading = heading.child(text(ends).font(num(12., 450., 16.)).color(p.muted()));
+        heading = heading.child(
+            text(ends)
+                .key("peek-ends")
+                .font(num(12., 450., 16.))
+                .color(p.muted()),
+        );
     }
 
     let mut info = col()
@@ -428,30 +465,30 @@ fn peek(s: &App, p: Paint, selected: &MediaItem) -> El {
         if item.runtime_secs > 0. {
             fields.push(("length", format_duration(item.runtime_secs)));
         }
+        fields.extend(playback_facts(s, item));
         fields
     } else {
         facts(item, false)
     };
     if !fields.is_empty() {
-        info = info.child(catalog_register(p, &fields));
-    }
-    if item.is_youtube {
-        info = info.child(catalog_register(p, &playback_facts(s, Some(&item.id))));
+        info = info.child(catalog_register(p, &fields).key("peek-facts"));
     }
     if let Some(master) = master_label(target) {
         info = info.child(
             text(master)
+                .key("peek-master")
                 .font(num(12., 550., 17.))
                 .color(p.text())
                 .wrap(),
         );
     }
     if let Some(brain) = track_brain(p, target, detail.and_then(|d| d.track_decision.as_ref())) {
-        info = info.child(brain);
+        info = info.child(brain.key("peek-tracks"));
     }
     if let Some(overview) = item.overview.as_deref().filter(|o| !o.trim().is_empty()) {
         info = info.child(
             text(overview.to_owned())
+                .key("peek-overview")
                 .font(sans(13., 420., 20.))
                 .color(p.text().alpha(0.82))
                 .wrap()
@@ -459,10 +496,9 @@ fn peek(s: &App, p: Paint, selected: &MediaItem) -> El {
         );
     }
     if let Some(chips) = credits(p, item, true) {
-        info = info.child(chips);
+        info = info.child(chips.key("peek-credits"));
     }
 
-    let still_h = (PEEK_W - PEEK_EDGE) * 9. / 16.;
     let dossier = col()
         // Keyed by title, so each one opens at its top.
         .key(format!("peek-{}", item.id))
@@ -475,13 +511,13 @@ fn peek(s: &App, p: Paint, selected: &MediaItem) -> El {
                 .linear()
                 .with_end(ScrollFade::strength(20.).linear()),
         )
-        .child(backdrop(s, p, item, still_h, true))
+        .child(backdrop(s, p, item, PEEK_STILL_H, true))
         .child(info);
     let content = col()
         .w_full()
         .h_full()
         .child(dossier)
-        .child(p.divider())
+        .child(divider_keyed(&p, "peek-actions-divider"))
         .child(peek_actions(s, p));
     el().key("peek-pane")
         .w(PEEK_W)
@@ -544,52 +580,83 @@ fn peek_actions(s: &App, p: Paint) -> El {
         )
 }
 
-pub fn view_collection(s: &App, p: Paint, kind: &str, name: &str, items: &[MediaItem]) -> El {
-    let header = row()
-        .w_full()
-        .px(28.0)
-        .py(18.0)
-        .gap(12.0)
-        .center_y()
-        .child(
-            Button::new("Back")
-                .key("coll-back")
-                .size(ButtonSize::Small)
-                .on_press(|app: &mut App| app.go_back())
-                .build(p),
-        )
-        .child(
-            col()
-                .gap(2.0)
-                .child(
-                    text(kind.to_ascii_lowercase())
-                        .font(p.meta())
-                        .color(p.spec.accent),
-                )
-                .child(
-                    text(name.to_string())
-                        .font(serif(24., 600., 30.))
-                        .color(p.text()),
-                ),
-        )
-        .child(spacer())
-        .child(
-            text(format!("{} titles in archive", items.len()))
-                .font(p.meta())
-                .color(p.faint()),
-        );
+/// What `name` did on these titles, most frequent first: `Actor · Director`.
+fn person_roles(name: &str, items: &[MediaItem]) -> String {
+    let mut roles: Vec<(String, usize)> = Vec::new();
+    let credits = items.iter().flat_map(|i| &i.people);
+    for credit in credits.filter(|c| c.name.trim().eq_ignore_ascii_case(name.trim())) {
+        let role = match credit.kind.trim().to_ascii_lowercase().as_str() {
+            "" | "unknown" => continue,
+            "gueststar" => "guest star".to_owned(),
+            other => other.to_owned(),
+        };
+        match roles.iter_mut().find(|(r, _)| *r == role) {
+            Some((_, n)) => *n += 1,
+            None => roles.push((role, 1)),
+        }
+    }
+    roles.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let names: Vec<_> = roles
+        .into_iter()
+        .map(|(role, _)| sentence_case(&role))
+        .collect();
+    names.join(" · ")
+}
 
+pub fn view_collection(s: &App, p: Paint, kind: &str, name: &str, items: &[MediaItem]) -> El {
+    let page = if kind == "person" {
+        &s.person
+    } else {
+        &s.studio
+    };
+    let loaded = page
+        .as_ref()
+        .is_some_and(|x| x.name.eq_ignore_ascii_case(name));
+    let items = if loaded { items } else { &[] };
+    let role = match kind {
+        "person" => person_roles(name, items),
+        other => sentence_case(other),
+    };
+
+    let mut heading = col().grow(1.).min_w(0.).gap(2.);
+    if !role.is_empty() {
+        heading = heading.child(text(role).font(p.meta()).color(p.spec.accent).truncate());
+    }
+    heading = heading.child(
+        text(name.to_string())
+            .font(serif(24., 600., 30.))
+            .color(p.text())
+            .truncate(),
+    );
+    let mut header = row()
+        .w_full()
+        .px(PAGE_X)
+        .py(18.)
+        .gap(12.)
+        .center_y()
+        .child(back_button(p))
+        .child(heading);
+    if loaded {
+        header = header.child(
+            text(counted(items.len(), "title"))
+                .font(p.meta())
+                .color(p.muted()),
+        );
+    }
+
+    let body = if !loaded {
+        EmptyState::new("coll-loading", &icons::REFRESH, "Loading titles…").build(p)
+    } else if items.is_empty() {
+        EmptyState::new("coll-empty", &icons::SEARCH, "No titles in the archive").build(p)
+    } else {
+        poster_grid(s, p, items, kind, false)
+    };
     col()
         .w_full()
         .h_full()
         .child(header)
-        .child(p.divider())
-        .child(
-            page_scroll("coll-scroll")
-                .w_full()
-                .px(28.0)
-                .child(poster_grid(s, p, items, kind, false)),
-        )
+        .child(divider_keyed(&p, "coll-header-divider"))
+        .child(page_scroll("coll-scroll").w_full().px(PAGE_X).child(body))
 }
 
 /// Rows of cards that fill the page. The column count is the one the arrow keys step by.
@@ -616,18 +683,9 @@ pub fn poster_grid(s: &App, p: Paint, items: &[MediaItem], prefix: &str, wide: b
     }
 
     let cols = s.compute_lib_cols(wide).max(1);
-    let sidebar = if s.sidebar.open && !p.layout.compact_nav {
-        s.sidebar.width
-    } else {
-        0.
-    };
-    // The page's own gutters, plus 16 for the shell's inset around the floating panel.
-    let (pane, gutters) = if prefix == "lib" {
-        (if s.peek_visible() { PEEK_W } else { 0. }, 64.)
-    } else {
-        (0., 72.)
-    };
-    let inner = s.win_w - sidebar - pane - gutters;
+    let gutters = if prefix == "room" { 56. } else { 2. * PAGE_X };
+    let pane = if s.peek_visible() { PEEK_W } else { 0. };
+    let inner = super::sheet_width(s, p) - pane - gutters;
     let width = ((inner - GRID_GAP * (cols - 1) as f32) / cols as f32)
         .floor()
         .max(80.);
@@ -654,6 +712,186 @@ pub fn poster_grid(s: &App, p: Paint, items: &[MediaItem], prefix: &str, wide: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn track(index: i32, kind: &str, lang: &str, codec: &str, title: &str) -> MediaStream {
+        MediaStream {
+            index,
+            stream_type: kind.into(),
+            language: Some(lang.into()),
+            codec: codec.into(),
+            display_title: title.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn track_labels_only_claim_a_named_layout() {
+        let mut item = MediaItem {
+            id: "ep".into(),
+            streams: vec![
+                MediaStream {
+                    channels: Some(6),
+                    ..track(
+                        1,
+                        "Audio",
+                        "jpn",
+                        "flac",
+                        "Stereo mix - Japanese - FLAC - 5.1",
+                    )
+                },
+                track(2, "Subtitle", "eng", "ass", "English - ASS"),
+            ],
+            ..Default::default()
+        };
+        let decide = |item: &MediaItem| {
+            let of = |kind: &str| -> Vec<_> {
+                item.streams
+                    .iter()
+                    .filter(|t| t.stream_type == kind)
+                    .collect()
+            };
+            let sig = decision_signature(item);
+            heuristic_decision(item, &of("Audio"), &of("Subtitle"), &sig)
+        };
+        let mut d = decide(&item);
+        assert_eq!(
+            track_label(&item, &d).as_deref(),
+            Some("JPN 5.1 · ENG ASS · auto")
+        );
+        d.source = "user_override".into();
+        d.subtitle_index = Some(-1);
+        assert_eq!(
+            track_label(&item, &d).as_deref(),
+            Some("JPN 5.1 · subs off · your pick")
+        );
+        // The choice points at a stream this file doesn't have.
+        d.audio_index = Some(9);
+        assert_eq!(track_label(&item, &d), None);
+
+        item.streams[0].display_title = "Japanese - FLAC".into();
+        let d = decide(&item);
+        assert_eq!(
+            track_label(&item, &d).as_deref(),
+            Some("JPN 6ch · ENG ASS · auto")
+        );
+    }
+
+    #[test]
+    fn person_roles_come_from_their_own_credits() {
+        let credit = |name: &str, kind: &str| runefin_core::models::PersonCredit {
+            id: String::new(),
+            name: name.into(),
+            role: None,
+            kind: kind.into(),
+        };
+        let film = |people| MediaItem {
+            people,
+            ..Default::default()
+        };
+        let items = [
+            film(vec![
+                credit("Stephen Chow", "Director"),
+                credit("Stephen Chow", "Actor"),
+                credit("Yuen Wah", "Writer"),
+            ]),
+            film(vec![credit("Stephen Chow", "Actor")]),
+        ];
+        assert_eq!(person_roles("stephen chow", &items), "Actor · Director");
+        assert_eq!(person_roles("Nobody", &items), "");
+        assert_eq!(counted(1, "title"), "1 title");
+        assert_eq!(counted(28, "video"), "28 videos");
+    }
+
+    /// Column count and card width come from different places; together they must fill the page.
+    #[test]
+    fn rendered_cards_fill_the_columns_the_keyboard_uses() {
+        for (route, win_w, youtube) in [
+            (Route::Library("l".into()), 1440., true),
+            (Route::Library("l".into()), 960., true),
+            (Route::Library("l".into()), 1360., false),
+            (Route::Person("p".into()), 1360., false),
+            (Route::Studio("p".into()), 1040., false),
+        ] {
+            let items: Vec<_> = (0..12)
+                .map(|i| MediaItem {
+                    id: format!("i{i}"),
+                    name: format!("Title {i}"),
+                    item_type: if youtube { "Video" } else { "Movie" }.into(),
+                    is_youtube: youtube,
+                    ..Default::default()
+                })
+                .collect();
+            let mut app = App::new();
+            (app.win_w, app.win_h) = (win_w, 900.);
+            app.sidebar.open = true;
+            app.peek_open = true;
+            let prefix = match &route {
+                Route::Person(_) => "person",
+                Route::Studio(_) => "studio",
+                _ => "lib",
+            };
+            app.route = route;
+            app.home = Some(runefin_core::models::HomePayload {
+                hero: None,
+                continue_watching: Vec::new(),
+                next_up: Vec::new(),
+                recently_added: Vec::new(),
+                queue: Vec::new(),
+                libraries: vec![runefin_core::models::LibraryView {
+                    id: "l".into(),
+                    name: "Library".into(),
+                    collection_type: "movies".into(),
+                    is_youtube: youtube,
+                    item_count: 12,
+                }],
+                last_sync_epoch_ms: 0,
+                offline_mode: false,
+            });
+            app.library_items.insert("l".into(), items.clone());
+            let page = runefin_core::models::PersonPayload {
+                name: "p".into(),
+                items,
+            };
+            app.person = Some(page.clone());
+            app.studio = Some(page);
+            let mut rt =
+                rune::Runtime::new(app, crate::view, (win_w, 900.), rune::Env::new(true, 1.));
+            for _ in 0..5 {
+                rt.frame(1. / 60.);
+            }
+            let cols = rt.state.compute_lib_cols(youtube);
+            let elements = rt.elements();
+            let rect = |key: &str| {
+                let found = elements.iter().find(|e| e.key.as_deref() == Some(key));
+                found.unwrap_or_else(|| panic!("{key} not mounted")).rect
+            };
+            let card = |i: usize| rect(&format!("{prefix}-card-i{i}"));
+            let scroll = rect(if prefix == "lib" {
+                "lib-scroll"
+            } else {
+                "coll-scroll"
+            });
+            let (first, last, next) = (card(0), card(cols - 1), card(cols));
+            if youtube && win_w == 1440. {
+                assert!(rt.state.peek_visible());
+                assert_eq!(cols, 3);
+                assert!(first[2] >= 252.);
+            } else if prefix == "person" {
+                assert_eq!(cols, 6);
+                assert!((160.0..=175.0).contains(&first[2]));
+            }
+            assert_eq!(first[1], last[1], "{prefix} at {win_w}: one row");
+            assert!(
+                next[1] > first[1],
+                "{prefix} at {win_w}: wraps after {cols}"
+            );
+            let spare = scroll[0] + scroll[2] - PAGE_X - (last[0] + last[2]);
+            assert!(
+                (-0.5..cols as f32 + 2.).contains(&spare),
+                "{prefix} at {win_w}: {spare} spare beside {cols} columns"
+            );
+        }
+    }
 
     #[test]
     fn peek_actions_stay_inside_the_sheet_with_long_copy() {

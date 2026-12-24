@@ -11,6 +11,8 @@ use crate::state::{App, Dialog};
 use crate::theme::{ghost_action, serif};
 
 const SEG_W: f32 = 128.0;
+/// Below this window width the audio policy control sits under its description.
+const STACK_AUDIO_BELOW: f32 = 1000.0;
 
 fn save(app: &App) {
     app.send(DaemonReq::SaveConfig(app.config.clone()));
@@ -49,7 +51,8 @@ pub fn view(s: &App, p: Paint) -> El {
                     connections_sec(s, p),
                     mal_sec(s, p),
                 ],
-            ),
+            )
+            .pt(16.),
         ))
 }
 
@@ -127,6 +130,10 @@ fn playback_sec(s: &App, p: Paint) -> El {
         (_, Some(d)) => format!("Titles start on {d}."),
     };
 
+    // Three wide segments beside a long explanation squeeze it to four lines.
+    let mut audio_p = p;
+    audio_p.layout.stacked_rows |= s.win_w < STACK_AUDIO_BELOW;
+
     SettingsSection::new("set-playback", "Playback")
         .row(
             SettingsRow::new("set-audio-pol", "Audio output when a title starts")
@@ -162,7 +169,7 @@ fn playback_sec(s: &App, p: Paint) -> El {
                     })
                     .build(p),
                 )
-                .build(p),
+                .build(audio_p),
         )
         .row(
             SettingsRow::new("set-audio-dev", "Audio output device")
@@ -434,6 +441,29 @@ mod tests {
                     assert!(y >= top && y + h <= bottom, "{key} outside {top}..{bottom}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn audio_policy_stacks_below_its_description_when_narrow() {
+        for (width, stacked) in [(999., true), (1000., false)] {
+            let mut app = App::new();
+            app.route = Route::Settings;
+            app.win_w = width;
+            let mut rt = Runtime::new(app, crate::view, (width, 900.), Env::new(true, 1.));
+            settle(&mut rt);
+            let rect = |key: &str| {
+                rt.elements()
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} not mounted"))
+                    .rect
+            };
+            let [_, title_y, _, title_h] = rect("set-audio-pol-title");
+            let [x, y, w, _] = rect("set-audio-pol-seg");
+            let [row_x, _, row_w, _] = rect("set-audio-pol");
+            assert!(x + w <= row_x + row_w);
+            assert_eq!(x < row_x + row_w / 4. && y > title_y + title_h, stacked);
         }
     }
 

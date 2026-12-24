@@ -240,3 +240,147 @@ async fn warm_launch_probes_before_single_dispatch() {
         ]
     );
 }
+
+#[tokio::test]
+async fn status_reports_whether_the_ui_is_connected() {
+    let playing = r#"{"active":true,"paused":true,"title":"Nichijou"}"#;
+    for (field, line, value, active) in [
+        (
+            r#","ui_connected":true"#,
+            "ui: connected",
+            json!(true),
+            true,
+        ),
+        (
+            r#","ui_connected":false"#,
+            "ui: disconnected",
+            json!(false),
+            false,
+        ),
+        ("", "ui: unknown", Value::Null, true),
+    ] {
+        let health = format!(r#"{{"ok":true{field}}}"#);
+        let replies = [
+            ("GET /health", 200, health.as_str()),
+            ("GET /playback", 200, playing),
+        ];
+        let (out, _) = invoke(&["status"], &replies).await;
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.lines().any(|l| l.starts_with(line)), "{text}");
+
+        let (out, _) = invoke(&["status", "--json"], &replies).await;
+        assert!(out.status.success(), "{out:?}");
+        let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(status["health"].get("ui_connected"), Some(&value));
+        // A detached app cannot be playing anything.
+        assert_eq!(status["playback"]["active"], active);
+        assert_eq!(status["playback"]["stale"], !active);
+    }
+}
+
+#[tokio::test]
+async fn room_filter_users_is_an_alias_for_unwatched_by() {
+    for flag in ["--unwatched-by", "--users"] {
+        let (out, bodies) = invoke(
+            &["room-filter", flag, "arav,sam", "--json"],
+            &[("POST /room-filter", 200, "[]")],
+        )
+        .await;
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(bodies[0]["other_users"], json!(["arav", "sam"]));
+    }
+}
+
+#[tokio::test]
+async fn bad_request_keeps_the_daemon_explanation() {
+    let args = ["room-filter", "--users", "nobody"];
+    let reply = r#"{"error":"unknown Jellyfin users: 'nobody'"}"#;
+    let want = "runefind POST failed (400 Bad Request): unknown Jellyfin users: 'nobody'";
+
+    let (out, _) = invoke(&args, &[("POST /room-filter", 400, reply)]).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!("error: {want}\n")
+    );
+
+    let (out, _) = invoke(
+        &[&args[..], &["--json"]].concat(),
+        &[("POST /room-filter", 400, reply)],
+    )
+    .await;
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["error"]["message"], want);
+    assert_eq!(err["error"]["status"], 400);
+    assert_eq!(err["error"]["code"], "http_error");
+}
+
+#[tokio::test]
+async fn bad_request_explanations_are_safe_to_print() {
+    let bare = "error: runefind POST failed (400 Bad Request)";
+    let hostile =
+        json!({"error":"no\u{1b}[2J\nway http://jf/x?api_key=sentinel-secret"}).to_string();
+    let long = json!({ "error": "x".repeat(5000) }).to_string();
+    let huge = json!({ "error": "x".repeat(70_000) }).to_string();
+    for (status, body, want) in [
+        (
+            400,
+            hostile.as_str(),
+            format!("{bare}: no [2J way http://jf/x?api_key=REDACTED"),
+        ),
+        (400, &long, format!("{bare}: {}...", "x".repeat(500))),
+        (400, &huge, bare.into()),
+        (400, "sentinel plain text", bare.into()),
+        (400, r#"{"detail":"sentinel"}"#, bare.into()),
+        (400, r#"{"error":" "}"#, bare.into()),
+        // Only 400 describes the caller's own input.
+        (
+            502,
+            r#"{"error":"sentinel"}"#,
+            "error: runefind POST failed (502 Bad Gateway)".into(),
+        ),
+    ] {
+        let (out, _) = invoke(
+            &["room-filter", "--users", "sam"],
+            &[("POST /room-filter", status, body)],
+        )
+        .await;
+        assert!(!out.status.success());
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), want + "\n");
+    }
+
+    // Admin requests carry credentials, so their replies are never shown.
+    let (out, _) = invoke(
+        &["admin", "key-revoke", "sentinel-secret"],
+        &[(
+            "DELETE /admin/api-keys/sentinel-secret",
+            400,
+            r#"{"error":"bad key sentinel-secret"}"#,
+        )],
+    )
+    .await;
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "error: runefind DELETE failed (400 Bad Request)\n"
+    );
+}
+
+#[tokio::test]
+async fn human_errors_have_one_prefix() {
+    for args in [
+        &["bogus"][..],
+        &["room-filter", "--bogus"],
+        &["play"],
+        &["clip", "--item", "abc", "--start", "9", "--end", "1"],
+        &["admin", "user-password", "user"],
+    ] {
+        let (out, _) = invoke(args, &[]).await;
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert!(text.starts_with("error: "), "{text}");
+        assert_eq!(text.matches("error:").count(), 1, "{text}");
+    }
+}

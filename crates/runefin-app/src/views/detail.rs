@@ -1,25 +1,44 @@
+use std::collections::BTreeMap;
+
+use super::library::track_summary;
 use super::{
-    action_focus, backdrop, catalog_register, credits, facts, master_label, media_card, secondary,
-    still, time_label,
+    action_focus, backdrop, card_art_spec, catalog_register, cover_art, credits, facts, is_offline,
+    master_label, media_card, secondary, time_label,
 };
 use crate::theme::{
-    clean_display_title, clean_episode_title, clipped_content, ghost_action, hint_pair, num,
-    primary_cta, sans, serif, shadow_carrier, specular_rim,
+    clean_display_title, clean_episode_title, clipped_content, divider_keyed, ghost_action,
+    hint_pair, num, primary_cta, sans, serif, shadow_carrier, specular_rim,
 };
 use rune::tok::motion;
-use rune::{Color, Cursor, El, ScrollSpec, SurfaceFit, Transition, Tx, col, el, row, spacer, text};
+use rune::{
+    Align, Color, Cursor, El, ScrollSpec, SurfaceFit, Transition, Tx, col, el, icon, row, spacer,
+    text,
+};
 use rune_ui::{EmptyState, Paint, TabBar, TabItem, icons};
-use runefin_core::models::{ItemDetailPayload, MediaItem, format_duration, format_runtime_short};
+use runefin_core::models::{
+    ItemDetailPayload, MediaItem, format_duration, format_runtime_short, inferred_episode_number,
+};
 
 use crate::client::DaemonReq;
 use crate::state::{App, Route};
 
 const GUTTER: f32 = 28.;
 const POSTER_RADIUS: f32 = 10.;
+const STILL_RADIUS: f32 = 8.;
+const PROGRESS_H: f32 = 4.;
+/// Wider than this, an episode's actions drift too far from its title.
+const EPISODES_MAX_W: f32 = 1180.;
+/// Keeps the copy off faces on the right of the backdrop.
+const PROSE_MAX_W: f32 = 560.;
 
 /// Room for the large poster, the in-hero action rail and full episode rows.
 fn roomy(s: &App) -> bool {
     s.win_w >= 1120.
+}
+
+/// Leaves for the previous page, as Esc does.
+pub(super) fn back_button(p: Paint) -> El {
+    ghost_action("det-back", "Back", Some("Esc"), p).on_press(|app: &mut App| app.go_back())
 }
 
 pub fn view(s: &App, p: Paint) -> El {
@@ -36,33 +55,22 @@ pub fn view(s: &App, p: Paint) -> El {
     };
 
     let item = &det.item;
-    // What Play starts, and what the technical facts describe.
-    let target = det
-        .next_episode
-        .as_ref()
-        .filter(|_| item.item_type == "Series")
-        .unwrap_or(item);
+    let series = item.item_type == "Series";
+    let target = play_target(det);
 
-    let mut body = col().w_full().gap(20.).pb(48.).child(hero(s, p, det));
+    let mut body = col().w_full().gap(16.).pb(48.).child(hero(s, p, det));
     if !roomy(s) {
         body = body.child(col().w_full().px(GUTTER).child(action_rail(s, p, det)));
     }
-
-    let mut about = col().w_full().px(GUTTER).gap(8.);
-    let mut fields = facts(item, true);
-    if item.item_type == "Series"
-        && let Some(master) = master_label(target)
-    {
-        fields.push(("master", master));
+    // A series is here for its episodes. Anything else leads with its own facts.
+    let mut about = about(p, det, target);
+    if !series {
+        body = body.children(about.take());
     }
-    if !fields.is_empty() {
-        about = about.child(catalog_register(p, &fields));
+    if !det.episodes.is_empty() {
+        body = body.child(seasons(s, p, det));
     }
-    if let Some(line) = track_line(p, det, target) {
-        about = about.child(line);
-    }
-    body = body.child(about);
-
+    body = body.children(about);
     if let Some(chips) = credits(p, item, false) {
         body = body.child(
             col()
@@ -72,9 +80,6 @@ pub fn view(s: &App, p: Paint) -> El {
                 .child(p.section_label("credits & studios"))
                 .child(chips),
         );
-    }
-    if !det.episodes.is_empty() {
-        body = body.child(seasons(s, p, det));
     }
     if !det.similar.is_empty() {
         let mut strip = row().gap(16.).px(GUTTER).py(10.);
@@ -109,16 +114,64 @@ pub fn view(s: &App, p: Paint) -> El {
         .child(body)
 }
 
+/// What Play starts, and what the technical facts describe.
+fn play_target(det: &ItemDetailPayload) -> &MediaItem {
+    det.next_episode
+        .as_ref()
+        .filter(|_| det.item.item_type == "Series")
+        .unwrap_or(&det.item)
+}
+
+/// `S01E09`, with a number read from the title or file when the server sent none.
+fn episode_code(item: &MediaItem) -> Option<String> {
+    item.episode_code().or_else(|| {
+        let number = inferred_episode_number(item)?;
+        Some(match item.season_number {
+            Some(season) => format!("S{season:02}E{number:02}"),
+            None => format!("E{number:02}"),
+        })
+    })
+}
+
+fn about(p: Paint, det: &ItemDetailPayload, target: &MediaItem) -> Option<El> {
+    let mut fields = facts(&det.item, true);
+    if det.item.item_type == "Series" {
+        // The hero already shows these two.
+        fields.retain(|(label, _)| !matches!(*label, "year" | "rating" | "master"));
+        fields.extend(master_label(target).map(|master| ("master", master)));
+    }
+    let register = (!fields.is_empty()).then(|| catalog_register(p, &fields));
+    let tracks = track_line(p, det, target);
+    (register.is_some() || tracks.is_some()).then(|| {
+        col()
+            .w_full()
+            .px(GUTTER)
+            .gap(8.)
+            .children(register)
+            .children(tracks)
+    })
+}
+
 fn hero(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
     let item = &det.item;
     let roomy = roomy(s);
+    let poster_w = if roomy { 176. } else { 120. };
+    let gap = if roomy { 32. } else { 22. };
+    let band_w = super::sheet_width(s, p);
+    let prose_w = (band_w * 0.67 - GUTTER - poster_w - gap).clamp(220., PROSE_MAX_W);
     let episode = item.item_type == "Episode" && !item.is_youtube;
     let kicker = if episode {
-        [item.series_name.clone(), item.episode_code()]
+        [item.series_name.clone(), episode_code(item)]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join(" · ")
+    } else if item.item_type == "Series" {
+        let year = item.production_year.map(|y| y.to_string());
+        let rating = item.community_rating.map(|r| format!("{r:.1}"));
+        let genres = item.genres.iter().take(3).cloned();
+        let parts = year.into_iter().chain(genres).chain(rating);
+        parts.collect::<Vec<_>>().join(" · ")
     } else {
         item.genres[..item.genres.len().min(3)].join(" · ")
     };
@@ -129,16 +182,16 @@ fn hero(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
         .child(
             row()
                 .w_full()
+                .max_w(prose_w)
                 .gap(10.)
                 .center_y()
-                .child(
-                    ghost_action("det-back", "Back", Some("Esc"), p)
-                        .on_press(|app: &mut App| app.go_back()),
-                )
+                .child(back_button(p))
                 .child(
                     text(kicker)
                         .font(sans(12.5, 550., 16.))
                         .color(p.spec.accent)
+                        .shrink()
+                        .min_w(0.)
                         .truncate(),
                 ),
         )
@@ -150,18 +203,21 @@ fn hero(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
                     serif(28., 600., 34.)
                 })
                 .color(p.text())
-                .max_w(760.)
+                .max_w(prose_w)
                 .wrap()
                 .max_lines(2),
         );
     if let Some(overview) = item.overview.as_ref().filter(|o| !o.trim().is_empty()) {
         copy = copy.child(
-            text(overview.clone())
-                .max_w(680.)
-                .font(sans(14., 420., 21.))
-                .color(p.text().alpha(0.88))
-                .wrap()
-                .max_lines(3),
+            text(super::home::synopsis(
+                overview,
+                (3. * prose_w / 8.5) as usize,
+            ))
+            .max_w(prose_w)
+            .font(sans(14., 420., 21.))
+            .color(p.text().alpha(0.88))
+            .wrap()
+            .max_lines(3),
         );
     }
     if roomy {
@@ -172,11 +228,11 @@ fn hero(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
         .w_full()
         .h_full()
         .px(GUTTER)
-        .gap(if roomy { 32. } else { 22. })
+        .gap(gap)
         .center_y()
-        .child(poster(s, p, item, if roomy { 176. } else { 120. }))
+        .child(poster(s, p, item, poster_w))
         .child(copy);
-    backdrop(s, p, item, if roomy { 384. } else { 288. }, false)
+    backdrop(s, p, item, if roomy { 312. } else { 252. }, false)
         .key("det-hero")
         .child(overlay)
 }
@@ -212,16 +268,7 @@ fn poster(s: &App, p: Paint, item: &MediaItem, w: f32) -> El {
                 ),
             );
     }
-    let progress = item.progress_fraction();
-    if progress > 0. && !item.played {
-        art = art.child(
-            el().absolute(0., h - 4.)
-                .w(w)
-                .h(4.)
-                .fill(Color::BLACK.alpha(0.65))
-                .child(el().w(w * progress).h(4.).fill(p.spec.accent)),
-        );
-    }
+    art = art.children(progress_bar(p, item, w, h));
     shadow_carrier(p)
         .w(w)
         .min_w(w)
@@ -231,33 +278,56 @@ fn poster(s: &App, p: Paint, item: &MediaItem, w: f32) -> El {
         .child(specular_rim(POSTER_RADIUS, p.hair))
 }
 
+/// Playback progress along the foot of a `w` by `h` picture.
+fn progress_bar(p: Paint, item: &MediaItem, w: f32, h: f32) -> Option<El> {
+    let progress = item.progress_fraction();
+    (progress > 0. && !item.played).then(|| {
+        el().absolute(0., h - PROGRESS_H)
+            .w(w)
+            .h(PROGRESS_H)
+            .fill(Color::BLACK.alpha(0.65))
+            .child(
+                el().w((w * progress).max(PROGRESS_H))
+                    .h(PROGRESS_H)
+                    .fill(p.spec.accent),
+            )
+    })
+}
+
+/// `Resume S01E02 · 18m left`, `Play S01E02` or `Play`.
+fn play_label(det: &ItemDetailPayload) -> String {
+    let target = play_target(det);
+    let resume = target.position_secs > 10. && !target.played;
+    let mut label = if resume { "Resume" } else { "Play" }.to_owned();
+    if det.item.item_type == "Series"
+        && !target.is_youtube
+        && let Some(code) = episode_code(target)
+    {
+        label = format!("{label} {code}");
+    }
+    if resume && target.runtime_secs > 0. {
+        let left = format_runtime_short(target.remaining_secs());
+        label = format!("{label} · {left} left");
+    }
+    label
+}
+
 /// The five buttons, in the order `App::detail_action_btn` counts them.
 fn action_rail(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
     let item = &det.item;
-    let play = if item.item_type == "Series" {
-        let code = det.next_episode.as_ref().and_then(MediaItem::episode_code);
-        code.map_or_else(|| "Play".to_owned(), |code| format!("Play {code}"))
-    } else if item.position_secs > 10. && !item.played {
-        format!(
-            "Resume ({} left)",
-            format_runtime_short(item.remaining_secs())
-        )
-    } else {
-        "Play".to_owned()
-    };
     let watched = if item.played {
         "Mark unwatched"
     } else {
         "Mark watched"
     };
     let buttons = [
-        primary_cta("det-play", play, None, p),
+        primary_cta("det-play", play_label(det), None, p),
         secondary("det-queue", "Queue", None, p),
         secondary("det-dl", "Download", None, p),
         secondary("det-played", watched, None, p),
-        secondary("det-identify", "Identify", None, p),
+        ghost_action("det-identify", "Identify", None, p).h(36.),
     ];
-    let mut rail = row().w_full().flex_wrap().gap(8.).pt(4.);
+    let mut rail = row().w_full().flex_wrap().center_y().gap(12.).pt(4.);
     for (i, button) in buttons.into_iter().enumerate() {
         // Pointer and Enter share one dispatcher, so they can't drift apart.
         let button = button.on_press(move |app: &mut App| {
@@ -271,29 +341,13 @@ fn action_rail(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
     rail
 }
 
-/// Why these tracks were picked, beside the way out when none of them fit.
+/// The tracks playback will start with, beside the way out when none of them fit.
 fn track_line(p: Paint, det: &ItemDetailPayload, target: &MediaItem) -> Option<El> {
     let searchable = !target.is_youtube && matches!(target.item_type.as_str(), "Movie" | "Episode");
-    let reason = det.track_decision.as_ref().map(|td| td.reason.clone());
-    if reason.is_none() && !searchable {
-        return None;
-    }
-    let (label, copy) = match reason {
-        Some(reason) => ("track brain", reason),
-        None => {
-            let subs = target
-                .streams
-                .iter()
-                .filter(|t| t.stream_type == "Subtitle")
-                .count();
-            let copy = match subs {
-                0 if target.streams.is_empty() => "tracks not listed yet".to_owned(),
-                0 => "none found in this file".to_owned(),
-                1 => "1 track".to_owned(),
-                n => format!("{n} tracks"),
-            };
-            ("subtitles", copy)
-        }
+    let (label, copy) = match track_summary(target, det.track_decision.as_ref()) {
+        Some(summary) => summary,
+        None if searchable => ("Tracks", "not listed yet".to_owned()),
+        None => return None,
     };
     let mut line = row()
         .w_full()
@@ -311,7 +365,7 @@ fn track_line(p: Paint, det: &ItemDetailPayload, target: &MediaItem) -> Option<E
         );
     if searchable {
         let id = target.id.clone();
-        let label = match target.episode_code() {
+        let label = match episode_code(target) {
             Some(code) if det.item.item_type == "Series" => format!("Bazarr subs · {code}"),
             _ => "Bazarr subs".to_owned(),
         };
@@ -391,27 +445,59 @@ fn seasons(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
         ));
     }
 
-    let next = det.next_episode.as_ref().map(|e| e.id.as_str());
+    let next = (det.item.item_type == "Series")
+        .then_some(det.next_episode.as_ref())
+        .flatten()
+        .map(|e| e.id.as_str());
+    let episodes = s.visible_detail_episodes();
+    let usual = usual_master(&episodes);
     let mut rows = col().w_full().gap(4.);
-    for (idx, ep) in s.visible_detail_episodes().into_iter().enumerate() {
-        rows = rows.child(episode_row(s, p, ep, idx, next == Some(ep.id.as_str())));
+    for (idx, ep) in episodes.into_iter().enumerate() {
+        let up_next = next == Some(ep.id.as_str());
+        let master = master_label(ep).filter(|m| usual.as_ref() != Some(m));
+        rows = rows.child(episode_row(s, p, ep, idx, up_next, master));
     }
-    col()
-        .w_full()
-        .px(GUTTER)
-        .gap(10.)
-        .child(head)
-        .child(p.divider())
-        .child(rows)
+    col().w_full().px(GUTTER).child(
+        col()
+            .w_full()
+            .max_w(EPISODES_MAX_W)
+            .gap(8.)
+            .child(head)
+            .child(divider_keyed(&p, "episodes-rule"))
+            .child(rows),
+    )
+}
+
+/// The master most of a season shares. Only episodes that differ from it say so.
+fn usual_master(episodes: &[&MediaItem]) -> Option<String> {
+    let mut counts = BTreeMap::new();
+    for master in episodes.iter().filter_map(|e| master_label(e)) {
+        *counts.entry(master).or_insert(0) += 1;
+    }
+    counts.into_iter().max_by_key(|(_, n)| *n).map(|(m, _)| m)
 }
 
 /// Episodes lose the series name and code their page already shows. Everything else, YouTube
 /// included, keeps its own title.
 fn item_title(item: &MediaItem) -> String {
-    if item.item_type == "Episode" && !item.is_youtube {
-        clean_episode_title(&item.name, item.series_name.as_deref(), item.episode_number)
-    } else {
-        clean_display_title(&item.name)
+    if item.item_type != "Episode" || item.is_youtube {
+        return clean_display_title(&item.name);
+    }
+    let number = inferred_episode_number(item);
+    let title = clean_episode_title(&item.name, item.series_name.as_deref(), number);
+    // "Frieren - Beyond Journey's End 09" under "Frieren: Beyond Journey's End" is only a number.
+    let letters = |t: &str| -> String {
+        t.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let series = letters(item.series_name.as_deref().unwrap_or_default());
+    match (number, letters(&title).strip_prefix(&series)) {
+        (Some(n), Some(rest)) if !series.is_empty() && rest.parse() == Ok(n) => {
+            format!("Episode {n}")
+        }
+        _ => title,
     }
 }
 
@@ -426,11 +512,11 @@ fn badge(p: Paint, label: String) -> El {
         .truncate()
 }
 
-fn episode_meta(p: Paint, ep: &MediaItem, up_next: bool) -> El {
-    let mut meta = row().w_full().flex_wrap().center_y().gap(8.);
+fn episode_meta(s: &App, p: Paint, ep: &MediaItem, up_next: bool, master: Option<String>) -> El {
+    let mut meta = row().w_full().h(19.).center_y().gap(8.);
     if up_next {
         meta = meta.child(
-            text("up next")
+            text("Up next")
                 .font(sans(11.5, 600., 15.))
                 .color(p.spec.accent),
         );
@@ -444,9 +530,18 @@ fn episode_meta(p: Paint, ep: &MediaItem, up_next: bool) -> El {
         }));
     }
     if ep.played {
-        meta = meta.child(text("watched").font(sans(11.5, 450., 15.)).color(p.muted()));
+        meta = meta.child(
+            row()
+                .gap(4.)
+                .center_y()
+                .child(icon(&icons::CHECK, 14.).color(p.spec.accent).a11y_hidden())
+                .child(text("Watched").font(sans(11.5, 550., 15.)).color(p.text())),
+        );
     }
-    if let Some(master) = master_label(ep) {
+    if is_offline(s, ep) {
+        meta = meta.child(badge(p, "Offline".into()));
+    }
+    if let Some(master) = master {
         meta = meta.child(badge(p, master));
     }
     if ep.chapters.len() > 1 {
@@ -463,28 +558,65 @@ fn episode_meta(p: Paint, ep: &MediaItem, up_next: bool) -> El {
     meta
 }
 
-fn episode_row(s: &App, p: Paint, ep: &MediaItem, idx: usize, up_next: bool) -> El {
+/// An episode's picture. Until it loads the plate stays blank: the title is right beside it.
+fn episode_still(s: &App, p: Paint, ep: &MediaItem, (w, h): (f32, f32)) -> El {
+    let (id, kind, width) = card_art_spec(ep, true);
+    let mut plate = col()
+        .key(format!("ep-still-{}", ep.id))
+        .w(w)
+        .min_w(w)
+        .h(h)
+        .radius(STILL_RADIUS)
+        .fill(p.spec.bg_card)
+        .shadow(
+            1.,
+            3.,
+            Color::BLACK.alpha(if p.dark() { 0.42 } else { 0.12 }),
+        );
+    let mut art = el().w(w).h(h);
+    if let Some(img) = s.get_artwork(id, kind, width) {
+        art = art.child(cover_art(img, ep.is_youtube, Align::Center));
+    } else {
+        let id = id.to_owned();
+        plate = plate.on_visible(move |app: &mut App, visible, _| {
+            if visible {
+                app.request_artwork(&id, kind, width);
+            }
+        });
+    }
+    art = art.children(progress_bar(p, ep, w, h));
+    plate
+        .child(clipped_content(STILL_RADIUS, art))
+        .child(specular_rim(STILL_RADIUS, p.hair))
+}
+
+fn episode_row(
+    s: &App,
+    p: Paint,
+    ep: &MediaItem,
+    idx: usize,
+    up_next: bool,
+    master: Option<String>,
+) -> El {
     let roomy = roomy(s);
     let selected = !s.detail_actions_focus && s.detail_ep_selected == idx;
     let play_id = ep.id.clone();
     let prewarm = ep.id.clone();
-    let number = ep
-        .episode_number
-        .filter(|_| !ep.is_youtube)
-        .map(|n| format!("{n:02}"))
-        .unwrap_or_default();
+    // A dash says the order is unknown. Videos have no episode order to speak of.
+    let number = (!ep.is_youtube)
+        .then(|| inferred_episode_number(ep).map_or_else(|| "–".to_owned(), |n| format!("{n:02}")));
 
     let mut copy = col()
         .grow(1.)
         .min_w(0.)
-        .gap(5.)
+        .gap(3.)
         .child(
             text(item_title(ep))
                 .font(sans(14.5, 580., 19.))
                 .color(p.text())
                 .truncate(),
         )
-        .child(episode_meta(p, ep, up_next));
+        .child(episode_meta(s, p, ep, up_next, master));
     if let Some(overview) = ep.overview.as_ref().filter(|o| !o.trim().is_empty()) {
         copy = copy.child(
             text(overview.clone())
@@ -506,20 +638,18 @@ fn episode_row(s: &App, p: Paint, ep: &MediaItem, idx: usize, up_next: bool) -> 
             app.detail_actions_focus = false;
             app.play_item(play_id.clone(), None);
         })
-        .child(
+        .children(number.map(|number| {
             text(number)
                 .w(26.)
+                .min_w(26.)
                 .font(num(14., 550., 18.))
-                .color(if selected { p.spec.accent } else { p.muted() }),
-        )
-        .child(still(
+                .color(if selected { p.spec.accent } else { p.muted() })
+        }))
+        .child(episode_still(
             s,
             p,
             ep,
-            format!("ep-still-{}", ep.id),
-            if roomy { (176., 99.) } else { (128., 72.) },
-            true,
-            false,
+            if roomy { (144., 81.) } else { (128., 72.) },
         ))
         .child(copy);
 
@@ -528,7 +658,7 @@ fn episode_row(s: &App, p: Paint, ep: &MediaItem, idx: usize, up_next: bool) -> 
         .w_full()
         .gap(8.)
         .center_y()
-        .padding(10.)
+        .padding(8.)
         .radius(10.)
         .hover_group()
         .hover_fill(p.spec.ink.alpha(0.05))
@@ -562,12 +692,13 @@ fn episode_row(s: &App, p: Paint, ep: &MediaItem, idx: usize, up_next: bool) -> 
     line
 }
 
+/// Shown for the selected row, and for any row under the pointer or holding Tab focus.
 fn episode_actions(p: Paint, ep: &MediaItem, selected: bool) -> El {
     let (q_id, dl_id, sub_id) = (ep.id.clone(), ep.id.clone(), ep.id.clone());
     let mut actions = row()
         .gap(2.)
         .center_y()
-        .group_opacity(if selected { 1. } else { 0.6 }, 1.)
+        .group_opacity(if selected { 1. } else { 0. }, 1.)
         .child(
             ghost_action(format!("ep-q-{}", ep.id), "Queue", None, p)
                 .on_press(move |app: &mut App| app.send(DaemonReq::QueueAdd(q_id.clone()))),
@@ -583,4 +714,75 @@ fn episode_actions(p: Paint, ep: &MediaItem, selected: bool) -> El {
         );
     }
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::state::{App, Route};
+    use runefin_core::models::{ItemDetailPayload, MediaItem};
+
+    fn item(id: &str, kind: &str) -> MediaItem {
+        MediaItem {
+            id: id.into(),
+            name: format!("Title {id}"),
+            item_type: kind.into(),
+            production_year: Some(2022),
+            overview: Some("A long synopsis with punctuation and several words. ".repeat(10)),
+            community_rating: Some(8.5),
+            runtime_secs: 1440.,
+            position_secs: 360.,
+            genres: vec!["Comedy".into(), "Animation".into()],
+            studios: vec!["Example Animation".into()],
+            ..Default::default()
+        }
+    }
+
+    fn render(mut app: App, size: (f32, f32)) -> rune::Runtime<App> {
+        (app.win_w, app.win_h) = size;
+        let mut rt = rune::Runtime::new(app, crate::view, size, rune::Env::new(true, 1.0));
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt
+    }
+
+    fn rect(rt: &rune::Runtime<App>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} missing"))
+            .rect
+    }
+
+    #[test]
+    fn fourth_episode_fits_above_the_footer() {
+        let mut app = App::new();
+        app.route = Route::Detail("show".into());
+        let episodes: Vec<_> = (1..=8)
+            .map(|n| MediaItem {
+                season_number: Some(if n <= 6 { 1 } else { 2 }),
+                episode_number: Some(n),
+                ..item(&n.to_string(), "Episode")
+            })
+            .collect();
+        app.detail = Some(ItemDetailPayload {
+            item: item("show", "Series"),
+            seasons: vec![item("season", "Season"), item("second", "Season")],
+            next_episode: Some(episodes[1].clone()),
+            episodes,
+            similar: vec![],
+            track_decision: None,
+        });
+        assert_eq!(
+            super::play_label(app.detail.as_ref().unwrap()),
+            "Resume S01E02 · 18m left"
+        );
+        let rt = render(app, (1360., 860.));
+        let [_, y, _, h] = rect(&rt, "detail-scroll");
+        let [_, top, _, height] = rect(&rt, "ep-wrap-4");
+        assert!(
+            top + height <= y + h,
+            "episode 4: {top} + {height}, viewport: {y} + {h}"
+        );
+    }
 }

@@ -21,7 +21,8 @@ use tower::ServiceExt;
 
 use runefin_core::JellyfinClient;
 use runefin_core::config::Config;
-use runefin_core::models::{LibraryView, MediaItem, MediaStream, PersonCredit};
+use runefin_core::decider::stream_signature;
+use runefin_core::models::{LibraryView, MediaItem, MediaStream, PersonCredit, TrackDecision};
 use runefind::sync::{self, ArtworkMissing};
 use runefind::{AppState, api, db};
 
@@ -78,7 +79,7 @@ fn make_test_state() -> TestState {
     database
         .upsert_items_batch(&[
             MediaItem {
-                id: "mov-1".into(),
+                id: "mov1".into(),
                 name: "Arrival".into(),
                 item_type: "Movie".into(),
                 library_id: Some("lib-movies".into()),
@@ -127,7 +128,7 @@ fn make_test_state() -> TestState {
                 ..Default::default()
             },
             MediaItem {
-                id: "ep-eva-1".into(),
+                id: "epeva1".into(),
                 name: "Angel Attack".into(),
                 item_type: "Episode".into(),
                 library_id: Some("lib-shows".into()),
@@ -316,7 +317,7 @@ async fn home_search_tracks_queue_and_admin_validation() {
 
     let (st, home) = json_resp(&app, Request::get("/home").body(Body::empty()).unwrap()).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(home["hero"]["id"], "ep-eva-1");
+    assert_eq!(home["hero"]["id"], "epeva1");
     assert_eq!(home["continue_watching"].as_array().unwrap().len(), 1);
 
     // 2. Instant FTS5 search by director
@@ -328,12 +329,12 @@ async fn home_search_tracks_queue_and_admin_validation() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(s["local"][0]["id"], "mov-1");
+    assert_eq!(s["local"][0]["id"], "mov1");
 
     // 3. Track brain on Evangelion picks jpn + full ASS over default eng dub + signs
     let (st, dec) = json_resp(
         &app,
-        Request::get("/tracks/ep-eva-1/decide")
+        Request::get("/tracks/epeva1/decide")
             .body(Body::empty())
             .unwrap(),
     )
@@ -347,7 +348,7 @@ async fn home_search_tracks_queue_and_admin_validation() {
         &app,
         Request::post("/queue")
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "item_id": "mov-1" }).to_string()))
+            .body(Body::from(json!({ "item_id": "mov1" }).to_string()))
             .unwrap(),
     )
     .await;
@@ -396,9 +397,9 @@ async fn search_survives_odd_input_and_follows_updates() {
             .collect()
     };
 
-    assert_eq!(search("arriv").await, ["mov-1"]);
-    assert_eq!(search("denis vill").await, ["mov-1"]);
-    assert_eq!(search("evangelion").await, ["ep-eva-1"]);
+    assert_eq!(search("arriv").await, ["mov1"]);
+    assert_eq!(search("denis vill").await, ["mov1"]);
+    assert_eq!(search("evangelion").await, ["epeva1"]);
     // Every word has to match.
     assert!(search("arrival evangelion").await.is_empty());
     // FTS5 syntax is plain text here.
@@ -406,7 +407,7 @@ async fn search_survives_odd_input_and_follows_updates() {
         search(q).await;
     }
 
-    let mut renamed = stored(&state, "mov-1");
+    let mut renamed = stored(&state, "mov1");
     renamed.name = "Amélie".into();
     state
         .db
@@ -414,7 +415,7 @@ async fn search_survives_odd_input_and_follows_updates() {
         .unwrap()
         .upsert_items_batch(&[renamed])
         .unwrap();
-    assert_eq!(search("amelie").await, ["mov-1"]);
+    assert_eq!(search("amelie").await, ["mov1"]);
     assert!(search("arrival").await.is_empty());
 }
 
@@ -437,9 +438,9 @@ async fn upstream_failures_never_reveal_credentials() {
         "/admin/logs/x.log",
         "/sessions",
         "/syncplay",
-        "/proxy/stream/mov-1",
-        "/proxy/subtitle/mov-1/3",
-        "/items/mov-1/artwork/Primary",
+        "/proxy/stream/mov1",
+        "/proxy/subtitle/mov1/3",
+        "/items/mov1/artwork/Primary",
     ] {
         let resp = app.clone().oneshot(get_req(uri)).await.unwrap();
         assert!(!resp.status().is_success(), "{uri}");
@@ -450,7 +451,7 @@ async fn upstream_failures_never_reveal_credentials() {
         assert!(!text.contains("boom"), "{uri} relayed the upstream body");
     }
 
-    let (st, _) = json_resp(&app, post_req("/downloads/mov-1", json!({}))).await;
+    let (st, _) = json_resp(&app, post_req("/downloads/mov1", json!({}))).await;
     assert_eq!(st, StatusCode::OK);
     let failed = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -475,7 +476,7 @@ async fn duplicate_download_is_refused_while_the_first_runs() {
     let release = Arc::new(Notify::new());
     let gate = release.clone();
     let upstream = Upstream::start(Router::new().route(
-        "/Videos/mov-1/{file}",
+        "/Videos/mov1/{file}",
         get(move || {
             let gate = gate.clone();
             async move {
@@ -493,16 +494,16 @@ async fn duplicate_download_is_refused_while_the_first_runs() {
         paths.iter().filter(|p| p.contains("/stream.")).count()
     };
 
-    let (st, _) = json_resp(&app, post_req("/downloads/mov-1", json!({}))).await;
+    let (st, _) = json_resp(&app, post_req("/downloads/mov1", json!({}))).await;
     assert_eq!(st, StatusCode::OK);
     eventually("the transfer", || (transfers() == 1).then_some(())).await;
-    let (st, err) = json_resp(&app, post_req("/downloads/mov-1", json!({}))).await;
+    let (st, err) = json_resp(&app, post_req("/downloads/mov1", json!({}))).await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert!(err["error"].as_str().unwrap().contains("already"));
 
     release.notify_one();
     let job = eventually("the download", || {
-        let job = state.db.lock().unwrap().get_download("mov-1").unwrap()?;
+        let job = state.db.lock().unwrap().get_download("mov1").unwrap()?;
         (job.status == "completed").then_some(job)
     })
     .await;
@@ -593,10 +594,151 @@ async fn commands_report_whether_a_desktop_app_is_listening() {
 }
 
 #[tokio::test]
+async fn health_counts_attached_desktop_apps() {
+    let state = make_test_state();
+    let app = api::router(state.clone());
+    let health = async || {
+        let (st, body) = json_resp(&app, get_req("/health")).await;
+        assert_eq!(st, StatusCode::OK);
+        (
+            body["ui_connected"].as_bool().unwrap(),
+            body["ui_subscribers"].as_u64().unwrap(),
+        )
+    };
+    let events = async |uri: &str| app.clone().oneshot(get_req(uri)).await.unwrap().into_body();
+
+    assert_eq!(health().await, (false, 0));
+    let _watcher = events("/events").await;
+    assert_eq!(health().await, (false, 0));
+    let first = events("/events?client=ui").await;
+    let second = events("/events?client=ui").await;
+    assert_eq!(health().await, (true, 2));
+    drop(first);
+    assert_eq!(health().await, (true, 1));
+    drop(second);
+    assert_eq!(health().await, (false, 0));
+}
+
+#[tokio::test]
+async fn malformed_media_ids_are_refused_before_jellyfin() {
+    let upstream = Upstream::start(Router::new()).await;
+    let state = make_test_state();
+    upstream.attach(&state).await;
+    let app = api::router(state.clone());
+    for id in [
+        "", "mov-1", "a_b", "a.b", "%20", "a%2Fb", "..%2Fx", "%C3%A9", "%FF",
+    ] {
+        for uri in [
+            format!("/proxy/stream/{id}"),
+            format!("/items/{id}/artwork/Primary"),
+        ] {
+            for method in ["GET", "HEAD"] {
+                let req = Request::builder().method(method).uri(&uri);
+                let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await;
+                let status = resp.unwrap().status();
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}");
+            }
+        }
+    }
+    assert!(upstream.lines().is_empty());
+
+    // Well-formed ids still go through.
+    for uri in ["/proxy/stream/mov1", "/items/mov1/artwork/Primary"] {
+        let status = app.clone().oneshot(get_req(uri)).await.unwrap().status();
+        assert_ne!(status, StatusCode::BAD_REQUEST, "{uri}");
+    }
+    assert!(!upstream.lines().is_empty());
+}
+
+/// Lovely Runner E1 as synced: French dub and Korean original both flagged default, resumed with
+/// the server defaults. An older policy cached the dub.
+#[tokio::test]
+async fn cached_dub_from_an_older_policy_is_not_served() {
+    let track = |index, kind: &str, lang: &str, is_default| MediaStream {
+        index,
+        stream_type: kind.into(),
+        codec: if kind == "Audio" { "eac3" } else { "subrip" }.into(),
+        language: Some(lang.into()),
+        is_default,
+        ..Default::default()
+    };
+    let episode = MediaItem {
+        id: "runner1".into(),
+        name: "Episode 1".into(),
+        item_type: "Episode".into(),
+        series_id: Some("runner".into()),
+        season_number: Some(1),
+        episode_number: Some(1),
+        position_secs: 600.0,
+        original_language: Some("kor".into()),
+        default_audio_index: Some(1),
+        default_subtitle_index: Some(4),
+        streams: vec![
+            track(1, "Audio", "fre", true),
+            track(2, "Audio", "kor", true),
+            track(4, "Subtitle", "fre", true),
+        ],
+        ..Default::default()
+    };
+    let layout = stream_signature(&episode.streams);
+    let row = |source: &str, stream_signature: String| TrackDecision {
+        item_id: "runner1".into(),
+        series_id: Some("runner".into()),
+        audio_index: Some(1),
+        subtitle_index: Some(4),
+        secondary_subtitle_index: None,
+        reason: "stale".into(),
+        source: source.into(),
+        confidence: 0.85,
+        stream_signature,
+    };
+    let state = make_test_state();
+    let app = api::router(state.clone());
+    let fetch = async |uri: &str| json_resp(&app, get_req(uri)).await.1;
+    let save = |d: &TrackDecision, wide| {
+        state
+            .db
+            .lock()
+            .unwrap()
+            .save_track_decision(d, wide)
+            .unwrap();
+    };
+    state
+        .db
+        .lock()
+        .unwrap()
+        .upsert_items_batch(std::slice::from_ref(&episode))
+        .unwrap();
+
+    for source in ["heuristic", "decider"] {
+        // The key the previous release computed for this item.
+        save(
+            &row(source, format!("{layout}|orig=ko0|a=Some(1)|s=Some(4)")),
+            false,
+        );
+        let detail = fetch("/items/runner1").await;
+        assert_eq!(detail["track_decision"], Value::Null, "{source}");
+        let decision = fetch("/tracks/runner1/decide").await;
+        assert_eq!(decision["audio_index"], 2, "{source}: {decision}");
+        assert_ne!(decision["subtitle_index"], 4, "{source}");
+        // The fresh answer replaced the stale row.
+        let detail = fetch("/items/runner1").await;
+        assert_eq!(detail["track_decision"], decision);
+    }
+
+    // Someone who picked the dub keeps it, including through an upgrade.
+    save(&row("user_override", layout), true);
+    let decision = fetch("/tracks/runner1/decide").await;
+    assert_eq!(decision["source"], "user_override");
+    assert_eq!(decision["audio_index"], 1);
+    assert_eq!(decision["subtitle_index"], 4);
+}
+
+#[tokio::test]
 async fn subtitle_proxy_serves_only_catalogued_external_tracks() {
     const SRT: &str = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
     let upstream = Upstream::start(Router::new().route(
-        "/Videos/mov-1/src-1/Subtitles/3/0/Stream.srt",
+        "/Videos/mov1/src-1/Subtitles/3/0/Stream.srt",
         get(|| async { SRT }),
     ))
     .await;
@@ -605,10 +747,10 @@ async fn subtitle_proxy_serves_only_catalogued_external_tracks() {
     let app = api::router(state.clone());
 
     for (uri, why) in [
-        ("/proxy/subtitle/mov-1/1", "audio"),
-        ("/proxy/subtitle/mov-1/2", "embedded"),
-        ("/proxy/subtitle/mov-1/9", "unknown index"),
-        ("/proxy/subtitle/mov-1/-1", "off"),
+        ("/proxy/subtitle/mov1/1", "audio"),
+        ("/proxy/subtitle/mov1/2", "embedded"),
+        ("/proxy/subtitle/mov1/9", "unknown index"),
+        ("/proxy/subtitle/mov1/-1", "off"),
         ("/proxy/subtitle/nope/3", "unknown item"),
         ("/proxy/subtitle/..%2FUsers/3", "path"),
     ] {
@@ -619,7 +761,7 @@ async fn subtitle_proxy_serves_only_catalogued_external_tracks() {
 
     let resp = app
         .clone()
-        .oneshot(get_req("/proxy/subtitle/mov-1/3"))
+        .oneshot(get_req("/proxy/subtitle/mov1/3"))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -643,7 +785,7 @@ async fn room_filter_refuses_guests_it_cannot_account_for() {
             )
             .route(
                 "/Users/sam/Items",
-                get(|| async { axum::Json(json!({ "Items": [{ "Id": "mov-1" }] })) }),
+                get(|| async { axum::Json(json!({ "Items": [{ "Id": "mov1" }] })) }),
             )
             .route(
                 "/Users/broken/Items",
@@ -664,7 +806,7 @@ async fn room_filter_refuses_guests_it_cannot_account_for() {
     // No guests works without a server. Guests do not.
     let (st, all) = filter(json!([])).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(all[0]["id"], "mov-1");
+    assert_eq!(all[0]["id"], "mov1");
     assert!(!filter(json!(["Sam"])).await.0.is_success());
 
     upstream.attach(&state).await;
@@ -742,7 +884,7 @@ async fn identical_artwork_requests_share_one_download() {
     let release = Arc::new(Notify::new());
     let gate = release.clone();
     let upstream = Upstream::start(Router::new().route(
-        "/Items/mov-1/Images/Primary",
+        "/Items/mov1/Images/Primary",
         get(move || {
             let gate = gate.clone();
             async move {
@@ -756,7 +898,7 @@ async fn identical_artwork_requests_share_one_download() {
     upstream.attach(&state).await;
     let fetch = || {
         let state = state.clone();
-        tokio::spawn(async move { sync::ensure_artwork(&state, "mov-1", "Primary", 400).await })
+        tokio::spawn(async move { sync::ensure_artwork(&state, "mov1", "Primary", 400).await })
     };
 
     let leader = fetch();
@@ -783,14 +925,14 @@ async fn artwork_falls_back_only_when_an_image_is_missing() {
         Router::new()
             .route("/Items/ser-eva/Images/Primary", get(|| async { "poster" }))
             .route(
-                "/Items/mov-1/Images/Backdrop",
+                "/Items/mov1/Images/Backdrop",
                 get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
             ),
     )
     .await;
     let state = make_test_state();
     upstream.attach(&state).await;
-    let mut ep = stored(&state, "ep-eva-1");
+    let mut ep = stored(&state, "epeva1");
     ep.backdrop_image_tag = Some("parent-tag".into());
     state
         .db
@@ -799,33 +941,33 @@ async fn artwork_falls_back_only_when_an_image_is_missing() {
         .upsert_items_batch(std::slice::from_ref(&ep))
         .unwrap();
 
-    let path = sync::ensure_artwork(&state, "ep-eva-1", "Backdrop", 400)
+    let path = sync::ensure_artwork(&state, "epeva1", "Backdrop", 400)
         .await
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"poster");
     let order = [
-        "/Items/ep-eva-1/Images/Backdrop",
-        "/Items/ep-eva-1/Images/Thumb",
-        "/Items/ep-eva-1/Images/Primary",
+        "/Items/epeva1/Images/Backdrop",
+        "/Items/epeva1/Images/Thumb",
+        "/Items/epeva1/Images/Primary",
         "/Items/ser-eva/Images/Primary",
     ];
     assert_eq!(upstream.paths(), order);
     assert!(!upstream.lines()[0].contains("parent-tag"));
 
     // The substitute is cached until the item's tags change.
-    sync::ensure_artwork(&state, "ep-eva-1", "Backdrop", 400)
+    sync::ensure_artwork(&state, "epeva1", "Backdrop", 400)
         .await
         .unwrap();
     assert_eq!(upstream.paths().len(), 4);
     ep.thumb_image_tag = Some("new".into());
     state.db.lock().unwrap().upsert_items_batch(&[ep]).unwrap();
-    sync::ensure_artwork(&state, "ep-eva-1", "Backdrop", 400)
+    sync::ensure_artwork(&state, "epeva1", "Backdrop", 400)
         .await
         .unwrap();
     assert_eq!(upstream.paths().len(), 8);
 
     // An outage is not a missing image.
-    let err = sync::ensure_artwork(&state, "mov-1", "Backdrop", 400)
+    let err = sync::ensure_artwork(&state, "mov1", "Backdrop", 400)
         .await
         .unwrap_err();
     assert!(!err.is::<ArtworkMissing>());
@@ -833,7 +975,7 @@ async fn artwork_falls_back_only_when_an_image_is_missing() {
 
     // Known gaps are not requested again for a while. A logo has no substitute.
     for _ in 0..2 {
-        let err = sync::ensure_artwork(&state, "ep-eva-1", "Logo", 400)
+        let err = sync::ensure_artwork(&state, "epeva1", "Logo", 400)
             .await
             .unwrap_err();
         assert!(err.is::<ArtworkMissing>());
@@ -841,8 +983,8 @@ async fn artwork_falls_back_only_when_an_image_is_missing() {
     }
     let app = api::router(state.clone());
     for (path, status) in [
-        ("/items/ep-eva-1/artwork/Logo", StatusCode::NOT_FOUND),
-        ("/items/mov-1/artwork/Backdrop", StatusCode::BAD_GATEWAY),
+        ("/items/epeva1/artwork/Logo", StatusCode::NOT_FOUND),
+        ("/items/mov1/artwork/Backdrop", StatusCode::BAD_GATEWAY),
     ] {
         assert_eq!(
             app.clone().oneshot(get_req(path)).await.unwrap().status(),
@@ -874,7 +1016,7 @@ async fn overlapping_syncs_share_a_pass_and_keep_newer_local_progress() {
                     async move {
                         gate.notified().await;
                         axum::Json(json!({ "TotalRecordCount": 1, "Items": [{
-                            "Id": "mov-1", "Name": "Arrival (new cut)", "Type": "Movie",
+                            "Id": "mov1", "Name": "Arrival (new cut)", "Type": "Movie",
                             "UserData": { "PlaybackPositionTicks": 0, "Played": false },
                         }]}))
                     }
@@ -897,7 +1039,7 @@ async fn overlapping_syncs_share_a_pass_and_keep_newer_local_progress() {
         .db
         .lock()
         .unwrap()
-        .update_local_progress("mov-1", 900.0, None)
+        .update_local_progress("mov1", 900.0, None)
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     release.notify_one();
@@ -905,7 +1047,7 @@ async fn overlapping_syncs_share_a_pass_and_keep_newer_local_progress() {
     assert_eq!(first.await.unwrap().unwrap(), 1);
     assert_eq!(second.await.unwrap().unwrap(), 1);
     assert_eq!(fetches(), 1);
-    let item = stored(&state, "mov-1");
+    let item = stored(&state, "mov1");
     assert_eq!(item.name, "Arrival (new cut)");
     assert_eq!(item.position_secs, 900.0);
 }
@@ -1013,16 +1155,16 @@ async fn live_socket_follows_playback_and_reconnects() {
     // Only this user's other devices count. The dashed id is the same user.
     socket
         .send(sessions(json!([
-            session("a", "someone-else", "tv", "mov-1", 50),
-            session("b", ME, &own_device, "mov-1", 60),
-            session("c", ME_DASHED, "tv", "ep-eva-1", 700),
+            session("a", "someone-else", "tv", "mov1", 50),
+            session("b", ME, &own_device, "mov1", 60),
+            session("c", ME_DASHED, "tv", "epeva1", 700),
         ])))
         .unwrap();
     eventually("the remote position", || {
-        (stored(&state, "ep-eva-1").position_secs == 700.0).then_some(())
+        (stored(&state, "epeva1").position_secs == 700.0).then_some(())
     })
     .await;
-    assert_eq!(stored(&state, "mov-1").position_secs, 0.0);
+    assert_eq!(stored(&state, "mov1").position_secs, 0.0);
 
     // Losing the connection says nothing about playback.
     drop(socket);
@@ -1030,7 +1172,7 @@ async fn live_socket_follows_playback_and_reconnects() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(stored(&state, "ep-eva-1").position_secs, 700.0);
+    assert_eq!(stored(&state, "epeva1").position_secs, 700.0);
     eventually("a repair sync", || {
         let paths = upstream.paths();
         paths.iter().any(|p| p.ends_with("/Views")).then_some(())
@@ -1040,7 +1182,7 @@ async fn live_socket_follows_playback_and_reconnects() {
     // The next snapshot shows that it stopped, and Jellyfin knows how it ended.
     socket.send(sessions(json!([]))).unwrap();
     let ep = eventually("the final state", || {
-        let ep = stored(&state, "ep-eva-1");
+        let ep = stored(&state, "epeva1");
         ep.played.then_some(ep)
     })
     .await;
@@ -1052,16 +1194,16 @@ async fn live_socket_follows_playback_and_reconnects() {
     let entry = |id: &str| json!({ "ItemId": id, "PlaybackPositionTicks": 0, "Played": true });
     socket
         .send(json!({ "MessageType": "UserDataChanged", "Data": {
-            "UserId": "someone-else", "UserDataList": [entry("mov-1")],
+            "UserId": "someone-else", "UserDataList": [entry("mov1")],
         }}))
         .unwrap();
     socket
         .send(json!({ "MessageType": "UserDataChanged", "Data": {
-            "UserId": ME, "UserDataList": [{ "ItemId": "mov-1", "IsFavorite": true }],
+            "UserId": ME, "UserDataList": [{ "ItemId": "mov1", "IsFavorite": true }],
         }}))
         .unwrap();
     let movie = eventually("the favorite", || {
-        let movie = stored(&state, "mov-1");
+        let movie = stored(&state, "mov1");
         movie.is_favorite.then_some(movie)
     })
     .await;

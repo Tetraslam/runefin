@@ -4,8 +4,10 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
+use runefin_core::decider::decision_signature;
 use runefin_core::models::{
     DownloadJob, HomePayload, ItemDetailPayload, LibraryView, MediaItem, QueueEntry, TrackDecision,
+    inferred_episode_number, sort_episodes,
 };
 use runefin_core::sanitize_url_secrets;
 
@@ -13,6 +15,70 @@ use runefin_core::sanitize_url_secrets;
 const ITEM_COLUMNS: &str = "i.id, i.payload_json, d.status, d.local_path";
 const ITEM_SELECT: &str = "SELECT i.id, i.payload_json, d.status, d.local_path
      FROM items i LEFT JOIN downloads d ON d.item_id = i.id";
+
+/// Columns read by [`decode_brief`]: what ordering needs, without parsing whole payloads. The
+/// path only matters to infer a missing episode number.
+const BRIEF_COLUMNS: &str = "i.id, i.name, i.original_title, i.item_type, i.series_id,
+     i.series_name, i.season_number, i.episode_number, i.position_secs,
+     CASE WHEN i.item_type = 'Episode' AND i.episode_number IS NULL AND json_valid(i.payload_json)
+          THEN json_extract(i.payload_json, '$.path') END";
+
+fn decode_brief(row: &Row<'_>) -> rusqlite::Result<MediaItem> {
+    Ok(MediaItem {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        original_title: row.get(2)?,
+        item_type: row.get(3)?,
+        series_id: row.get(4)?,
+        series_name: row.get(5)?,
+        season_number: row.get(6)?,
+        episode_number: row.get(7)?,
+        position_secs: row.get(8)?,
+        path: row.get(9)?,
+        ..Default::default()
+    })
+}
+
+/// Fills in episode numbers Jellyfin lacks. For responses only: the catalog keeps Jellyfin's data.
+fn expose_numbers(items: &mut [MediaItem]) {
+    for item in items {
+        item.episode_number = inferred_episode_number(item);
+    }
+}
+
+/// Lowercase words, so punctuation does not decide whether a title matches.
+fn title_words(text: &str) -> String {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Search rank of a hit, best first. Films and series never share a tier with episodes.
+fn search_tier(item: &MediaItem, query: &str) -> u8 {
+    let titles = [Some(&item.name), item.original_title.as_ref()]
+        .map(|t| t.map(|t| title_words(t)).unwrap_or_default());
+    let exact = titles.iter().any(|t| t == query);
+    let prefix = titles.iter().any(|t| t.starts_with(query));
+    let has_words = |t: &str| format!(" {t}").contains(&format!(" {query}"));
+    let words = titles.iter().any(|t| has_words(t));
+    if matches!(item.item_type.as_str(), "Movie" | "Series") {
+        match () {
+            () if exact => 0,
+            () if prefix => 1,
+            () if words => 3,
+            () => 5,
+        }
+    } else {
+        let series = item.series_name.as_deref().map(title_words);
+        match () {
+            () if exact => 2,
+            () if words || series.is_some_and(|t| has_words(&t)) => 4,
+            () => 6,
+        }
+    }
+}
 
 /// Decodes a catalog row. The download columns are the only source of offline state, so
 /// whatever the stored payload says is overwritten. Corrupt payloads are logged and skipped.
@@ -294,6 +360,26 @@ impl Db {
         while let Some(row) = rows.next()? {
             items.extend(decode_item(row)?);
         }
+        Ok(items)
+    }
+
+    /// Runs a query selecting [`BRIEF_COLUMNS`].
+    fn query_briefs(&self, sql: &str, params: impl Params) -> Result<Vec<MediaItem>> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let rows = stmt.query_map(params, decode_brief)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Full items in the order given, with episode numbers exposed.
+    fn load_in_order(&self, ids: &[&str]) -> Result<Vec<MediaItem>> {
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS}
+             FROM json_each(?1) batch CROSS JOIN items i ON i.id = batch.value
+             LEFT JOIN downloads d ON d.item_id = i.id
+             ORDER BY batch.key"
+        );
+        let mut items = self.query_items(&sql, params![serde_json::to_string(ids)?])?;
+        expose_numbers(&mut items);
         Ok(items)
     }
 
@@ -590,9 +676,9 @@ impl Db {
         self.query_items(&sql, params![limit as i64])
     }
 
-    /// The first unplayed episode of every series with a played or in-progress episode. The
-    /// position check stays outside `cand`: a series whose first unplayed episode is already
-    /// in progress belongs in continue watching and must not skip ahead.
+    /// The first unplayed episode, in playback order, of every series with a played or in-progress
+    /// episode. A series whose first unplayed episode is already in progress belongs in continue
+    /// watching and must not skip ahead.
     pub fn next_up(&self, limit: usize) -> Result<Vec<MediaItem>> {
         let sql = format!(
             "WITH active AS MATERIALIZED (
@@ -601,22 +687,24 @@ impl Db {
                  WHERE item_type = 'Episode' AND series_id IS NOT NULL
                  GROUP BY series_id
                  HAVING MAX(played = 1 OR position_secs > 10.0) = 1
-             ), cand AS (
-                 SELECT a.last_at, a.series_id, (
-                     SELECT e.id FROM items e
-                     WHERE e.series_id = a.series_id AND e.item_type = 'Episode' AND e.played = 0
-                     ORDER BY COALESCE(e.season_number, 1), COALESCE(e.episode_number, 0), e.id
-                     LIMIT 1
-                 ) AS id
-                 FROM active a
              )
-             SELECT {ITEM_COLUMNS}
-             FROM cand c JOIN items i ON i.id = c.id LEFT JOIN downloads d ON d.item_id = i.id
-             WHERE i.position_secs <= 10.0
-             ORDER BY c.last_at DESC, c.series_id
-             LIMIT ?1"
+             SELECT {BRIEF_COLUMNS}
+             FROM active a CROSS JOIN items i ON i.series_id = a.series_id
+             WHERE i.item_type = 'Episode' AND i.played = 0
+             ORDER BY a.last_at DESC, a.series_id"
         );
-        self.query_items(&sql, params![limit as i64])
+        let mut unplayed = self.query_briefs(&sql, [])?;
+        let next: Vec<&str> = unplayed
+            .chunk_by_mut(|a, b| a.series_id == b.series_id)
+            .filter_map(|series| {
+                sort_episodes(series);
+                series.first()
+            })
+            .filter(|e| e.position_secs <= 10.0)
+            .take(limit)
+            .map(|e| e.id.as_str())
+            .collect();
+        self.load_in_order(&next)
     }
 
     pub fn recently_added(&self, limit: usize) -> Result<Vec<MediaItem>> {
@@ -744,30 +832,36 @@ impl Db {
             return Ok(Vec::new());
         }
 
-        // CROSS JOIN pins the match as the outer loop.
+        // CROSS JOIN pins the match as the outer loop. Every match is ranked before the limit
+        // applies, because episode order can depend on inferred numbers.
         let sql = format!(
-            "SELECT {ITEM_COLUMNS}
+            "SELECT {BRIEF_COLUMNS}
              FROM items_fts CROSS JOIN items i ON i.rowid = items_fts.rowid
-             LEFT JOIN downloads d ON d.item_id = i.id
              WHERE items_fts MATCH ?1 AND i.item_type IN ('Movie','Series','Episode','Video')
-             ORDER BY
-               CASE WHEN lower(i.name)=?2 OR lower(i.original_title)=?2 THEN 0
-                    WHEN instr(lower(i.name),?2)=1 THEN 1
-                    WHEN instr(' '||lower(i.name),' '||?2)>0 THEN 2 ELSE 3 END,
-               CASE i.item_type WHEN 'Movie' THEN 0 WHEN 'Series' THEN 0 ELSE 1 END,
-               bm25(items_fts,0.0,10.0,8.0,4.0,3.0,2.0,2.0,0.5), i.name COLLATE NOCASE, i.id
-             LIMIT ?3"
+             ORDER BY bm25(items_fts,0.0,10.0,8.0,4.0,3.0,2.0,2.0,0.5), i.name COLLATE NOCASE, i.id"
         );
-        self.query_items(
-            &sql,
-            params![fts_query, trimmed.to_ascii_lowercase(), limit as i64],
-        )
+        let words = title_words(trimmed);
+        let mut tiers: [Vec<MediaItem>; 7] = Default::default();
+        for hit in self.query_briefs(&sql, params![fts_query])? {
+            tiers[usize::from(search_tier(&hit, &words))].push(hit);
+        }
+        for episodes in [2, 4, 6] {
+            sort_episodes(&mut tiers[episodes]);
+        }
+        let ranked: Vec<&str> = tiers
+            .iter()
+            .flatten()
+            .take(limit)
+            .map(|hit| hit.id.as_str())
+            .collect();
+        self.load_in_order(&ranked)
     }
 
     pub fn item_detail(&self, item_id: &str) -> Result<Option<ItemDetailPayload>> {
-        let Some(item) = self.get_item(item_id)? else {
+        let Some(mut item) = self.get_item(item_id)? else {
             return Ok(None);
         };
+        expose_numbers(std::slice::from_mut(&mut item));
         let series_id = if item.item_type == "Series" {
             Some(item.id.as_str())
         } else {
@@ -783,11 +877,11 @@ impl Db {
             );
             seasons = self.query_items(&seasons_sql, params![sid])?;
 
-            let episodes_sql = format!(
-                "{ITEM_SELECT} WHERE i.series_id=?1 AND i.item_type='Episode'
-                 ORDER BY COALESCE(i.season_number, 1) ASC, COALESCE(i.episode_number, 0) ASC, i.id"
-            );
+            let episodes_sql =
+                format!("{ITEM_SELECT} WHERE i.series_id=?1 AND i.item_type='Episode'");
             episodes = self.query_items(&episodes_sql, params![sid])?;
+            sort_episodes(&mut episodes);
+            expose_numbers(&mut episodes);
         }
 
         let next_episode = if item.item_type == "Series" {
@@ -812,10 +906,16 @@ impl Db {
         } else {
             &item
         };
-        let track_decision = self.get_track_decision(
-            &target_for_decision.id,
-            target_for_decision.series_id.as_deref(),
-        )?;
+        // An inference made for other tracks or by an older ranking is no longer an answer.
+        let track_decision = self
+            .get_track_decision(
+                &target_for_decision.id,
+                target_for_decision.series_id.as_deref(),
+            )?
+            .filter(|d| {
+                d.source == "user_override"
+                    || d.stream_signature == decision_signature(target_for_decision)
+            });
 
         // Similar items by shared genre/studio (local instant query).
         let similar = self.find_similar(&item, 8)?;
@@ -839,10 +939,12 @@ impl Db {
     ) -> Result<Vec<MediaItem>> {
         let sql = format!(
             "{ITEM_SELECT}
-             WHERE i.series_id=?1 AND i.item_type='Episode' AND COALESCE(i.season_number, 1)=?2
-             ORDER BY COALESCE(i.episode_number, 0) ASC, i.id"
+             WHERE i.series_id=?1 AND i.item_type='Episode' AND COALESCE(i.season_number, 1)=?2"
         );
-        self.query_items(&sql, params![series_id, season_number])
+        let mut episodes = self.query_items(&sql, params![series_id, season_number])?;
+        sort_episodes(&mut episodes);
+        expose_numbers(&mut episodes);
+        Ok(episodes)
     }
 
     fn find_similar(&self, item: &MediaItem, limit: usize) -> Result<Vec<MediaItem>> {
@@ -1662,7 +1764,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_episode_title_beats_overview_and_prefix_matches() {
+    fn films_and_series_outrank_an_exact_episode_title() {
         let mut db = Db::open_in_memory().unwrap();
         let mut movie = item("overview", "Movie");
         movie.overview = Some("An angel lands.".into());
@@ -1675,9 +1777,180 @@ mod tests {
         .unwrap();
         assert_eq!(
             ids(&db.search(" ANGEL ", 4).unwrap()),
-            ["Angel", "Angel-A", "The Angel", "overview"]
+            ["Angel-A", "Angel", "The Angel", "overview"]
         );
         assert_eq!(ids(&db.search("angel-a", 1).unwrap()), ["Angel-A"]);
+    }
+
+    /// Names and missing metadata as in the live catalog.
+    fn frieren(n: i32) -> MediaItem {
+        let name = format!("Frieren - Beyond Journey's End {n:02}");
+        MediaItem {
+            // Ids run against playback order.
+            id: format!("f{:02}", 99 - n),
+            path: Some(format!("/media/shows/Frieren/Season 1/{name}.mkv")),
+            name,
+            item_type: "Episode".into(),
+            series_id: Some("frieren".into()),
+            series_name: Some("Frieren: Beyond Journey's End".into()),
+            ..Default::default()
+        }
+    }
+
+    fn frieren_db(watched: &[i32]) -> Db {
+        let mut show = item("frieren", "Series");
+        show.name = "Frieren: Beyond Journey's End".into();
+        let mut items = vec![show];
+        items.extend([9, 2, 28, 18, 1, 17, 25, 3].map(|n| {
+            let mut e = frieren(n);
+            e.played = watched.contains(&n);
+            e
+        }));
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_items_batch(&items).unwrap();
+        db
+    }
+
+    fn numbers(items: &[MediaItem]) -> Vec<Option<i32>> {
+        items.iter().map(|i| i.episode_number).collect()
+    }
+
+    #[test]
+    fn unnumbered_episodes_share_one_playback_order() {
+        let order = [1, 2, 3, 9, 17, 18, 25, 28].map(Some);
+        let db = frieren_db(&[1, 2]);
+        let detail = db.item_detail("frieren").unwrap().unwrap();
+        assert_eq!(numbers(&detail.episodes), order);
+        assert_eq!(detail.next_episode.unwrap().id, "f96");
+        assert_eq!(
+            numbers(&db.list_season_episodes("frieren", 1).unwrap()),
+            order
+        );
+        let next = db.next_up(5).unwrap();
+        assert_eq!(ids(&next), ["f96"]);
+        assert_eq!(numbers(&next), [Some(3)]);
+
+        // From an episode, the next one follows the same order.
+        let detail = db.item_detail("f96").unwrap().unwrap();
+        assert_eq!(detail.item.episode_number, Some(3));
+        assert_eq!(detail.next_episode.unwrap().episode_number, Some(9));
+        // The catalog keeps what Jellyfin said.
+        assert_eq!(db.get_item("f96").unwrap().unwrap().episode_number, None);
+
+        // Untouched series are not up next, and a gap is not skipped.
+        assert!(frieren_db(&[]).next_up(5).unwrap().is_empty());
+        assert_eq!(numbers(&frieren_db(&[1, 9]).next_up(5).unwrap()), [Some(2)]);
+    }
+
+    #[test]
+    fn next_up_leaves_unnumbered_series_in_progress_alone() {
+        let db = frieren_db(&[1]);
+        db.update_local_progress("f97", 300.0, None).unwrap();
+        assert!(db.next_up(5).unwrap().is_empty());
+        let detail = db.item_detail("frieren").unwrap().unwrap();
+        assert_eq!(detail.next_episode.unwrap().id, "f97");
+    }
+
+    #[test]
+    fn unclear_numbers_stay_unknown_and_sort_last() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut unclear = item("a-unclear", "Episode");
+        unclear.name = "Apollo 13".into();
+        unclear.series_id = Some("s1".into());
+        let mut done = episode("e1", Some(1), 1);
+        done.played = true;
+        db.upsert_items_batch(&[
+            unclear,
+            done,
+            episode("z2", Some(1), 2),
+            item("s1", "Series"),
+        ])
+        .unwrap();
+        let detail = db.item_detail("s1").unwrap().unwrap();
+        assert_eq!(ids(&detail.episodes), ["e1", "z2", "a-unclear"]);
+        assert_eq!(numbers(&detail.episodes), [Some(1), Some(2), None]);
+        assert_eq!(ids(&db.next_up(5).unwrap()), ["z2"]);
+    }
+
+    #[test]
+    fn search_puts_the_series_first_and_orders_episodes_before_the_limit() {
+        let db = frieren_db(&[]);
+        for query in ["frieren", "frieren beyond", "Frieren: Beyond Journey's End"] {
+            let hits = db.search(query, 4).unwrap();
+            assert_eq!(ids(&hits), ["frieren", "f98", "f97", "f96"], "{query}");
+            assert_eq!(numbers(&hits), [None, Some(1), Some(2), Some(3)]);
+        }
+    }
+
+    #[test]
+    fn search_orders_episodes_by_season_number_name_and_id() {
+        let mut db = Db::open_in_memory().unwrap();
+        let ep = |id: &str, name: &str, season, number| {
+            let mut e = episode(id, season, 0);
+            e.episode_number = number;
+            e.name = name.into();
+            e.series_name = Some("Robot Show".into());
+            e
+        };
+        let mut film = item("film", "Movie");
+        film.name = "Robot".into();
+        let mut prefix = item("prefix", "Series");
+        prefix.name = "Robot Show".into();
+        db.upsert_items_batch(&[
+            ep("a", "Robot", Some(2), Some(1)),
+            ep("b", "Robot robot robot", Some(2), Some(2)),
+            ep("d", "Same", Some(1), Some(10)),
+            ep("c", "Same", Some(1), Some(10)),
+            ep("e", "Alpha", Some(1), Some(10)),
+            ep("f", "Quiet", None, Some(2)),
+            prefix,
+            film,
+        ])
+        .unwrap();
+        let all = ["film", "prefix", "a", "f", "e", "c", "d", "b"];
+        for limit in [1, 2, 4, 8] {
+            assert_eq!(ids(&db.search("robot", limit).unwrap()), all[..limit]);
+        }
+    }
+
+    #[test]
+    fn detail_drops_stale_inferences_but_keeps_overrides() {
+        let mut db = Db::open_in_memory().unwrap();
+        let e1 = episode("e1", Some(1), 1);
+        db.upsert_items_batch(&[e1.clone(), item("s1", "Series")])
+            .unwrap();
+        let mut row = TrackDecision {
+            item_id: "e1".into(),
+            series_id: Some("s1".into()),
+            audio_index: Some(1),
+            subtitle_index: None,
+            secondary_subtitle_index: None,
+            reason: String::new(),
+            source: "heuristic".into(),
+            confidence: 0.85,
+            stream_signature: "v2|".into(),
+        };
+        let shown = |db: &Db| {
+            ["e1", "s1"].map(|id| {
+                let detail = db.item_detail(id).unwrap().unwrap();
+                detail.track_decision.map(|d| d.source)
+            })
+        };
+        db.save_track_decision(&row, false).unwrap();
+        assert_eq!(shown(&db), [None, None]);
+        row.stream_signature = decision_signature(&e1);
+        db.save_track_decision(&row, false).unwrap();
+        assert_eq!(
+            shown(&db),
+            [Some("heuristic".into()), Some("heuristic".into())]
+        );
+        row.stream_signature = "older layout".into();
+        row.source = "user_override".into();
+        db.save_track_decision(&row, true).unwrap();
+        assert_eq!(
+            shown(&db),
+            [Some("user_override".into()), Some("user_override".into())]
+        );
     }
 
     #[test]

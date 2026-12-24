@@ -1,6 +1,7 @@
 pub mod config;
 pub mod decider;
 pub mod ecosystem;
+pub mod episodes;
 pub mod jellyfin;
 pub mod models;
 pub mod sessions;

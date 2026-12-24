@@ -11,13 +11,14 @@ use std::f32::consts::PI;
 use std::time::Duration;
 
 use crate::theme::{
-    ambient_glow_layer, clean_display_title, clean_episode_title, clipped_content, glass_cta,
-    hero_vignette_left, hero_vignette_vertical, num, sans, serif, shadow_carrier, specular_rim,
+    ambient_glow_layer, clean_display_title, clean_episode_title, clipped_content, divider_keyed,
+    glass_cta, hero_vignette_left_for, hero_vignette_vertical_for, num, sans, serif,
+    shadow_carrier,
 };
 use rune::tok::motion;
 use rune::{
-    Align, Color, Cursor, El, Icon, Shadow, Spring, SurfaceFit, Tx, col, el, icon, row, spacer,
-    text,
+    Align, Color, Cursor, El, Icon, Image, Shadow, Spring, SurfaceFit, Tx, col, el, icon, row,
+    spacer, text,
 };
 use rune_ui::{Paint, icons};
 
@@ -71,22 +72,87 @@ pub fn card_art_spec(item: &MediaItem, wide: bool) -> (&str, &'static str, u32) 
     }
 }
 
+/// Window width past which a hero outgrows a 1280 px backdrop.
+const LARGE_HERO_W: f32 = 1360.;
+
+fn hero_art_width(win_w: f32) -> u32 {
+    if win_w > LARGE_HERO_W { 1920 } else { 1280 }
+}
+
+/// Whether a thumbnail has YouTube's 4:3 shape, which bakes black bars around a 16:9 picture.
+fn has_baked_bars(size: [u32; 2]) -> bool {
+    let ratio = size[0] as f32 / size[1].max(1) as f32;
+    (1.25..1.45).contains(&ratio)
+}
+
+/// Artwork covering its slot. YouTube thumbnails crop from the centre, which puts any baked bars
+/// outside a 16:9 slot. The slight zoom hides the soft edge JPEG leaves along them.
+fn cover_art(img: &Image, youtube: bool, vertical: Align) -> El {
+    let picture = el()
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .pixels_fit(img.pixels(), SurfaceFit::Fill)
+        .surface_anchor(
+            Align::Center,
+            if youtube { Align::Center } else { vertical },
+        );
+    let picture = if youtube && img.size().is_some_and(has_baked_bars) {
+        picture.scale(1.015)
+    } else {
+        picture
+    };
+    el().absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .clip_rounded(0.)
+        .child(picture)
+}
+
+/// Content width inside the floating panel's two eight-pixel insets.
+fn sheet_width(s: &App, p: Paint) -> f32 {
+    let rail = if s.sidebar.open && !p.layout.compact_nav {
+        s.sidebar.width
+    } else {
+        0.
+    };
+    s.win_w - rail - 16.
+}
+
 /// Artwork band behind a hero, Detail or Peek heading, with the artwork's own light spilled over
 /// it. Hero bands fade to the panel at the left and bottom; Peek feathers out over bare stock.
 fn backdrop(s: &App, p: Paint, item: &MediaItem, height: f32, peek: bool) -> El {
     let id = item.poster_item_id();
     let (fallback, kind, w) = card_art_spec(item, true);
+    let want = if peek { 800 } else { hero_art_width(s.win_w) };
+    // Whatever is already loaded stands in until the preferred width arrives.
     let art = s
-        .get_artwork(id, "Backdrop", if peek { 800 } else { 1280 })
+        .get_artwork(id, "Backdrop", want)
         .or_else(|| s.get_artwork(id, "Backdrop", 1280))
+        .or_else(|| s.get_artwork(id, "Backdrop", 800))
         .or_else(|| s.get_artwork(fallback, kind, w))
+        // Crop from the bottom: faces sit high in the frame.
         .map(|img| {
-            // Crop from the bottom: faces sit high in the frame.
-            el().absolute(0., 0.)
-                .w_full()
-                .h_full()
-                .pixels_fit(img.pixels(), SurfaceFit::Fill)
-                .surface_anchor(Align::Center, Align::Start)
+            let picture = cover_art(img, item.is_youtube, Align::Start).key("backdrop-art");
+            // Detail has a poster as well as prose. On Home, limit the crop by height:
+            // stretching a 16:9 print across a scope window cuts away all but the sky.
+            let detail = matches!(s.route, Route::Detail(_));
+            let band_w = sheet_width(s, p);
+            if !peek {
+                el().pin(None, Some(0.), Some(0.), Some(0.))
+                    .w(if detail {
+                        band_w * 0.5
+                    } else {
+                        band_w.min(height * 2.5)
+                    })
+                    .mask_linear(
+                        std::f32::consts::FRAC_PI_2,
+                        [(0., 0.), (0.18, 0.25), (0.40, 1.), (1., 1.)],
+                    )
+                    .child(picture)
+            } else {
+                picture
+            }
         });
     let tint = s
         .ambient_tint(id)
@@ -119,9 +185,24 @@ fn backdrop(s: &App, p: Paint, item: &MediaItem, height: f32, peek: bool) -> El 
     if let Some(art) = art {
         band = band.child(art);
     }
-    band.child(glow)
-        .child(hero_vignette_vertical(p.spec.bg_panel))
-        .child(hero_vignette_left(p.spec.bg_panel))
+    // Keyed by width too, so widening the window past the breakpoint asks again.
+    let art_id = id.to_owned();
+    let request = el()
+        .key(format!("hero-art-{id}-{want}"))
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .inert()
+        .a11y_hidden()
+        .on_visible(move |app: &mut App, visible, _| {
+            if visible {
+                app.request_artwork(&art_id, "Backdrop", want);
+            }
+        });
+    band.child(request)
+        .child(glow)
+        .child(hero_vignette_vertical_for(p.dark()))
+        .child(hero_vignette_left_for(p.dark()))
 }
 
 // The glass helper has ivory lettering. Use a dark glass backing over paper themes.
@@ -145,8 +226,34 @@ fn luminous_ring(p: Paint, radius: f32) -> El {
         .radius(radius - REACH)
         .border(2., p.spec.accent)
         .shadow(0., 6., p.spec.accent.alpha(halo * 0.7))
-        .shadow(0., 20., p.spec.accent.alpha(halo))
+        .shadow(0., 12., p.spec.accent.alpha(halo))
         .shadow_outside()
+        .inert()
+        .a11y_hidden()
+}
+
+/// Still marks the selected print while Peek holds the keyboard and the only bright ring.
+fn quiet_locator(p: Paint, radius: f32) -> El {
+    const REACH: f32 = -3.;
+    el().pin(Some(REACH), Some(REACH), Some(REACH), Some(REACH))
+        .radius(radius - REACH)
+        .border(1., p.muted())
+        .inert()
+        .a11y_hidden()
+}
+
+/// Crisp edge that keeps dark art off obsidian and pale art off paper.
+fn bezel(p: Paint) -> El {
+    let edge = if p.dark() {
+        Color::WHITE.alpha(0.14)
+    } else {
+        Color::BLACK.alpha(0.12)
+    };
+    el().absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .radius(PLATE_RADIUS)
+        .border(1., edge)
         .inert()
         .a11y_hidden()
 }
@@ -176,9 +283,9 @@ pub fn action_focus(button: El, p: Paint, active: bool, key: &'static str) -> El
     })
 }
 
-/// The unclipped box that carries a print's shadows, and its selection ring. It lifts with the
+/// The unclipped box that carries a print's shadows. It lifts with the
 /// nearest hover group. Put artwork inside it through `clipped_content`.
-fn plate(p: Paint, w: f32, h: f32, selected: bool) -> El {
+fn plate(p: Paint, w: f32, h: f32) -> El {
     let mut plate = shadow_carrier(p)
         .w(w)
         .h(h)
@@ -202,9 +309,6 @@ fn plate(p: Paint, w: f32, h: f32, selected: bool) -> El {
                 .group_opacity(0., 1.)
                 .a11y_hidden(),
         );
-    }
-    if selected {
-        plate = plate.child(luminous_ring(p, PLATE_RADIUS));
     }
     plate
 }
@@ -280,11 +384,7 @@ fn still(
     let mut frame = col().key(key).w(w).min_w(w).h(h);
     let mut art = el().w(w).h(h);
     if let Some(img) = s.get_artwork(id, kind, width) {
-        art = art.child(
-            el().w_full()
-                .h_full()
-                .pixels_fit(img.pixels(), SurfaceFit::Fill),
-        );
+        art = art.child(cover_art(img, item.is_youtube, Align::Center));
     } else {
         let id = id.to_owned();
         frame = frame.on_visible(move |app: &mut App, visible, _| {
@@ -338,8 +438,9 @@ fn still(
     }
     frame = frame
         .child(clipped_content(PLATE_RADIUS, art))
-        .child(specular_rim(PLATE_RADIUS, p.hair));
-    if selected {
+        .child(bezel(p));
+    let in_peek = s.peek_focus && s.peek_visible();
+    if selected && !in_peek {
         // A dark inner edge separates the ring outside from pale artwork.
         frame = frame.child(
             el().absolute(0., 0.)
@@ -350,7 +451,15 @@ fn still(
                 .a11y_hidden(),
         );
     }
-    plate(p, w, h, selected).child(frame)
+    let mut print = plate(p, w, h);
+    if selected {
+        print = print.child(if in_peek {
+            quiet_locator(p, PLATE_RADIUS)
+        } else {
+            luminous_ring(p, PLATE_RADIUS)
+        });
+    }
+    print.child(frame)
 }
 
 /// Time left when partly watched, else the running time. Videos run to the second.
@@ -436,9 +545,9 @@ fn caption(item: &MediaItem) -> Caption {
     }
 }
 
-/// Play, queue and download over the foot of a card, shown on hover or selection. The keyboard
-/// has Space, Q and D for these, so the card stays a single Tab stop.
-fn quick_actions(s: &App, item: &MediaItem, title: &str, key_prefix: &str, shown: bool) -> El {
+/// Play, queue and download over the foot of a card, shown only under the pointer so a selected
+/// print stays clear. The keyboard has Space, Q and D, so the card stays a single Tab stop.
+fn quick_actions(s: &App, item: &MediaItem, title: &str, key_prefix: &str) -> El {
     let button = |verb: &str, glyph: &'static Icon, act: fn(&mut App, String)| {
         let id = item.id.clone();
         row()
@@ -473,11 +582,7 @@ fn quick_actions(s: &App, item: &MediaItem, title: &str, key_prefix: &str, shown
             }));
         }
     }
-    if shown {
-        pill
-    } else {
-        pill.group_opacity(0., 1.)
-    }
+    pill.group_opacity(0., 1.)
 }
 
 pub fn media_card(
@@ -526,7 +631,7 @@ fn card_at_width(
         .cursor(Cursor::Pointer)
         .focusable(true)
         .label(spoken)
-        .hover_group();
+        .hover_group_pointer();
     if !is_container(item) {
         let prewarm_id = item.id.clone();
         card = card
@@ -571,7 +676,7 @@ fn card_at_width(
         selected,
     );
     if w >= 140. {
-        print = print.child(quick_actions(s, item, &title, key_prefix, selected).pin(
+        print = print.child(quick_actions(s, item, &title, key_prefix).pin(
             Some(8.),
             None,
             None,
@@ -674,16 +779,16 @@ pub fn catalog_register(p: Paint, fields: &[(&str, String)]) -> El {
     }
     col()
         .w_full()
-        .child(p.divider())
+        .child(divider_keyed(&p, "register-top"))
         .child(strip)
-        .child(p.divider())
+        .child(divider_keyed(&p, "register-foot"))
 }
 
 /// `(role, how many when compact, how many in full)`, in reading order.
 const CREDIT_ROLES: [(&str, usize, usize); 6] = [
     ("director", 2, 4),
     ("studio", 2, 4),
-    ("cast", 6, 12),
+    ("cast", 4, 6),
     ("writer", 0, 4),
     ("composer", 0, 2),
     ("producer", 0, 2),
@@ -696,19 +801,52 @@ fn credit_role(kind: &str) -> &'static str {
         .unwrap_or("cast")
 }
 
-/// People and studios by role, each name a link to its page.
+/// Everyone credited, once each, with their roles in reading order. The first role is the group
+/// that lists them.
+fn billing(item: &MediaItem) -> Vec<(&str, Vec<&'static str>)> {
+    let mut people: Vec<(&str, Vec<&'static str>)> = Vec::new();
+    for (role, ..) in CREDIT_ROLES {
+        for person in item.people.iter().filter(|x| credit_role(&x.kind) == role) {
+            let name = person.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            match people.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, roles)) if roles.contains(&role) => {}
+                Some((_, roles)) => roles.push(role),
+                None => people.push((name, vec![role])),
+            }
+        }
+    }
+    people
+}
+
+/// `Director, Actor, Writer`, or nothing when the group's own label already says it.
+fn combined_roles(roles: &[&str]) -> Option<String> {
+    (roles.len() > 1).then(|| {
+        roles
+            .iter()
+            .map(|role| sentence_case(if *role == "cast" { "actor" } else { role }))
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
+}
+
+/// People and studios by role, each name a link to its page. Nobody is listed twice.
 fn credits(p: Paint, item: &MediaItem, compact: bool) -> Option<El> {
-    let link = |role: &str, name: &str| {
+    let link = |role: &str, name: &str, also: Option<String>| {
         let route = if role == "studio" {
             Route::Studio(name.to_owned())
         } else {
             Route::Person(name.to_owned())
         };
-        row()
+        let spoken = also.clone().unwrap_or_else(|| role.to_owned());
+        let mut chip = row()
             .key(format!("credit-{role}-{name}"))
             .h(26.)
             .max_w_full()
             .px(8.)
+            .gap(4.)
             .radius(6.)
             .center_y()
             .cursor(Cursor::Pointer)
@@ -716,37 +854,64 @@ fn credits(p: Paint, item: &MediaItem, compact: bool) -> Option<El> {
             .hover_fill(p.spec.ink.alpha(if p.dark() { 0.11 } else { 0.08 }))
             .focusable(true)
             .focus_ring(2., 2., p.spec.accent)
-            .label(format!("{name}, {role}"))
+            .label(format!("{name}, {spoken}"))
             .on_press(move |app: &mut App| app.navigate(route.clone()))
             .child(
                 text(name.to_owned())
                     .font(sans(12.5, 500., 16.))
                     .color(p.text())
                     .truncate(),
-            )
+            );
+        if let Some(also) = also {
+            // The name keeps its room; the roles give way first.
+            chip = chip.child(
+                text(format!("· {also}"))
+                    .font(sans(11.5, 450., 16.))
+                    .color(p.muted())
+                    .truncate()
+                    .shrink_by(40.)
+                    .min_w(0.),
+            );
+        }
+        chip
     };
+    let people = billing(item);
+    let mut studios: Vec<&str> = Vec::new();
+    for name in item.studios.iter().map(|name| name.trim()) {
+        if !name.is_empty() && !studios.contains(&name) {
+            studios.push(name);
+        }
+    }
     let mut groups = Vec::new();
     for (role, few, many) in CREDIT_ROLES {
-        let mut names: Vec<&str> = Vec::new();
-        let listed: Vec<&str> = if role == "studio" {
-            item.studios.iter().map(String::as_str).collect()
+        let limit = if compact { few } else { many };
+        let mut chips: Vec<(&str, Option<String>)> = if role == "studio" {
+            studios.iter().map(|name| (*name, None)).collect()
         } else {
-            let people = item.people.iter().filter(|x| credit_role(&x.kind) == role);
-            people.map(|x| x.name.as_str()).collect()
+            people
+                .iter()
+                .filter(|(_, roles)| roles[0] == role)
+                .map(|(name, roles)| (*name, combined_roles(roles)))
+                .collect()
         };
-        for name in listed {
-            if !name.trim().is_empty() && !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        names.truncate(if compact { few } else { many });
-        if names.is_empty() {
+        let hidden = chips.len().saturating_sub(limit);
+        chips.truncate(limit);
+        if chips.is_empty() {
             continue;
         }
-        let links = names.into_iter().fold(
+        let mut links = chips.into_iter().fold(
             row().grow(1.).min_w(0.).flex_wrap().gap(6.),
-            |wrap, name| wrap.child(link(role, name)),
+            |wrap, (name, also)| wrap.child(link(role, name, also)),
         );
+        if hidden > 0 {
+            links = links.child(
+                row().h(26.).px(4.).center_y().child(
+                    text(format!("+{hidden} more"))
+                        .font(num(11.5, 450., 16.))
+                        .color(p.muted()),
+                ),
+            );
+        }
         let label_w = if compact { 58. } else { 80. };
         groups.push(
             row()
@@ -764,4 +929,52 @@ fn credits(p: Paint, item: &MediaItem, compact: bool) -> Option<El> {
         );
     }
     (!groups.is_empty()).then(|| groups.into_iter().fold(col().w_full().gap(8.), El::child))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heroes_ask_for_larger_art_only_past_the_breakpoint() {
+        assert_eq!(hero_art_width(1360.), 1280);
+        assert_eq!(hero_art_width(1361.), 1920);
+    }
+
+    #[test]
+    fn only_four_by_three_thumbnails_have_baked_bars() {
+        assert!(has_baked_bars([640, 480]));
+        for size in [[640, 360], [640, 359], [320, 320], [320, 480], [0, 0]] {
+            assert!(!has_baked_bars(size), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn a_person_with_several_jobs_is_billed_once() {
+        let credit = |name: &str, kind: &str| runefin_core::models::PersonCredit {
+            id: String::new(),
+            name: name.into(),
+            role: None,
+            kind: kind.into(),
+        };
+        let item = MediaItem {
+            people: vec![
+                credit("Stephen Chow", "Actor"),
+                credit("Yuen Wah", "Actor"),
+                credit("Stephen Chow", "Writer"),
+                credit("Stephen Chow", "Director"),
+                credit("Yuen Wah", "GuestStar"),
+                credit(" ", "Actor"),
+            ],
+            ..MediaItem::default()
+        };
+        let people = billing(&item);
+        let names: Vec<_> = people.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["Stephen Chow", "Yuen Wah"]);
+        assert_eq!(
+            combined_roles(&people[0].1).as_deref(),
+            Some("Director, Actor, Writer")
+        );
+        assert_eq!(combined_roles(&people[1].1), None);
+    }
 }
