@@ -340,3 +340,232 @@ pub fn read_opa_secret(reference: &str) -> Result<String> {
     }
     Ok(s)
 }
+
+const REDACTED: &str = "REDACTED";
+
+/// Redacts `api_key` and `Token` values from URLs, auth headers, JSON and debug output
+/// so the text can be logged or shown.
+///
+/// Names match case-insensitively, as do names ending in them (`X-Emby-Token`,
+/// `access_token`). Percent-encoded `name%3Dvalue` pairs are covered too. An
+/// unterminated quoted value is redacted to the end of the input.
+pub fn sanitize_url_secrets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let Some((start, end)) = secret_value_at(s.as_bytes(), i) else {
+            i += 1;
+            continue;
+        };
+        // Both bounds sit next to ASCII delimiters, so they are char boundaries.
+        out.push_str(&s[copied..start]);
+        out.push_str(REDACTED);
+        copied = end;
+        i = end;
+    }
+    out.push_str(&s[copied..]);
+    out
+}
+
+fn starts_with_ignore_case(b: &[u8], prefix: &str) -> bool {
+    b.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn skip_blanks(b: &[u8], mut i: usize) -> usize {
+    while matches!(b.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    i
+}
+
+/// Parses an optionally backslash-escaped quote, returning `(quote, backslashes, next index)`.
+fn quote_at(b: &[u8], i: usize) -> Option<(u8, usize, usize)> {
+    let escapes = b[i..].iter().take_while(|&&c| c == b'\\').count();
+    match b.get(i + escapes) {
+        Some(&q @ (b'"' | b'\'')) => Some((q, escapes, i + escapes + 1)),
+        _ => None,
+    }
+}
+
+/// If a secret's name starts at `at`, returns the byte range of its non-empty value.
+fn secret_value_at(b: &[u8], at: usize) -> Option<(usize, usize)> {
+    let name = ["api_key", "api-key", "apikey", "token", "authorization"]
+        .into_iter()
+        .find(|name| starts_with_ignore_case(&b[at..], name))?;
+    let mut i = at + name.len();
+
+    // Closing quote of a JSON key.
+    if let Some((_, _, next)) = quote_at(b, i) {
+        i = next;
+    }
+    i = skip_blanks(b, i);
+    let encoded = if matches!(b.get(i), Some(b'=' | b':')) {
+        i += 1;
+        false
+    } else if starts_with_ignore_case(&b[i..], "%3D") {
+        i += 3;
+        true
+    } else {
+        return None;
+    };
+    i = skip_blanks(b, i);
+    if name == "authorization" && !starts_with_ignore_case(&b[i..], "Bearer ") {
+        // Leave MediaBrowser's individual fields to the Token parser.
+        return None;
+    }
+    // `Option` debug output.
+    if b[i..].starts_with(b"Some(") {
+        i += 5;
+    }
+
+    let (start, end) = if let Some((quote, escapes, start)) = quote_at(b, i) {
+        (start, quoted_end(b, start, quote, escapes))
+    } else if encoded && starts_with_ignore_case(&b[i..], "%22") {
+        let start = i + 3;
+        let len = b[start..].windows(3).position(|w| w == b"%22");
+        (start, len.map_or(b.len(), |len| start + len))
+    } else {
+        if starts_with_ignore_case(&b[i..], "Bearer ") {
+            i = skip_blanks(b, i + 7);
+        }
+        let end = unquoted_end(b, i, encoded);
+        if matches!(&b[i..end], b"null" | b"None") {
+            return None;
+        }
+        (i, end)
+    };
+    (start < end).then_some((start, end))
+}
+
+/// End of a value opened by `quote` behind `escapes` backslashes.
+fn quoted_end(b: &[u8], start: usize, quote: u8, escapes: usize) -> usize {
+    let mut run = 0;
+    for (i, &c) in b.iter().enumerate().skip(start) {
+        if c == b'\\' {
+            run += 1;
+            continue;
+        }
+        // At the outer level an odd run escapes the quote; nested levels need a matching run.
+        if c == quote && (run <= escapes || (escapes == 0 && run % 2 == 0)) {
+            return i - run.min(escapes);
+        }
+        run = 0;
+    }
+    b.len()
+}
+
+fn unquoted_end(b: &[u8], start: usize, encoded: bool) -> usize {
+    (start..b.len())
+        .find(|&i| {
+            b[i].is_ascii_whitespace()
+                || b"&#,;\"'<>()[]{}\\".contains(&b[i])
+                || (encoded
+                    && ["%26", "%23", "%2C", "%20"]
+                        .into_iter()
+                        .any(|sep| starts_with_ignore_case(&b[i..], sep)))
+        })
+        .unwrap_or(b.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[track_caller]
+    fn check(input: &str, expected: &str) {
+        let clean = sanitize_url_secrets(input);
+        assert_eq!(clean, expected);
+        assert_eq!(sanitize_url_secrets(&clean), expected, "not idempotent");
+    }
+
+    #[test]
+    fn redacts_query_parameters() {
+        check(
+            "http://h/v/stream.mkv?static=true&api_key=s3cret&x=1#t",
+            "http://h/v/stream.mkv?static=true&api_key=REDACTED&x=1#t",
+        );
+        check("http://h/?API_KEY=s3cret", "http://h/?API_KEY=REDACTED");
+        check(
+            "/a?ApiKey=one&api_key=two",
+            "/a?ApiKey=REDACTED&api_key=REDACTED",
+        );
+        check("/a?token=s%26t%3D1&b=2", "/a?token=REDACTED&b=2");
+        check(
+            "(http://h/?api_key=s3cret) failed",
+            "(http://h/?api_key=REDACTED) failed",
+        );
+    }
+
+    #[test]
+    fn redacts_headers() {
+        check(
+            r#"MediaBrowser Client="Runefin", Token="s3 cr,et", Version="1""#,
+            r#"MediaBrowser Client="Runefin", Token="REDACTED", Version="1""#,
+        );
+        check(
+            "MediaBrowser TOKEN=s3cret, Client=x",
+            "MediaBrowser TOKEN=REDACTED, Client=x",
+        );
+        check(
+            "X-Emby-Token: s3cret\r\nHost: h",
+            "X-Emby-Token: REDACTED\r\nHost: h",
+        );
+        check("token: Bearer s3cret", "token: Bearer REDACTED");
+        check(
+            "Authorization: Bearer s3cret",
+            "Authorization: Bearer REDACTED",
+        );
+        check(r#"Token = 's3cret'"#, r#"Token = 'REDACTED'"#);
+    }
+
+    #[test]
+    fn redacts_json_and_debug_output() {
+        check(
+            r#"{"access_token": "s3\"cret", "app": "Seerr"}"#,
+            r#"{"access_token": "REDACTED", "app": "Seerr"}"#,
+        );
+        check(
+            r#""MediaBrowser Token=\"s3cret\", Client=\"x\"""#,
+            r#""MediaBrowser Token=\"REDACTED\", Client=\"x\"""#,
+        );
+        check(
+            r#"jellyfin_api_key: Some("s3cret"), dark: true"#,
+            r#"jellyfin_api_key: Some("REDACTED"), dark: true"#,
+        );
+    }
+
+    #[test]
+    fn redacts_percent_encoded_pairs() {
+        check(
+            "/p?url=http%3A%2F%2Fh%3Fapi_key%3Ds3cret%26x%3D1",
+            "/p?url=http%3A%2F%2Fh%3Fapi_key%3DREDACTED%26x%3D1",
+        );
+        check("Token%3d%22s3cret%22%2C", "Token%3d%22REDACTED%22%2C");
+    }
+
+    #[test]
+    fn redacts_unterminated_and_non_ascii_values() {
+        check(r#"Token="s3cret, Client"#, r#"Token="REDACTED"#);
+        check("日常 ?api_key=秘密&t=日常", "日常 ?api_key=REDACTED&t=日常");
+    }
+
+    #[test]
+    fn leaves_text_without_secrets_alone() {
+        for input in [
+            "",
+            "token",
+            "api_key=",
+            "/a?api_key=&x=1",
+            r#"Token="""#,
+            r#"{"api_key":null}"#,
+            "jellyfin_api_key: None",
+            "no Jellyfin API key found",
+            "tokens=5 tokenizer: fast",
+            "http://h/Videos/1/stream.mkv?static=true",
+        ] {
+            check(input, input);
+        }
+    }
+}

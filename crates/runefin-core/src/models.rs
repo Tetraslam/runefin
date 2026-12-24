@@ -55,6 +55,8 @@ pub struct MediaStream {
     pub language: Option<String>,
     pub title: Option<String>,
     pub display_title: String,
+    #[serde(default)]
+    pub is_original: bool,
     pub is_default: bool,
     pub is_forced: bool,
     pub is_external: bool,
@@ -66,6 +68,8 @@ pub struct MediaStream {
     pub video_range: Option<String>,
     pub video_range_type: Option<String>,
     pub bit_rate: Option<i64>,
+    /// Legacy databases may contain credential-bearing upstream URLs.
+    #[serde(skip)]
     pub delivery_url: Option<String>,
 }
 
@@ -140,6 +144,16 @@ pub struct MediaItem {
     pub unwatched_count: Option<i32>,
     pub offline_path: Option<String>,
     pub offline_status: Option<String>,
+    /// Jellyfin stream index of the media source's default audio track.
+    #[serde(default)]
+    pub default_audio_index: Option<i32>,
+    /// Jellyfin stream index of the media source's default subtitle track.
+    #[serde(default)]
+    pub default_subtitle_index: Option<i32>,
+    #[serde(default)]
+    pub original_language: Option<String>,
+    #[serde(default)]
+    pub media_source_id: Option<String>,
 }
 
 impl MediaItem {
@@ -221,6 +235,60 @@ pub struct TrackDecision {
     pub stream_signature: String,
 }
 
+/// A track observed in mpv's `track-list`. `id` is only unique per `kind`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MpvTrack {
+    pub id: i32,
+    /// `"video"`, `"audio"`, `"sub"`
+    #[serde(alias = "type")]
+    pub kind: String,
+    pub lang: Option<String>,
+    pub title: Option<String>,
+    pub codec: Option<String>,
+    pub external: bool,
+    /// Local binding evidence only. Never publish upstream paths in snapshots.
+    #[serde(alias = "external-filename", skip_serializing)]
+    pub external_filename: Option<String>,
+    pub selected: bool,
+    #[serde(alias = "default")]
+    pub is_default: bool,
+    #[serde(alias = "forced")]
+    pub is_forced: bool,
+    #[serde(alias = "ff-index")]
+    pub ff_index: Option<i32>,
+    #[serde(alias = "demux-channel-count")]
+    pub channels: Option<i32>,
+}
+
+/// A Jellyfin sidecar subtitle to attach to mpv.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalSubtitle {
+    pub jf_index: i32,
+    /// Register only a local file or a credential-free daemon proxy URL.
+    pub url: String,
+    pub title: String,
+    pub language: Option<String>,
+    pub codec: String,
+    pub is_default: bool,
+    pub is_forced: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackStats {
+    pub video_codec: String,
+    pub video_dims: String,
+    pub fps: f64,
+    pub bitrate_kbps: u64,
+    pub dropped_frames: i64,
+    pub hwdec: String,
+    pub dmabuf_format: String,
+    pub gpu_pass_us: u64,
+    pub cache_mib: f64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PlaybackSnapshot {
     pub active: bool,
@@ -250,6 +318,21 @@ pub struct PlaybackSnapshot {
     pub clip_mark_out: Option<f64>,
     pub syncplay_group_id: Option<String>,
     pub updated_at_ms: i64,
+    /// Incremented per load, so state from a previous file can be rejected.
+    #[serde(default)]
+    pub load_gen: u64,
+    #[serde(default)]
+    pub tracks: Vec<MpvTrack>,
+    #[serde(default)]
+    pub stats: PlaybackStats,
+    #[serde(default)]
+    pub eof_reached: bool,
+    /// Jellyfin stream index of the active audio track, if it could be resolved.
+    #[serde(default)]
+    pub active_audio_jf_index: Option<i32>,
+    /// Jellyfin stream index of the active subtitle track, if it could be resolved.
+    #[serde(default)]
+    pub active_sub_jf_index: Option<i32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -335,6 +418,16 @@ pub struct RemoteSession {
     pub transcode_audio_codec: Option<String>,
     pub transcode_fps: Option<f32>,
     pub supports_remote_control: bool,
+    #[serde(default)]
+    pub supported_commands: Option<Vec<String>>,
+    #[serde(default)]
+    pub volume_level: Option<u8>,
+    #[serde(default)]
+    pub is_muted: Option<bool>,
+    #[serde(default)]
+    pub audio_stream_index: Option<i32>,
+    #[serde(default)]
+    pub subtitle_stream_index: Option<i32>,
     pub last_activity: String,
 }
 
@@ -478,4 +571,141 @@ pub struct DaemonEvent {
     pub kind: String,
     pub payload: serde_json::Value,
     pub ts_ms: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// Serializes `value` as a build without `new_fields` would have.
+    fn legacy_json<T: Serialize>(value: &T, new_fields: &[&str]) -> Value {
+        let mut raw = serde_json::to_value(value).unwrap();
+        let map = raw.as_object_mut().unwrap();
+        for field in new_fields {
+            assert!(map.remove(*field).is_some(), "missing field {field}");
+        }
+        raw
+    }
+
+    #[test]
+    fn legacy_playback_snapshot_deserializes() {
+        let old = PlaybackSnapshot {
+            title: "Nichijou".into(),
+            audio_index: Some(2),
+            ..Default::default()
+        };
+        let raw = legacy_json(
+            &old,
+            &[
+                "load_gen",
+                "tracks",
+                "stats",
+                "eof_reached",
+                "active_audio_jf_index",
+                "active_sub_jf_index",
+            ],
+        );
+        let snap: PlaybackSnapshot = serde_json::from_value(raw).unwrap();
+        assert_eq!(snap.title, "Nichijou");
+        assert_eq!(snap.audio_index, Some(2));
+        assert_eq!(snap.load_gen, 0);
+        assert!(snap.tracks.is_empty());
+        assert_eq!(snap.stats, PlaybackStats::default());
+        assert!(!snap.eof_reached);
+        assert_eq!(snap.active_audio_jf_index, None);
+        assert_eq!(snap.active_sub_jf_index, None);
+    }
+
+    #[test]
+    fn legacy_media_item_deserializes() {
+        let old = MediaItem {
+            id: "abc".into(),
+            ..Default::default()
+        };
+        let raw = legacy_json(
+            &old,
+            &[
+                "default_audio_index",
+                "default_subtitle_index",
+                "original_language",
+                "media_source_id",
+            ],
+        );
+        let item: MediaItem = serde_json::from_value(raw).unwrap();
+        assert_eq!(item.id, "abc");
+        assert_eq!(item.default_audio_index, None);
+        assert_eq!(item.default_subtitle_index, None);
+        assert_eq!(item.original_language, None);
+        assert_eq!(item.media_source_id, None);
+    }
+
+    #[test]
+    fn playback_snapshot_round_trips_new_fields() {
+        let snap = PlaybackSnapshot {
+            load_gen: 7,
+            tracks: vec![MpvTrack {
+                id: 1,
+                kind: "audio".into(),
+                lang: Some("jpn".into()),
+                selected: true,
+                ff_index: Some(1),
+                channels: Some(6),
+                ..Default::default()
+            }],
+            stats: PlaybackStats {
+                video_codec: "hevc".into(),
+                fps: 23.976,
+                ..Default::default()
+            },
+            eof_reached: true,
+            active_audio_jf_index: Some(4),
+            active_sub_jf_index: Some(6),
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&snap).unwrap();
+        let back: PlaybackSnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.load_gen, 7);
+        assert_eq!(back.tracks, snap.tracks);
+        assert_eq!(back.stats, snap.stats);
+        assert!(back.eof_reached);
+        assert_eq!(back.active_audio_jf_index, Some(4));
+        assert_eq!(back.active_sub_jf_index, Some(6));
+    }
+
+    #[test]
+    fn native_track_fields_are_read_without_publishing_the_path() {
+        let track: MpvTrack = serde_json::from_value(json!({
+            "id": 4, "type": "sub", "external": true,
+            "external-filename": "http://h/v?api_key=secret", "ff-index": 0,
+            "forced": true, "default": true
+        }))
+        .unwrap();
+        assert_eq!(track.kind, "sub");
+        assert!(track.is_default && track.is_forced);
+        assert_eq!(track.ff_index, Some(0));
+        assert!(track.external_filename.is_some());
+        assert!(!serde_json::to_string(&track).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn partial_track_types_use_defaults() {
+        let track: MpvTrack = serde_json::from_value(json!({"id": 3, "kind": "sub"})).unwrap();
+        assert_eq!(
+            track,
+            MpvTrack {
+                id: 3,
+                kind: "sub".into(),
+                ..Default::default()
+            }
+        );
+        let sub: ExternalSubtitle = serde_json::from_value(json!({"jf_index": 2})).unwrap();
+        assert_eq!(
+            sub,
+            ExternalSubtitle {
+                jf_index: 2,
+                ..Default::default()
+            }
+        );
+    }
 }
