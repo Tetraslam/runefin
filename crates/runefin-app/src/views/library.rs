@@ -292,16 +292,16 @@ fn decision_fits(item: &MediaItem, d: &TrackDecision) -> bool {
 fn language(t: &MediaStream) -> String {
     let code = t.language.as_deref().unwrap_or("").trim();
     match code.to_ascii_lowercase().as_str() {
-        "" => "UND".into(),
-        "ja" => "JPN".into(),
-        "en" => "ENG".into(),
-        "zh" | "chi" => "ZHO".into(),
-        "ko" => "KOR".into(),
-        "fr" | "fre" => "FRA".into(),
-        "de" | "ger" => "DEU".into(),
-        "es" => "SPA".into(),
-        "it" => "ITA".into(),
-        other => other.to_ascii_uppercase(),
+        "" | "und" => "Unknown".into(),
+        "ja" | "jpn" => "Japanese".into(),
+        "en" | "eng" => "English".into(),
+        "zh" | "chi" | "zho" => "Chinese".into(),
+        "ko" | "kor" => "Korean".into(),
+        "fr" | "fre" | "fra" => "French".into(),
+        "de" | "ger" | "deu" => "German".into(),
+        "es" | "spa" => "Spanish".into(),
+        "it" | "ita" => "Italian".into(),
+        _ => code.to_owned(),
     }
 }
 
@@ -327,7 +327,18 @@ fn channel_layout(t: &MediaStream) -> Option<String> {
         .or_else(|| t.channels.filter(|n| *n > 0).map(|n| format!("{n}ch")))
 }
 
-/// `JPN 5.1 · ENG ASS · auto`. `None` when the file has no known audio or subtitle streams, or
+fn track_format(t: &MediaStream) -> String {
+    let codec = match t.codec.trim().to_ascii_lowercase().as_str() {
+        "ac3" => "Dolby Digital".into(),
+        "eac3" => "Dolby Digital+".into(),
+        "subrip" | "srt" => "SRT".into(),
+        "pgssub" | "hdmv_pgs_subtitle" => "PGS".into(),
+        other => other.to_ascii_uppercase(),
+    };
+    format!("{} {codec}", language(t)).trim_end().to_owned()
+}
+
+/// `Japanese FLAC 5.1 · English ASS · auto`. `None` when the file has no known audio or subtitle streams, or
 /// when `d` was made for a file with different ones.
 fn track_label(item: &MediaItem, d: &TrackDecision) -> Option<String> {
     if !decision_fits(item, d) {
@@ -336,15 +347,10 @@ fn track_label(item: &MediaItem, d: &TrackDecision) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(t) = stream(item, "Audio", d.audio_index) {
         let layout = channel_layout(t).map_or_else(String::new, |l| format!(" {l}"));
-        parts.push(format!("{}{layout}", language(t)));
+        parts.push(format!("{}{layout}", track_format(t)));
     }
     if let Some(t) = stream(item, "Subtitle", d.subtitle_index) {
-        let codec = match t.codec.to_ascii_lowercase().as_str() {
-            "subrip" => "SRT".into(),
-            "pgssub" | "hdmv_pgs_subtitle" => "PGS".into(),
-            other => other.to_ascii_uppercase(),
-        };
-        parts.push(format!("{} {codec}", language(t)).trim_end().to_string());
+        parts.push(track_format(t));
     } else if item.streams.iter().any(|t| t.stream_type == "Subtitle") {
         parts.push("subs off".into());
     }
@@ -390,7 +396,8 @@ fn track_brain(p: Paint, item: &MediaItem, saved: Option<&TrackDecision>) -> Opt
                 text(label)
                     .font(num(12.5, 550., 17.))
                     .color(p.text())
-                    .truncate(),
+                    .wrap()
+                    .max_lines(2),
             ),
     )
 }
@@ -620,7 +627,13 @@ pub fn view_collection(s: &App, p: Paint, kind: &str, name: &str, items: &[Media
 
     let mut heading = col().grow(1.).min_w(0.).gap(2.);
     if !role.is_empty() {
-        heading = heading.child(text(role).font(p.meta()).color(p.spec.accent).truncate());
+        heading = heading.child(
+            text(role)
+                .font(p.meta())
+                .color(p.spec.accent)
+                .wrap()
+                .max_lines(2),
+        );
     }
     heading = heading.child(
         text(name.to_string())
@@ -656,7 +669,12 @@ pub fn view_collection(s: &App, p: Paint, kind: &str, name: &str, items: &[Media
         .h_full()
         .child(header)
         .child(divider_keyed(&p, "coll-header-divider"))
-        .child(page_scroll("coll-scroll").w_full().px(PAGE_X).child(body))
+        .child(
+            page_scroll("coll-scroll")
+                .w_full()
+                .px(PAGE_X)
+                .child(col().w_full().py(8.).child(body)),
+        )
 }
 
 /// Rows of cards that fill the page. The column count is the one the arrow keys step by.
@@ -725,6 +743,19 @@ mod tests {
     }
 
     #[test]
+    fn descriptions_resolve_language_and_codec_aliases() {
+        for (lang, codec, label) in [
+            ("zho", "ac3", "Chinese Dolby Digital"),
+            ("kor", "eac3", "Korean Dolby Digital+"),
+            ("fra", "srt", "French SRT"),
+            ("fre", "subrip", "French SRT"),
+            ("eng", "ass", "English ASS"),
+        ] {
+            assert_eq!(track_format(&track(1, "Audio", lang, codec, "")), label);
+        }
+    }
+
+    #[test]
     fn track_labels_only_claim_a_named_layout() {
         let mut item = MediaItem {
             id: "ep".into(),
@@ -756,13 +787,13 @@ mod tests {
         let mut d = decide(&item);
         assert_eq!(
             track_label(&item, &d).as_deref(),
-            Some("JPN 5.1 · ENG ASS · auto")
+            Some("Japanese FLAC 5.1 · English ASS · auto")
         );
         d.source = "user_override".into();
         d.subtitle_index = Some(-1);
         assert_eq!(
             track_label(&item, &d).as_deref(),
-            Some("JPN 5.1 · subs off · your pick")
+            Some("Japanese FLAC 5.1 · subs off · your pick")
         );
         // The choice points at a stream this file doesn't have.
         d.audio_index = Some(9);
@@ -772,7 +803,7 @@ mod tests {
         let d = decide(&item);
         assert_eq!(
             track_label(&item, &d).as_deref(),
-            Some("JPN 6ch · ENG ASS · auto")
+            Some("Japanese FLAC 6ch · English ASS · auto")
         );
     }
 

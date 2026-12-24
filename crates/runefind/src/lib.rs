@@ -16,6 +16,8 @@ use runefin_core::JellyfinClient;
 use runefin_core::config::{Config, cache_dir, data_dir};
 use runefin_core::models::{AudioDeviceInfo, DaemonEvent, PlaybackSnapshot};
 
+type DefaultsSlot = Arc<AsyncMutex<Option<(std::time::Instant, runefin_core::PlaybackInfo)>>>;
+
 pub struct AppState {
     pub config: RwLock<Config>,
     pub db: Arc<Mutex<db::Db>>,
@@ -28,6 +30,7 @@ pub struct AppState {
     pub prewarm_lock: AsyncMutex<()>,
     pub sync_lock: AsyncMutex<()>,
     pub artwork_locks: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
+    server_defaults: Mutex<HashMap<String, DefaultsSlot>>,
     subtitle_http: reqwest::Client,
     subtitle_flights: Mutex<HashMap<String, Weak<subtitle::Flight>>>,
     pub playback: RwLock<PlaybackSnapshot>,
@@ -39,6 +42,12 @@ pub struct AppState {
 }
 
 impl AppState {
+    fn invalidate_defaults(&self, id: &str) {
+        if let Ok(mut cache) = self.server_defaults.lock() {
+            cache.remove(id);
+        }
+    }
+
     /// Keep this file open for the daemon's lifetime, including startup recovery.
     /// An alternate TCP port and runtime directory must not create a second writer.
     pub fn lock_data_dir() -> Result<std::fs::File> {
@@ -97,6 +106,7 @@ impl AppState {
             prewarm_lock: AsyncMutex::default(),
             sync_lock: AsyncMutex::default(),
             artwork_locks: Mutex::default(),
+            server_defaults: Mutex::default(),
             subtitle_flights: Mutex::default(),
             subtitle_http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())

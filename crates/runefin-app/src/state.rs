@@ -244,6 +244,7 @@ pub struct App {
     pub queue: Vec<QueueEntry>,
     pub downloads: Vec<DownloadJob>,
     pub syncplay_groups: Vec<SyncPlayGroup>,
+    pub syncplay_error: Option<String>,
     pub syncplay_new_room: TextEdit,
     pub room_other_users: TextEdit,
     pub room_max_mins: TextEdit,
@@ -272,6 +273,7 @@ pub struct App {
     pub scrub_preview_secs: Option<f64>,
     pub rewind_cue_banner: Option<(String, Instant)>,
     pub hud_visible: bool,
+    last_sub_pos: i32,
     pub hud_last_touch: Instant,
     pub last_progress_push: Instant,
     pub last_state_push: Instant,
@@ -357,6 +359,7 @@ impl App {
             queue: Vec::new(),
             downloads: Vec::new(),
             syncplay_groups: Vec::new(),
+            syncplay_error: None,
             syncplay_new_room: TextEdit::new("softmax movie night"),
             room_other_users: TextEdit::new("arav"),
             room_max_mins: TextEdit::new("135"),
@@ -384,6 +387,7 @@ impl App {
             scrub_preview_secs: None,
             rewind_cue_banner: None,
             hud_visible: true,
+            last_sub_pos: 100,
             hud_last_touch: Instant::now(),
             last_progress_push: Instant::now(),
             last_state_push: Instant::now(),
@@ -684,7 +688,7 @@ impl App {
                 if !loaded {
                     self.detail = None;
                 }
-                if !(loaded && restore) {
+                if !restore || !loaded {
                     self.detail_action_btn = 0;
                     self.detail_actions_focus = true;
                     self.select_next_episode();
@@ -1719,6 +1723,9 @@ impl App {
                                 self.restore_detail_cursor(&id);
                                 self.reveal_selection(Duration::from_millis(32));
                                 tx.wake_after(Duration::from_millis(32));
+                            } else {
+                                self.detail_actions_focus = true;
+                                self.detail_action_btn = 0;
                             }
                         }
                     } else if self.peek_item_id.as_deref() == Some(id) {
@@ -1801,6 +1808,7 @@ impl App {
                         });
 
                     if let Some(ref player) = self.player {
+                        self.last_sub_pos = 0;
                         player.send(PlayerCmd::Load(LoadRequest {
                             item_id: item.id.clone(),
                             url: stream_url,
@@ -1874,7 +1882,11 @@ impl App {
                         .unwrap_or_else(|| res.local_path.clone());
                     self.toast("clip exported", Some(body), tx);
                 }
-                DaemonResp::SyncPlayGroups(g) => self.syncplay_groups = g,
+                DaemonResp::SyncPlayGroups(g) => {
+                    self.syncplay_error = None;
+                    self.syncplay_groups = g;
+                }
+                DaemonResp::SyncPlayFailed(e) => self.syncplay_error = Some(e),
                 DaemonResp::RoomFilterResults(items) => {
                     for it in items.iter().take(16) {
                         let (id, kind, w) = crate::views::card_art_spec(it, false);
@@ -2031,7 +2043,34 @@ impl App {
             }
         }
 
+        // Queue the first position directly behind Load, before telemetry goes active.
+        if (self.playback.active || self.last_sub_pos == 0)
+            && let Some(player) = &self.player
+        {
+            let desired = self.subtitle_position();
+            if desired != self.last_sub_pos {
+                player.send(PlayerCmd::SetSubPos(desired));
+                self.last_sub_pos = desired;
+            }
+        }
         changed
+    }
+
+    fn subtitle_position(&self) -> i32 {
+        // Match view_fullscreen: stats alone can remain after the transport fades.
+        let transport = self.hud_visible
+            || self.playback.paused
+            || self.player_popover != PlayerPopover::None
+            || self.scrub_preview_secs.is_some();
+        if self.route != Route::Player || !transport {
+            100
+        } else if self.win_h < 620.0 {
+            78
+        } else if self.win_h < 820.0 {
+            84
+        } else {
+            88
+        }
     }
 
     /// Takes a refreshed Home while keeping the cursor on the same item where it survives.
@@ -2727,6 +2766,10 @@ mod tests {
         assert_eq!(app.detail_action_btn, 2);
 
         app.go_back();
+        assert!(
+            app.blur_pending,
+            "clear the previous page before restoring the card"
+        );
         assert!(app.collection_restore);
         app.poll(&mut tx);
         app.poll(&mut tx);
@@ -2813,6 +2856,42 @@ mod tests {
         let open = app.compute_lib_cols(false);
         app.sidebar.open = false;
         assert_eq!(app.compute_lib_cols(false), open);
+    }
+
+    #[test]
+    fn subtitles_follow_the_transport_and_window_height() {
+        let mut app = App::new();
+        assert_eq!(app.last_sub_pos, 100);
+        app.navigate(Route::Player);
+        app.playback.paused = false;
+        for (height, position) in [(520., 78), (620., 84), (820., 88)] {
+            app.win_h = height;
+            assert_eq!(app.subtitle_position(), position);
+        }
+        app.win_h = 520.;
+        app.stats_for_nerds = true;
+        assert_eq!(app.subtitle_position(), 78);
+        app.hud_visible = false;
+        assert_eq!(app.subtitle_position(), 100);
+        app.player_popover = PlayerPopover::Tracks;
+        assert_eq!(app.subtitle_position(), 78);
+        app.navigate(Route::Home);
+        assert_eq!(app.subtitle_position(), 100);
+    }
+
+    #[test]
+    fn syncplay_failure_is_distinct_from_an_empty_retry() {
+        let (mut app, _requests, responses) = connected();
+        let mut tx = Tx::default();
+        app.navigate(Route::SyncPlay);
+        responses
+            .send(DaemonResp::SyncPlayFailed("502 Bad Gateway".into()))
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.syncplay_error.as_deref(), Some("502 Bad Gateway"));
+        responses.send(DaemonResp::SyncPlayGroups(vec![])).unwrap();
+        app.poll(&mut tx);
+        assert!(app.syncplay_error.is_none() && app.syncplay_groups.is_empty());
     }
 
     #[test]

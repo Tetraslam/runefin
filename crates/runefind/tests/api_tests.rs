@@ -297,6 +297,22 @@ fn stored(state: &AppState, id: &str) -> MediaItem {
     state.db.lock().unwrap().get_item(id).unwrap().unwrap()
 }
 
+const MOVIE: &str = "abcdef0123456789abcdef0123456789";
+const EPISODE: &str = "11111111111111111111111111111111";
+
+fn add_media_ids(state: &AppState) {
+    let mut movie = stored(state, "mov1");
+    movie.id = MOVIE.into();
+    let mut episode = stored(state, "epeva1");
+    episode.id = EPISODE.into();
+    state
+        .db
+        .lock()
+        .unwrap()
+        .upsert_items_batch(&[movie, episode])
+        .unwrap();
+}
+
 async fn json_resp(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
@@ -428,6 +444,7 @@ async fn upstream_failures_never_reveal_credentials() {
     })))
     .await;
     let state = make_test_state();
+    add_media_ids(&state);
     upstream.attach(&state).await;
     let mut events = state.events.subscribe();
     let app = api::router(state.clone());
@@ -438,9 +455,9 @@ async fn upstream_failures_never_reveal_credentials() {
         "/admin/logs/x.log",
         "/sessions",
         "/syncplay",
-        "/proxy/stream/mov1",
+        &format!("/proxy/stream/{MOVIE}"),
         "/proxy/subtitle/mov1/3",
-        "/items/mov1/artwork/Primary",
+        &format!("/items/{MOVIE}/artwork/Primary"),
     ] {
         let resp = app.clone().oneshot(get_req(uri)).await.unwrap();
         assert!(!resp.status().is_success(), "{uri}");
@@ -623,10 +640,23 @@ async fn health_counts_attached_desktop_apps() {
 async fn malformed_media_ids_are_refused_before_jellyfin() {
     let upstream = Upstream::start(Router::new()).await;
     let state = make_test_state();
+    add_media_ids(&state);
     upstream.attach(&state).await;
     let app = api::router(state.clone());
     for id in [
-        "", "mov-1", "a_b", "a.b", "%20", "a%2Fb", "..%2Fx", "%C3%A9", "%FF",
+        "stage3missing",
+        "abcdef",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaag",
+        "abcdef0-12345-6789-abcd-ef0123456789",
+        "",
+        "mov-1",
+        "a_b",
+        "a.b",
+        "%20",
+        "a%2Fb",
+        "..%2Fx",
+        "%C3%A9",
+        "%FF",
     ] {
         for uri in [
             format!("/proxy/stream/{id}"),
@@ -635,19 +665,63 @@ async fn malformed_media_ids_are_refused_before_jellyfin() {
             for method in ["GET", "HEAD"] {
                 let req = Request::builder().method(method).uri(&uri);
                 let resp = app.clone().oneshot(req.body(Body::empty()).unwrap()).await;
-                let status = resp.unwrap().status();
-                assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}");
+                let resp = resp.unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+                if method == "GET" && id == "stage3missing" {
+                    let bytes = to_bytes(resp.into_body(), 1024).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&bytes).unwrap(),
+                        json!({"error":"invalid item id"})
+                    );
+                }
             }
         }
+    }
+    for uri in [
+        "/proxy/stream/00000000000000000000000000000000",
+        "/items/00000000000000000000000000000000/artwork/Primary",
+    ] {
+        assert_eq!(json_resp(&app, get_req(uri)).await.0, StatusCode::NOT_FOUND);
     }
     assert!(upstream.lines().is_empty());
 
     // Well-formed ids still go through.
-    for uri in ["/proxy/stream/mov1", "/items/mov1/artwork/Primary"] {
+    for uri in [
+        "/proxy/stream/ABCDEF01-2345-6789-ABCD-EF0123456789",
+        &format!("/items/{MOVIE}/artwork/Primary"),
+    ] {
         let status = app.clone().oneshot(get_req(uri)).await.unwrap().status();
         assert_ne!(status, StatusCode::BAD_REQUEST, "{uri}");
     }
-    assert!(!upstream.lines().is_empty());
+    assert!(upstream.paths().iter().any(|p| p.starts_with("/Videos/")));
+    assert!(upstream.paths().iter().any(|p| p.starts_with("/Items/")));
+}
+
+#[tokio::test]
+async fn cold_catalog_maps_upstream_item_errors_to_not_found() {
+    for status in [
+        StatusCode::BAD_REQUEST,
+        StatusCode::NOT_FOUND,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        let upstream =
+            Upstream::start(Router::new().route("/{*path}", get(move || async move { status })))
+                .await;
+        let state = make_test_state();
+        *state.db.lock().unwrap() = db::Db::open_in_memory().unwrap();
+        upstream.attach(&state).await;
+        let app = api::router(state.clone());
+        for uri in [
+            format!("/proxy/stream/{MOVIE}"),
+            format!("/items/{MOVIE}/artwork/Primary"),
+        ] {
+            assert_eq!(
+                json_resp(&app, get_req(&uri)).await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        assert!(upstream.lines().len() >= 2);
+    }
 }
 
 /// Lovely Runner E1 as synced: French dub and Korean original both flagged default, resumed with
@@ -925,8 +999,16 @@ async fn artwork_falls_back_only_when_an_image_is_missing() {
         Router::new()
             .route("/Items/ser-eva/Images/Primary", get(|| async { "poster" }))
             .route(
-                "/Items/mov1/Images/Backdrop",
-                get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+                "/Items/{id}/Images/Backdrop",
+                get(
+                    |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                        if id == MOVIE || id == "mov1" {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        } else {
+                            StatusCode::NOT_FOUND
+                        }
+                    },
+                ),
             ),
     )
     .await;
@@ -981,13 +1063,20 @@ async fn artwork_falls_back_only_when_an_image_is_missing() {
         assert!(err.is::<ArtworkMissing>());
         assert_eq!(upstream.paths().len(), 10);
     }
+    add_media_ids(&state);
     let app = api::router(state.clone());
     for (path, status) in [
-        ("/items/epeva1/artwork/Logo", StatusCode::NOT_FOUND),
-        ("/items/mov1/artwork/Backdrop", StatusCode::BAD_GATEWAY),
+        (
+            format!("/items/{EPISODE}/artwork/Logo"),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/items/{MOVIE}/artwork/Backdrop"),
+            StatusCode::BAD_GATEWAY,
+        ),
     ] {
         assert_eq!(
-            app.clone().oneshot(get_req(path)).await.unwrap().status(),
+            app.clone().oneshot(get_req(&path)).await.unwrap().status(),
             status
         );
     }

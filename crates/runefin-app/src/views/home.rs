@@ -33,12 +33,13 @@ const SHELF_FOOT: f32 = 12.0;
 const SHELL_H: f32 = 49.0;
 /// Inset under a narrow window's navigation rail.
 const RAIL_INSET: f32 = 8.0;
+const REGISTER_CLEARANCE: f32 = 6.;
 /// `catalog_register` with every fact on one line, and what each further line adds.
-const REGISTER_H: f32 = 58.0;
+const REGISTER_H: f32 = 58.0 + REGISTER_CLEARANCE;
 const REGISTER_LINE: f32 = 44.0;
 /// First-shelf artwork kept above the footer.
 const SHELF_ART: f32 = 110.0;
-const HERO_MIN: f32 = 260.0;
+const HERO_MIN: f32 = 232.0;
 const HERO_MAX: f32 = 520.0;
 /// Where the hero stops taking every spare pixel, so the shelves below it come up too.
 const HERO_KNEE: f32 = 380.0;
@@ -258,7 +259,7 @@ pub(super) fn synopsis(raw: &str, limit: usize) -> String {
     while let Some((at, c)) = chars.next() {
         used += if wide(c) { 2 } else { 1 };
         if used > limit {
-            let cut = if sentence * 3 >= copy[..at].len() {
+            let cut = if sentence > 0 {
                 return copy[..sentence].to_string();
             } else if word > 0 {
                 word
@@ -278,7 +279,13 @@ pub(super) fn synopsis(raw: &str, limit: usize) -> String {
         }
         // A short word before a full stop may be "Dr." or an initial.
         let stop = match c {
-            '.' => at - last_word >= 4,
+            '.' => {
+                at - last_word > 1
+                    && !matches!(
+                        &copy[last_word..at],
+                        "Dr" | "Mr" | "Ms" | "Mrs" | "St" | "Prof"
+                    )
+            }
             '!' | '?' => true,
             '。' | '！' | '？' => true,
             _ => false,
@@ -372,22 +379,30 @@ fn hero_progress(p: Paint, progress: &Progress) -> Option<El> {
     let mut block = col().w_full().gap(8.0);
     if underway {
         const TRACK: f32 = 320.0;
+        // Darker amber on paper keeps the played edge distinct from the ink track.
+        let played = if p.dark() {
+            p.spec.accent
+        } else {
+            Color::srgb(0x904215)
+        };
         block = block.child(
-            el().w(TRACK)
+            el().key("hero-track")
+                .w(TRACK)
                 .h(3.0)
                 .radius(1.5)
-                .fill(p.spec.ink.alpha(0.22))
+                .fill(p.spec.ink.alpha(0.40))
                 .child(
                     el().w(TRACK * progress.fraction())
                         .h(3.0)
                         .radius(1.5)
-                        .fill(p.spec.accent),
+                        .fill(played),
                 ),
         );
     }
     Some(
         block.child(
             text(parts.join(" · "))
+                .key("hero-time")
                 .font(num(13.0, 520.0, 17.0))
                 .color(p.text().alpha(0.84))
                 .truncate(),
@@ -441,7 +456,12 @@ fn hero_band(s: &App, p: Paint, item: &MediaItem, fresh: String) -> El {
     let heading = clean_display_title(heading);
     let meter = hero_progress(p, &progress);
     // Everything but the title and synopsis: padding, freshness, eyebrow, meter, buttons, gaps.
-    let fixed = 18.0 + 24.0 + 17.0 + 28.0 + 48.0 + 26.0 + 50.0;
+    let (top, bottom, gap) = if height < 260. {
+        (12., 16., 7.)
+    } else {
+        (18., 26., 10.)
+    };
+    let fixed = top + 24.0 + 17.0 + 28.0 + 48.0 + bottom + 5. * gap;
     let title_lines = if height >= fixed + 2.0 * title_line {
         2
     } else {
@@ -455,15 +475,16 @@ fn hero_band(s: &App, p: Paint, item: &MediaItem, fresh: String) -> El {
     // Two lines of synopsis, its gap, and a strip of clear picture above the copy.
     let synopsis_fits = height >= fixed + title_h + 42.0 + 10.0 + 24.0;
     let mut overlay = col()
+        .key("hero-copy")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .px(GUTTER)
-        .pt(18.0)
-        .pb(26.0)
-        .gap(10.0)
+        .pt(top)
+        .pb(bottom)
+        .gap(gap)
         .child(
-            row().w_full().child(spacer()).child(
+            row().key("hero-freshness").w_full().child(spacer()).child(
                 row()
                     .h(24.0)
                     .px(9.0)
@@ -473,15 +494,17 @@ fn hero_band(s: &App, p: Paint, item: &MediaItem, fresh: String) -> El {
                     .child(fresh_text(fresh, Color::srgb(0xf4f0e8))),
             ),
         )
-        .child(spacer())
+        .child(spacer().key("hero-spacer"))
         .child(
             text(line.join(" · "))
+                .key("hero-eyebrow")
                 .font(num(13.0, 600.0, 17.0))
                 .color(p.spec.accent)
                 .truncate(),
         )
         .child(
             text(heading)
+                .key("hero-heading")
                 .font(title)
                 .color(p.text())
                 .wrap()
@@ -492,6 +515,7 @@ fn hero_band(s: &App, p: Paint, item: &MediaItem, fresh: String) -> El {
     if let Some(overview) = overview.filter(|_| synopsis_fits) {
         overlay = overlay.child(
             text(synopsis(overview, 125))
+                .key("hero-synopsis")
                 .font(sans(14.0, 430.0, 21.0))
                 .color(p.text().alpha(0.84))
                 .max_w(480.0)
@@ -500,8 +524,8 @@ fn hero_band(s: &App, p: Paint, item: &MediaItem, fresh: String) -> El {
         );
     }
     overlay = overlay
-        .children(meter)
-        .child(hero_actions(s, p, item, progress.resumable));
+        .children(meter.map(|m| m.key("hero-progress")))
+        .child(hero_actions(s, p, item, progress.resumable).key("hero-actions"));
 
     let mut band = col().w_full().child(
         backdrop(s, p, item, height, false)
@@ -511,8 +535,10 @@ fn hero_band(s: &App, p: Paint, item: &MediaItem, fresh: String) -> El {
     if !fields.is_empty() {
         band = band.child(
             col()
+                .key("hero-register")
                 .w_full()
                 .px(GUTTER)
+                .pb(REGISTER_CLEARANCE)
                 .child(catalog_register(p, &fields)),
         );
     }
@@ -895,6 +921,8 @@ mod tests {
 
     #[test]
     fn rendered_hero_leaves_the_first_shelf_recognizable() {
+        let compact = stocked((760., 520.));
+        assert!(exposed(&compact, "continue-watching-plate-a") >= 72.);
         for w in [760., 1024., 1440.] {
             let mut last = 0.;
             for h in [600., 639., 640., 700., 760.] {
@@ -922,6 +950,10 @@ mod tests {
     #[test]
     fn synopsis_ends_on_a_sentence_or_a_word() {
         assert_eq!(synopsis("Short  one.", 40), "Short one.");
+        assert_eq!(
+            synopsis("He ran. The second sentence goes on and on.", 30),
+            "He ran."
+        );
         assert_eq!(
             synopsis("One whole sentence. Then another that runs on", 30),
             "One whole sentence."

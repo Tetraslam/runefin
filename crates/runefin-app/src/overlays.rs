@@ -963,7 +963,7 @@ fn shortcuts_panel(s: &App, p: Paint) -> El {
         .h(room.min(lines) as f32 * LINE)
         .scroll(ScrollSpec::default())
         .scroll_snap_type(ScrollSnapType::y_mandatory())
-        .scroll_fade(ScrollFade::strength(16.).linear())
+        .scroll_fade(ScrollFade::strength(if s.win_h < 620. { 3. } else { 16. }).linear())
         .on_scroll_tail_gap_if(1., |_: &mut App, more| MORE_BELOW.replace(more) != more)
         .focusable(true)
         .label("Shortcut list")

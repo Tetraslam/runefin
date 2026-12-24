@@ -9,14 +9,24 @@ use crate::client::DaemonReq;
 use crate::state::{AdminTab, App, Dialog, Route};
 use crate::theme::{RunefinTheme, clean_display_title};
 
-/// Rune UI's footer calls every match a command, even when listing films.
-/// Keep its ranked count and change only the label in this app's palette.
-pub fn label_results(layer: &mut [El], p: Paint) {
+/// Fit the list, not just its enclosing clip, so Rune can reveal every selected row.
+pub fn fit_palette(layer: &mut [El], p: Paint) {
     let mut nodes = layer;
     for key in ["palette-layer", "palette", "palette-foot", "count"] {
         let Some(node) = nodes.iter_mut().find(|el| el.key_ref() == Some(key)) else {
             return;
         };
+        if key == "palette" {
+            // Only the scroll viewport yields space to the fixed header and footer.
+            if let Some(list) = node
+                .children
+                .iter_mut()
+                .find(|e| e.key_ref() == Some("palette-scroll"))
+            {
+                *list = std::mem::replace(list, rune::el()).shrink().min_h(0.0);
+            }
+        }
+        // Keep Rune UI's ranked count, but include film results in the label.
         if key == "count" {
             if let Some(spec) = &node.text
                 && let Some((count, _)) = spec.content.split_once(' ')

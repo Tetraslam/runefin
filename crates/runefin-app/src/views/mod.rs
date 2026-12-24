@@ -98,7 +98,7 @@ fn cover_art(img: &Image, youtube: bool, vertical: Align) -> El {
             if youtube { Align::Center } else { vertical },
         );
     let picture = if youtube && img.size().is_some_and(has_baked_bars) {
-        picture.scale(1.015)
+        picture.scale(1.04)
     } else {
         picture
     };
@@ -140,6 +140,7 @@ fn backdrop(s: &App, p: Paint, item: &MediaItem, height: f32, peek: bool) -> El 
             let band_w = sheet_width(s, p);
             if !peek {
                 el().pin(None, Some(0.), Some(0.), Some(0.))
+                    .key("hero-picture")
                     .w(if detail {
                         band_w * 0.5
                     } else {
@@ -147,7 +148,11 @@ fn backdrop(s: &App, p: Paint, item: &MediaItem, height: f32, peek: bool) -> El 
                     })
                     .mask_linear(
                         std::f32::consts::FRAC_PI_2,
-                        [(0., 0.), (0.18, 0.25), (0.40, 1.), (1., 1.)],
+                        if detail {
+                            [(0., 0.), (0.32, 0.08), (0.62, 1.), (1., 1.)]
+                        } else {
+                            [(0., 0.), (0.18, 0.25), (0.40, 1.), (1., 1.)]
+                        },
                     )
                     .child(picture)
             } else {
@@ -201,8 +206,8 @@ fn backdrop(s: &App, p: Paint, item: &MediaItem, height: f32, peek: bool) -> El 
         });
     band.child(request)
         .child(glow)
-        .child(hero_vignette_vertical_for(p.dark()))
-        .child(hero_vignette_left_for(p.dark()))
+        .child(hero_vignette_vertical_for(p.dark()).key("hero-bottom-scrim"))
+        .child(hero_vignette_left_for(p.dark()).key("hero-left-scrim"))
 }
 
 // The glass helper has ivory lettering. Use a dark glass backing over paper themes.
@@ -370,6 +375,11 @@ fn art_chip(label: String) -> El {
         )
 }
 
+/// Opaque so even a white frame can't wash out the amber progress edge.
+fn progress_track(p: Paint) -> Color {
+    Color::srgb(if p.dark() { 0x62605d } else { 0xa3a09b })
+}
+
 fn still(
     s: &App,
     p: Paint,
@@ -408,7 +418,7 @@ fn still(
             el().absolute(0., h - PROGRESS_H)
                 .w(w)
                 .h(PROGRESS_H)
-                .fill(Color::BLACK.alpha(0.65))
+                .fill(progress_track(p))
                 .child(
                     el().w((w * progress).max(PROGRESS_H))
                         .h(PROGRESS_H)
@@ -630,8 +640,13 @@ fn card_at_width(
         .gap(8.)
         .cursor(Cursor::Pointer)
         .focusable(true)
+        .radius(PLATE_RADIUS)
+        .focus_ring(2., 2., p.spec.accent)
         .label(spoken)
         .hover_group_pointer();
+    if matches!(key_prefix, "person" | "studio") {
+        card = card.focus_ring_always();
+    }
     if !is_container(item) {
         let prewarm_id = item.id.clone();
         card = card
@@ -821,10 +836,10 @@ fn billing(item: &MediaItem) -> Vec<(&str, Vec<&'static str>)> {
     people
 }
 
-/// `Director, Actor, Writer`, or nothing when the group's own label already says it.
+/// Only the extra jobs: the group label already names the first.
 fn combined_roles(roles: &[&str]) -> Option<String> {
     (roles.len() > 1).then(|| {
-        roles
+        roles[1..]
             .iter()
             .map(|role| sentence_case(if *role == "cast" { "actor" } else { role }))
             .collect::<Vec<_>>()
@@ -843,7 +858,8 @@ fn credits(p: Paint, item: &MediaItem, compact: bool) -> Option<El> {
         let spoken = also.clone().unwrap_or_else(|| role.to_owned());
         let mut chip = row()
             .key(format!("credit-{role}-{name}"))
-            .h(26.)
+            .min_h(26.)
+            .py(5.)
             .max_w_full()
             .px(8.)
             .gap(4.)
@@ -868,7 +884,8 @@ fn credits(p: Paint, item: &MediaItem, compact: bool) -> Option<El> {
                 text(format!("· {also}"))
                     .font(sans(11.5, 450., 16.))
                     .color(p.muted())
-                    .truncate()
+                    .wrap()
+                    .max_lines(2)
                     .shrink_by(40.)
                     .min_w(0.),
             );
@@ -973,7 +990,7 @@ mod tests {
         assert_eq!(names, ["Stephen Chow", "Yuen Wah"]);
         assert_eq!(
             combined_roles(&people[0].1).as_deref(),
-            Some("Director, Actor, Writer")
+            Some("Actor, Writer")
         );
         assert_eq!(combined_roles(&people[1].1), None);
     }

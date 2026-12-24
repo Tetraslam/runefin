@@ -132,7 +132,12 @@ pub fn view_fullscreen(s: &App, p: Paint) -> El {
 
     // Fleeting line-rewind (`a`) subtitle cue confirmation banner.
     if let Some((cue, _)) = &s.rewind_cue_banner {
-        let bottom = overlay_bottom + if segment.is_some() { 54.0 } else { 0.0 };
+        let clearance = if hud_shown {
+            overlay_bottom.max(112.)
+        } else {
+            overlay_bottom
+        };
+        let bottom = clearance + if segment.is_some() { 54.0 } else { 0.0 };
         root = root.child(rewind_cue_pill(cue, bottom, cue_right, s.win_w, p));
     }
 
@@ -265,36 +270,56 @@ fn build_top_hud(s: &App, p: Paint) -> El {
         p,
     );
 
-    let mut title_col = col().grow(1.0).min_w(0.0).gap(2.0).child(
-        text(display_title)
-            .font(serif(19.0, 600.0, 23.0))
-            .color(ivory())
-            .truncate(),
-    );
-    if !subtitle_line.is_empty() {
-        title_col = title_col.child(
-            text(subtitle_line)
-                .font(num(12.0, 450.0, 16.0))
-                .color(muted())
+    let title_col = col()
+        .key("hud-title")
+        .max_w_full()
+        .px(10.)
+        .py(5.)
+        .radius(9.)
+        .fill(Color::BLACK.alpha(0.52))
+        .gap(2.0)
+        .child(
+            text(display_title)
+                .font(serif(19.0, 600.0, 23.0))
+                .color(ivory())
                 .truncate(),
         );
-    }
+    let title_col = if subtitle_line.is_empty() {
+        title_col
+    } else {
+        title_col.child(
+            text(subtitle_line)
+                .font(num(12.0, 450.0, 16.0))
+                .color(ivory())
+                .truncate(),
+        )
+    };
 
+    let mut title_col = row().grow(1.).min_w(0.).child(title_col);
     if covered {
         // The sheet reaches about this far left of the pills.
         title_col = title_col.pr(200.0);
     }
 
+    let ink = Color::srgb(0x070709);
     hud_top_gradient()
+        .linear_gradient(
+            PI,
+            [
+                (0., ink.alpha(0.90)),
+                (0.55, ink.alpha(0.58)),
+                (1., ink.alpha(0.)),
+            ],
+        )
         .key("hud-top")
         .pin(Some(0.0), Some(0.0), Some(0.0), None)
-        .pb(36.0)
+        .h(112.)
         .on_press(|app: &mut App| app.touch_hud())
         .child(
             row()
                 .w_full()
                 .px(28.0)
-                .pt(20.0)
+                .pt(15.0)
                 .gap(16.0)
                 .center_y()
                 .child(
@@ -1116,7 +1141,7 @@ const POPOVER_BOTTOM: f32 = 126.0;
 const POPOVER_HEADER_H: f32 = 44.0;
 const POPOVER_FOOTER_H: f32 = 50.0;
 /// Foot of the telemetry and Stop pills, with a little air.
-const TOP_HUD_BOTTOM: f32 = 64.0;
+const TOP_HUD_BOTTOM: f32 = 68.0;
 
 /// Tallest a sheet may be: 380 pt or the room above the HUD.
 fn popover_max_h(s: &App) -> f32 {
@@ -2764,6 +2789,26 @@ mod tests {
             "{key}: {x} {y} {w} {h}"
         );
         [x, y, w, h]
+    }
+
+    #[test]
+    fn compact_hud_keeps_title_and_rewind_clear_of_controls() {
+        let mut rt = cinema();
+        rt.update(|s, _| {
+            s.playback.title = "Episode 1".into();
+            s.playback.subtitle_line = "Nichijou: My Ordinary Life · S01E01 · Chapitre 1".into();
+            s.rewind_cue_banner = Some((
+                "What are you talking about?".into(),
+                std::time::Instant::now(),
+            ));
+        });
+        rt.frame(1. / 60.);
+        assert_eq!(bounds(&rt, "hud-top")[3], 112.);
+        let [x, _, w, h] = bounds(&rt, "hud-title");
+        assert!(h >= 41. && x + w < bounds(&rt, "hud-telemetry")[0]);
+        let [_, y, _, h] = bounds(&rt, "rewind-cue-banner");
+        assert!(y + h <= rt.state.win_h - 112.);
+        assert!(y + h < bounds(&rt, "scrub-track")[1]);
     }
 
     #[test]

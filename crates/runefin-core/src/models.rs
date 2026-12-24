@@ -171,6 +171,9 @@ impl MediaItem {
     }
 
     pub fn episode_code(&self) -> Option<String> {
+        if let Some((s, e)) = crate::episodes::display_season_episode(self) {
+            return Some(format!("S{s:02}E{e:02}"));
+        }
         match (self.season_number, self.episode_number) {
             (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
             (None, Some(e)) => Some(format!("E{e:02}")),

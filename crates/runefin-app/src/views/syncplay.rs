@@ -183,6 +183,34 @@ fn joined_room(s: &App) -> Option<&str> {
 
 fn rooms_card(s: &App, p: Paint) -> El {
     let title = |copy: String| text(copy).font(sans(15., 600., 20.)).color(p.text());
+    if let Some(ref err) = s.syncplay_error {
+        return floating_sheet(p).key("sp-rooms").w_full().child(
+            row()
+                .w_full()
+                .px(16.)
+                .py(8.)
+                .gap(12.)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .child(title("Could not load SyncPlay rooms".into()).color(p.accent()))
+                        .child(
+                            text(err.clone())
+                                .font(p.description())
+                                .color(p.muted())
+                                .wrap()
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    primary_cta("sp-retry", "Retry", None, p)
+                        .h(34.)
+                        .on_press(|app: &mut App| app.send(DaemonReq::FetchSyncPlay)),
+                ),
+        );
+    }
     let name = rune::el().grow(1.).min_w(0.).child(
         TextField::new("sp-room-name", &s.syncplay_new_room, |app: &mut App| {
             &mut app.syncplay_new_room
@@ -423,6 +451,20 @@ pub fn view(s: &App, p: Paint) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_room_fetch_replaces_empty_state_until_recovery() {
+        let mut app = App::new();
+        app.route = crate::state::Route::SyncPlay;
+        app.syncplay_error = Some("HTTP 502".into());
+        let mut rt = rune::Runtime::new(app, crate::view, (760., 520.), rune::Env::new(true, 1.));
+        rt.frame(1. / 60.);
+        assert!(rt.find("sp-retry").is_some());
+        rt.update(|app, _| app.syncplay_error = None);
+        rt.frame(1. / 60.);
+        assert!(rt.find("sp-retry").is_none());
+        assert!(rt.find("sp-create").is_some());
+    }
 
     #[test]
     fn unjoined_bar_keeps_find_movies_above_the_fold() {

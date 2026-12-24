@@ -62,6 +62,7 @@ pub enum PlayerCmd {
     /// Live mpv subtitle ID. None clears only the second slot.
     SetSecondarySubTrack(Option<i32>),
     SetSubDelay(f64),
+    SetSubPos(i32),
     SetSpeed(f64),
     SetVolume(f64),
     ToggleMute,
@@ -538,6 +539,9 @@ fn run_engine(
                     playback.select(mpv, &state, "secondary-sid", id)
                 }
                 PlayerCmd::SetSubDelay(secs) => playback.delay(mpv, secs),
+                PlayerCmd::SetSubPos(pos) => {
+                    let _ = mpv_set_prop(mpv, "sub-pos", &pos.clamp(50, 100).to_string());
+                }
                 PlayerCmd::SetSpeed(sp) => {
                     let _ = mpv_set_prop(mpv, "speed", &format!("{:.2}", sp.clamp(0.25, 4.0)));
                 }

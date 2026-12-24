@@ -669,7 +669,7 @@ fn count_trailing(n: usize, p: Paint) -> Option<El> {
     (n > 0 && !p.layout.compact_nav).then(|| {
         text(n.to_string())
             .font(p.tabular(p.meta()))
-            .color(p.faint())
+            .color(p.muted())
     })
 }
 
@@ -698,25 +698,12 @@ fn nav_items(s: &App, p: Paint, win_w: f32) -> Vec<El> {
                 &icons::FOLDER
             };
             let trailing = if lib.is_youtube {
-                if let Some(loaded) = s.library_items.get(&lib.id) {
-                    if !loaded.is_empty() {
-                        Some(
-                            text(format!("{} vid", loaded.len()))
-                                .font(theme::num(11.0, 500.0, 14.0))
-                                .color(p.muted()),
-                        )
-                    } else {
-                        None
-                    }
-                } else if lib.item_count > 0 {
-                    Some(
-                        text(format!("{} ch", lib.item_count))
-                            .font(theme::num(11.0, 500.0, 14.0))
-                            .color(p.muted()),
-                    )
-                } else {
-                    None
-                }
+                // The loaded list can be filtered; the sidebar always counts channels.
+                (!p.layout.compact_nav && lib.item_count > 0).then(|| {
+                    text(format!("{} ch", lib.item_count))
+                        .font(theme::num(11.0, 500.0, 14.0))
+                        .color(p.muted())
+                })
             } else {
                 count_trailing(lib.item_count.max(0) as usize, p)
             };
@@ -748,13 +735,15 @@ fn nav_items(s: &App, p: Paint, win_w: f32) -> Vec<El> {
             .on_press(|app: &mut App| app.navigate(Route::Downloads))
             .build(p),
     );
-    items.push(
-        NavItem::new("nav-syncplay", &icons::GLOBE, "SyncPlay")
-            .selected(s.route == Route::SyncPlay)
-            .shell(shell)
-            .on_press(|app: &mut App| app.navigate(Route::SyncPlay))
-            .build(p),
-    );
+    if !p.layout.compact_nav {
+        items.push(
+            NavItem::new("nav-syncplay", &icons::GLOBE, "SyncPlay")
+                .selected(s.route == Route::SyncPlay)
+                .shell(shell)
+                .on_press(|app: &mut App| app.navigate(Route::SyncPlay))
+                .build(p),
+        );
+    }
 
     if s.playback.active {
         items.push(
@@ -779,8 +768,7 @@ fn nav_items(s: &App, p: Paint, win_w: f32) -> Vec<El> {
     items
 }
 
-/// The narrow window's one row of navigation: places scroll sideways, while Admin, Commands and
-/// Settings stay put at its end.
+/// The compact rail pins SyncPlay and utilities outside the scrolling library strip.
 fn compact_rail(s: &App, p: Paint, win_w: f32, places: Vec<El>, admin: El) -> El {
     let h = p.m.row_h_compact;
     row()
@@ -804,6 +792,16 @@ fn compact_rail(s: &App, p: Paint, win_w: f32, places: Vec<El>, admin: El) -> El
                 .scroll_edge_fade(24.0)
                 .scroll_margin(24.0)
                 .children(places),
+        )
+        .child(
+            compact_tool(
+                "nav-syncplay",
+                "SyncPlay",
+                &icons::GLOBE,
+                s.route == Route::SyncPlay,
+                p,
+            )
+            .on_press(|app: &mut App| app.navigate(Route::SyncPlay)),
         )
         .child(admin)
         .child(
@@ -1002,7 +1000,12 @@ fn footer_actions(s: &App) -> Vec<(&'static str, &'static str)> {
             hints.extend([("Esc", "back"), ("G", "go to")]);
         }
         Route::Queue | Route::Downloads => {
-            hints.extend([("Enter", "play"), ("Esc", "back"), ("G", "go to")]);
+            if (s.route == Route::Queue && !s.queue.is_empty())
+                || (s.route == Route::Downloads && !s.downloads.is_empty())
+            {
+                hints.push(("Enter", "play"));
+            }
+            hints.extend([("Esc", "back"), ("G", "go to")]);
         }
         route => {
             let enter = if *route == Route::Home {
@@ -1209,7 +1212,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         )
         .placeholder("Search movies, shows, directors, Seerr, or run any command…")
         .mount(p, &mut layer);
-        commands::label_results(&mut layer, p);
+        commands::fit_palette(&mut layer, p);
     }
 
     if !s.toasts.is_empty() {
@@ -1671,6 +1674,15 @@ mod key_tests {
     }
 
     #[test]
+    fn empty_lists_do_not_advertise_play() {
+        let mut app = Rig::new().app;
+        for route in [Route::Queue, Route::Downloads] {
+            app.navigate(route);
+            assert!(!footer_actions(&app).contains(&("Enter", "play")));
+        }
+    }
+
+    #[test]
     fn footer_offers_peek_only_where_it_fits() {
         let mut rig = Rig::in_library(4);
         let offered = |app: &App| footer_actions(app).iter().any(|h| h.0 == "V");
@@ -2042,10 +2054,14 @@ mod key_tests {
     #[test]
     fn rendered_minimum_window_keeps_admin_commands_and_settings_in_reach() {
         for size in [(760.0, 520.0), (839.0, 600.0)] {
-            let mut rt = window_at(Rig::new().app, size);
+            let mut app = Rig::new().app;
+            let mut youtube = library("yt", "YouTube", "videos");
+            youtube.is_youtube = true;
+            app.home.as_mut().unwrap().libraries.push(youtube);
+            let mut rt = window_at(app, size);
             let [px, _, pw, _] = rect(&rt, "nav-places");
             let mut left = px + pw;
-            for key in ["nav-admin", "nav-cmd", "nav-settings"] {
+            for key in ["nav-syncplay", "nav-admin", "nav-cmd", "nav-settings"] {
                 let [x, y, w, h] = rect(&rt, key);
                 assert!(x >= left && w > 0.0, "{key} overlaps at {size:?}");
                 assert!(x + w <= size.0 && y >= 0.0 && y + h < 60.0, "{key} cut off");
@@ -2120,6 +2136,49 @@ mod key_tests {
         assert_eq!(rt.state.lib_selected, 1, "keys work with a filter applied");
         tap(&mut rt, Key::Escape);
         assert!(!rt.state.search_bar.is_active());
+    }
+
+    #[test]
+    fn rendered_compact_palette_wrap_keeps_shortcuts_and_footer_visible() {
+        let mut rt = window_at(Rig::new().app, (760.0, 520.0));
+        rt.key(cmd_key('k'));
+        settle(&mut rt);
+        tap(&mut rt, Key::Up);
+        let items = commands::items(&rt.state);
+        let hits = rt.state.palette.hits(&items);
+        let selected = rt.state.palette.selected(hits.len()).unwrap();
+        assert_eq!(items[hits[selected].item].id, "act:shortcuts");
+        let [_, top, _, height] = rect(&rt, "palette-scroll");
+        let [_, y, _, h] = rect(&rt, "palette-row-act:shortcuts");
+        let [_, foot, _, fh] = rect(&rt, "palette-foot");
+        assert_eq!(h, rune_ui::palette::ROW_H);
+        assert_eq!(fh, 38.0);
+        assert!(
+            top >= 0.0 && y >= top && y + h <= top + height,
+            "{top} {height} {y} {h}"
+        );
+        assert!(foot >= top + height && foot + fh <= 496.0, "{foot} {fh}");
+    }
+
+    #[test]
+    fn rendered_palette_series_reentry_starts_on_resume() {
+        let mut rig = Rig::on_series();
+        rig.keys("jj");
+        assert!(!rig.app.detail_actions_focus);
+        rig.app.navigate(Route::Home);
+        rig.app.search_local = vec![item("show", "Frieren", "Series")];
+        let mut rt = window(rig.app);
+        rt.key(cmd_key('k'));
+        settle(&mut rt);
+        rt.key(key(Key::Text("frieren".into())));
+        tap(&mut rt, Key::Enter);
+        assert_eq!(rt.state.route, Route::Detail("show".into()));
+        assert!(rt.state.detail_actions_focus);
+        assert_eq!(rt.state.detail_action_btn, 0);
+        assert_eq!(rt.state.detail_ep_selected, 1);
+        let [x, y, w, h] = rect(&rt, "det-play");
+        let [left, top, width, height] = rect(&rt, "det-action-focus");
+        assert!(left <= x && top <= y && left + width >= x + w && top + height >= y + h);
     }
 
     #[test]

@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use rune::{Cursor, El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
+use rune::{
+    Cursor, El, ScrollSnapAlign, ScrollSnapType, ScrollSpec, TextEdit, Tx, col, el, row, spacer,
+    text,
+};
 use rune_ui::{
     Button, ButtonSize, ButtonTone, Callout, ConfirmButton, ConfirmState, EmptyState, FactRow,
     Paint, SettingsCard, SettingsRow, StatusPill, SurfaceLevel, TabBar, TabItem, TextField, Tone,
@@ -1210,11 +1213,11 @@ fn log_kind(name: &str) -> (u8, &'static str) {
     if name.starts_with("log_") {
         (4, "Server")
     } else if name.starts_with("FFmpeg.Transcode") {
-        (3, "FFmpeg transcode")
+        (3, "FFmpeg Transcode")
     } else if name.starts_with("FFmpeg.Remux") {
-        (2, "FFmpeg remux")
+        (2, "FFmpeg Remux")
     } else if name.starts_with("FFmpeg.DirectStream") {
-        (1, "FFmpeg direct stream")
+        (1, "DirectStream")
     } else {
         (0, "Other")
     }
@@ -1231,18 +1234,20 @@ fn newest_logs(logs: &[ServerLogFile]) -> Vec<&ServerLogFile> {
     logs
 }
 
-/// Local date and time of the last write.
-fn log_when(log: &ServerLogFile) -> (String, String) {
-    chrono::DateTime::parse_from_rfc3339(&log.date_modified).map_or_else(
-        |_| ("no date".to_owned(), String::new()),
-        |t| {
-            let t = t.with_timezone(&chrono::Local);
-            (
-                t.format("%b %-d, %Y").to_string(),
-                t.format("%H:%M").to_string(),
-            )
-        },
-    )
+/// The filename's wall clock has no offset. Use Jellyfin's timestamp for UTC.
+fn log_label(log: &ServerLogFile) -> String {
+    let (_, kind) = log_kind(&log.name);
+    let name = if kind == "Other" { &log.name } else { kind };
+    let Ok(at) = chrono::DateTime::parse_from_rfc3339(&log.date_modified)
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(&log.date_created))
+    else {
+        return log.name.clone();
+    };
+    let when = at
+        .with_timezone(&chrono::Utc)
+        .format("%Y-%m-%d %H:%M:%S UTC")
+        .to_string();
+    format!("{name} · {when}")
 }
 
 fn log_size(bytes: u64) -> String {
@@ -1258,9 +1263,10 @@ fn count_label(tag: &str, count: Option<usize>) -> String {
     count.map_or_else(|| format!("{tag} —"), |n| format!("{tag} {n}"))
 }
 
+const LOG_ROW_H: f32 = 23.;
+
 fn log_row(log: &ServerLogFile, selected: bool, p: Paint) -> El {
-    let (_, kind) = log_kind(&log.name);
-    let (date, time) = log_when(log);
+    let label = log_label(log);
     let size = log_size(log.size);
     let name = log.name.clone();
     let cell = |copy: String| {
@@ -1272,12 +1278,14 @@ fn log_row(log: &ServerLogFile, selected: bool, p: Paint) -> El {
     let mut line = row()
         .key(format!("log-file-{}", log.name))
         .w_full()
-        .h(26.)
+        .h(LOG_ROW_H)
+        .min_h(LOG_ROW_H)
+        .scroll_snap_align(ScrollSnapAlign::Start)
         .px(12.)
         .gap(12.)
         .center_y()
         .role("button")
-        .label(format!("{kind}, {date} {time}, {size}, {}", log.name))
+        .label(format!("{label}, {size}, {}", log.name))
         .help(log.name.clone())
         .cursor(Cursor::Pointer)
         .hover_fill(p.spec.ink.alpha(0.06))
@@ -1290,21 +1298,14 @@ fn log_row(log: &ServerLogFile, selected: bool, p: Paint) -> El {
             .fill(p.accent_fill().alpha(0.14));
     }
     line.child(
-        // An unfamiliar file is only told apart by its name.
-        text(if kind == "Other" {
-            log.name.clone()
-        } else {
-            kind.to_owned()
-        })
-        .font(sans(12.5, if selected { 600. } else { 500. }, 16.))
-        .color(if selected { p.accent() } else { p.text() })
-        .grow(1.)
-        .shrink()
-        .min_w(0.)
-        .truncate(),
+        text(label)
+            .font(sans(12.5, if selected { 600. } else { 500. }, 16.))
+            .color(if selected { p.accent() } else { p.text() })
+            .grow(1.)
+            .shrink()
+            .min_w(0.)
+            .truncate(),
     )
-    .child(row().w(92.).justify_end().child(cell(date)))
-    .child(row().w(40.).justify_end().child(cell(time)))
     .child(row().w(60.).justify_end().child(cell(size)))
 }
 
@@ -1327,7 +1328,14 @@ fn logs_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
 
     let shown = f.log_requested.as_ref().or(f.selected_log.as_ref());
     let loading = shown != f.selected_log.as_ref() || shown.is_none();
-    let mut files = col().w_full();
+    let rows = logs.len().min(if s.win_h < 620. { 3 } else { 5 });
+    let mut files = col()
+        .key("log-picker")
+        .w_full()
+        .h(rows as f32 * LOG_ROW_H)
+        .scroll(ScrollSpec::default())
+        .scroll_snap_type(ScrollSnapType::y_mandatory())
+        .scroll_edge_fade(4.);
     for log in &logs {
         files = files.child(log_row(log, shown == Some(&log.name), p));
     }
@@ -1335,11 +1343,8 @@ fn logs_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
         col()
             .key("log-files")
             .w_full()
-            // Short windows keep the room for the log itself.
-            .max_h(if s.win_h < 620. { 80. } else { 120. })
             .fill(p.spec.bg_card)
             .border(p.hair.max(1.0), p.spec.border)
-            .scroll(ScrollSpec::default())
             .child(files),
         p,
         SurfaceLevel::Card,
@@ -1532,6 +1537,17 @@ mod tests {
                     .rect
             };
             assert!(rect("log-files")[3] <= 120.);
+            let [_, start, _, height] = rect("log-picker");
+            assert_eq!(height, 5. * LOG_ROW_H);
+            let rows = all
+                .iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("log-file-"))
+                })
+                .filter(|e| e.rect[1] >= start && e.rect[1] + e.rect[3] <= start + height);
+            assert_eq!(rows.count(), 5);
             let [_, y, _, h] = rect("log-view-");
             assert!(
                 y < 350. && h > size.1 - 410. && y + h <= size.1,
@@ -1597,7 +1613,16 @@ mod tests {
     #[test]
     fn log_rows_are_concise() {
         let name = "FFmpeg.Transcode-2026-12-24_18-00-00_abc_def.log";
-        assert_eq!(log_kind(name).1, "FFmpeg transcode");
+        assert_eq!(log_kind(name).1, "FFmpeg Transcode");
+        assert_eq!(
+            log_label(&ServerLogFile {
+                name: name.into(),
+                date_created: String::new(),
+                date_modified: "2026-12-24T18:00:00-05:00".into(),
+                size: 0,
+            }),
+            "FFmpeg Transcode · 2026-12-24 23:00:00 UTC"
+        );
         assert_eq!(log_kind("log_20261224.log").1, "Server");
         assert_eq!(log_size(900), "900 B");
         assert_eq!(log_size(2048), "2 KB");

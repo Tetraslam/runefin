@@ -605,6 +605,7 @@ fn save_remote_progress(state: &AppState, play: &RemotePlay) -> Result<()> {
     let item = {
         let db = state.db.lock().map_err(|_| anyhow::anyhow!("db lock"))?;
         db.update_local_progress(&play.item_id, play.position_secs, None)?;
+        state.invalidate_defaults(&play.item_id);
         db.get_item(&play.item_id)?
     };
     if let Some(item) = item {
@@ -638,6 +639,7 @@ fn on_user_data(state: &AppState, user_id: &str, data: &Value) -> Result<()> {
             if !pending.contains(&id) {
                 if let Some(ticks) = entry["PlaybackPositionTicks"].as_i64() {
                     item.position_secs = ticks_to_secs(ticks);
+                    state.invalidate_defaults(&id);
                 }
                 if let Some(played) = entry["Played"].as_bool() {
                     item.played = played;
@@ -729,6 +731,20 @@ pub async fn ensure_artwork(
     kind: &str,
     max_width: u32,
 ) -> Result<PathBuf> {
+    let item = {
+        let db = state.db.lock().map_err(|_| anyhow::anyhow!("db lock"))?;
+        db.get_item(item_id)?
+    };
+    artwork_for_item(state, item_id, item.as_ref(), kind, max_width).await
+}
+
+pub(crate) async fn artwork_for_item(
+    state: &AppState,
+    item_id: &str,
+    item: Option<&MediaItem>,
+    kind: &str,
+    max_width: u32,
+) -> Result<PathBuf> {
     let safe_id: String = item_id
         .chars()
         .map(|c| {
@@ -751,11 +767,7 @@ pub async fn ensure_artwork(
         return Ok(exact);
     }
 
-    let item = {
-        let db = state.db.lock().map_err(|_| anyhow::anyhow!("db lock"))?;
-        db.get_item(item_id)?
-    };
-    let candidates = artwork_candidates(item_id, safe_kind, item.as_ref());
+    let candidates = artwork_candidates(item_id, safe_kind, item);
     // Substitutes are filed under the current tags, so better art replaces them once it exists.
     let mut tags = DefaultHasher::new();
     for c in &candidates {

@@ -206,6 +206,7 @@ pub enum DaemonResp {
     },
     ClipExported(ClipExportResult),
     SyncPlayGroups(Vec<SyncPlayGroup>),
+    SyncPlayFailed(String),
     RoomFilterResults(Vec<MediaItem>),
     AdminOverview(AdminOverview),
     /// Answers `FetchSessions`, and arrives unasked when a session starts, stops or pauses.
@@ -1014,11 +1015,10 @@ async fn handle_req(
             });
         }
         DaemonReq::FetchSyncPlay => {
-            if let Ok(r) = http.get(format!("{base}/syncplay")).send().await
-                && let Ok(g) = r.json::<Vec<SyncPlayGroup>>().await
-            {
-                send(DaemonResp::SyncPlayGroups(g));
-            }
+            send(match fetch(http.get(format!("{base}/syncplay"))).await {
+                Ok(groups) => DaemonResp::SyncPlayGroups(groups),
+                Err(error) => DaemonResp::SyncPlayFailed(error),
+            });
         }
         DaemonReq::SyncPlayCreate(name) => {
             let req = http

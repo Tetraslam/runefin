@@ -43,6 +43,9 @@ fn decode_brief(row: &Row<'_>) -> rusqlite::Result<MediaItem> {
 fn expose_numbers(items: &mut [MediaItem]) {
     for item in items {
         item.episode_number = inferred_episode_number(item);
+        if let Some((season, _)) = runefin_core::episodes::display_season_episode(item) {
+            item.season_number = Some(season);
+        }
     }
 }
 
@@ -659,6 +662,12 @@ impl Db {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn has_items(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM items)", [], |row| row.get(0))?)
     }
 
     pub fn get_item(&self, item_id: &str) -> Result<Option<MediaItem>> {
@@ -1821,6 +1830,7 @@ mod tests {
         let db = frieren_db(&[1, 2]);
         let detail = db.item_detail("frieren").unwrap().unwrap();
         assert_eq!(numbers(&detail.episodes), order);
+        assert!(detail.episodes.iter().all(|ep| ep.season_number == Some(1)));
         assert_eq!(detail.next_episode.unwrap().id, "f96");
         assert_eq!(
             numbers(&db.list_season_episodes("frieren", 1).unwrap()),

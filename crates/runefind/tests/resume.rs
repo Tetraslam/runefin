@@ -13,11 +13,15 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn changing_remembered_audio_invalidates_only_the_matching_source_decision() {
     let choice = Arc::new(AtomicI32::new(2));
+    let calls = Arc::new(AtomicI32::new(0));
     let upstream = Router::new().route(
         "/Items/show/PlaybackInfo",
         get({
             let choice = choice.clone();
+            let calls = calls.clone();
             move |uri: Uri| async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(280)).await;
                 assert_eq!(uri.query(), Some("userId=viewer"));
                 Json(json!({"MediaSources":[
                     {"Id":"wrong", "DefaultAudioStreamIndex":1},
@@ -67,9 +71,7 @@ async fn changing_remembered_audio_invalidates_only_the_matching_source_decision
     *state.jellyfin.write().await = Some(jf);
     *state.user_id.write().await = Some("viewer".into());
     let app = api::router(state);
-    let mut previous = String::new();
-    for expected in [2, 1] {
-        choice.store(expected, Ordering::Relaxed);
+    let decide = async || {
         let response = app
             .clone()
             .oneshot(
@@ -82,11 +84,35 @@ async fn changing_remembered_audio_invalidates_only_the_matching_source_decision
         assert!(response.status().is_success());
         let decision: TrackDecision =
             serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
-        assert_eq!(decision.audio_index, Some(expected));
         assert_eq!(decision.subtitle_index, None);
-        assert_ne!(decision.stream_signature, previous);
-        previous = decision.stream_signature;
+        decision
+    };
+    let first = decide().await;
+    assert_eq!(first.audio_index, Some(2));
+    choice.store(1, Ordering::Relaxed);
+    let start = std::time::Instant::now();
+    for _ in 0..10 {
+        let cached = decide().await;
+        assert_eq!(cached.audio_index, Some(2));
+        assert_eq!(cached.stream_signature, first.stream_signature);
     }
+    eprintln!("mean cached decision: {:?}", start.elapsed() / 10);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let progress = Request::post("/playback/progress")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"item_id":"show","position_secs":135,"duration_secs":1200,"paused":false,"stopped":false}).to_string())).unwrap();
+    assert!(
+        app.clone()
+            .oneshot(progress)
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let updated = decide().await;
+    assert_eq!(updated.audio_index, Some(1));
+    assert_ne!(updated.stream_signature, first.stream_signature);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
     task.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }

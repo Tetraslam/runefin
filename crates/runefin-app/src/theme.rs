@@ -566,7 +566,8 @@ pub fn primary_cta(
         r = r
             .focusable(true)
             .focus_on_press()
-            .focus_ring(2.0, 2.0, p.spec.accent);
+            .focus_ring(2.0, 2.0, p.spec.accent)
+            .focus_ring_always();
     }
     if let Some(sc) = shortcut {
         r = r.child(

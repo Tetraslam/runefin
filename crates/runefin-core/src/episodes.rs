@@ -23,12 +23,44 @@ pub fn inferred_episode_number(item: &MediaItem) -> Option<i32> {
     // Explicit markers first. File names outrank titles, which may contain numbers of their own.
     season_marker(&stem)
         .or_else(|| season_marker(&name))
+        .map(|(_, episode)| episode)
         .or_else(|| episode_marker(&stem))
         .or_else(|| episode_marker(&name))
         .or_else(|| dashed(&stem, false))
         .or_else(|| dashed(&name, true))
         .or_else(|| at_edge(&stem, &shows, false))
         .or_else(|| at_edge(&name, &shows, true))
+}
+
+/// Display only: never turn a special into a regular first-season episode.
+pub fn display_season_episode(item: &MediaItem) -> Option<(i32, i32)> {
+    if item.item_type != "Episode" {
+        return None;
+    }
+    let episode = inferred_episode_number(item)?;
+    if let Some(season) = item.season_number {
+        return Some((season, episode));
+    }
+    let mut parts = item.path.as_deref().unwrap_or_default().rsplit(['/', '\\']);
+    let file = normalize(strip_extension(parts.next().unwrap_or_default()), false);
+    let title = normalize(&item.name, true);
+    if let Some((season, _)) = season_marker(&file).or_else(|| season_marker(&title)) {
+        return Some((season, episode));
+    }
+    let folder = normalize(parts.next().unwrap_or_default(), false);
+    if episode <= 0
+        || [&folder, &file, &title].into_iter().any(|text| {
+            text.split(|c: char| !c.is_alphanumeric())
+                .any(|word| matches!(word, "special" | "specials" | "ova" | "oad" | "extras"))
+        })
+    {
+        return None;
+    }
+    let season = folder
+        .strip_prefix("season ")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1);
+    Some((season, episode))
 }
 
 /// Playback order: season (missing counts as 1), episode with unknown numbers last, name, id.
@@ -124,13 +156,12 @@ fn after<'a>(text: &'a str, prefix: &'a str) -> impl Iterator<Item = &'a str> {
 }
 
 /// `S01E09`, `S08 E09`, and `s2025e100300` from Pinchflat. A double episode yields its first.
-fn season_marker(text: &str) -> Option<i32> {
+fn season_marker(text: &str) -> Option<(i32, i32)> {
     after(text, "s").find_map(|t| {
         let (season, rest) = take_number(t)?;
         let (number, _) = take_number(rest.trim_start().strip_prefix('e')?)?;
-        (season.len() <= 4 && number.len() <= 6)
-            .then(|| number.parse().ok())
-            .flatten()
+        (season.len() <= 4 && number.len() <= 6).then_some(())?;
+        Some((season.parse().ok()?, number.parse().ok()?))
     })
 }
 
@@ -250,6 +281,25 @@ mod tests {
     fn file(path: &str, expected: Option<i32>) {
         let item = episode("Untitled", path);
         assert_eq!(inferred_episode_number(&item), expected, "file {path}");
+    }
+
+    #[test]
+    fn display_respects_specials_and_explicit_seasons() {
+        for (title, path, expected) in [
+            ("Special 01", "", None),
+            ("Episode 1", "/show/Specials/01.mkv", None),
+            ("Episode 0", "", None),
+            ("Show S00E01", "", Some((0, 1))),
+            ("Show S02E01", "", Some((2, 1))),
+            ("Episode 1", "/show/Season 3/01.mkv", Some((3, 1))),
+        ] {
+            assert_eq!(display_season_episode(&episode(title, path)), expected);
+        }
+        let mut i = episode("Pilot", "");
+        i.episode_number = Some(1);
+        assert_eq!(i.episode_code().as_deref(), Some("S01E01"));
+        i.season_number = Some(0);
+        assert_eq!(i.episode_code().as_deref(), Some("S00E01"));
     }
 
     #[test]
@@ -423,6 +473,7 @@ mod tests {
                     })
                     .collect();
                 sort_episodes(&mut items);
+                assert_eq!(items[0].episode_code().as_deref(), Some("S01E01"));
                 let order: Vec<_> = items.iter().filter_map(inferred_episode_number).collect();
                 assert_eq!(order, (1..=count).collect::<Vec<_>>(), "{series}");
             }

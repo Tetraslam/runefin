@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -54,7 +54,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/room-filter", post(post_room_filter))
         // Track Brain & Preferences
         .route("/tracks/{id}/decide", get(get_track_decision))
-        .route("/tracks/{id}/override", post(post_track_override))
+        .route(
+            "/tracks/{id}/override",
+            post(post_track_override).put(post_track_override),
+        )
         .route(
             "/prefs/sub-delay/{id}",
             get(get_sub_delay).post(post_sub_delay),
@@ -202,6 +205,33 @@ fn bad_req(msg: impl std::fmt::Display) -> Response {
 
 async fn missing_id() -> Response {
     bad_req("invalid item id")
+}
+
+/// Jellyfin stores compact lowercase ids. Only a cold catalog needs an upstream lookup.
+pub(crate) fn media_item(
+    state: &AppState,
+    id: &str,
+) -> Result<(String, Option<MediaItem>), Response> {
+    let uuid = uuid::Uuid::try_parse(id)
+        .ok()
+        .filter(|_| matches!(id.len(), 32 | 36))
+        .ok_or_else(|| bad_req("invalid item id"))?;
+    let normalized = uuid.simple().to_string();
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "db lock"))?;
+    let item = db.get_item(&normalized).map_err(api_err)?;
+    if item.is_none()
+        && normalized != id
+        && let Some(exact) = db.get_item(id).map_err(api_err)?
+    {
+        return Ok((id.to_owned(), Some(exact)));
+    }
+    if item.is_none() && db.has_items().map_err(api_err)? {
+        return Err(error(StatusCode::NOT_FOUND, "item not found"));
+    }
+    Ok((normalized, item))
 }
 
 /// Looks up a catalog item, or returns the response to send instead.
@@ -506,6 +536,7 @@ async fn post_played(
 ) -> Response {
     if let Ok(db) = state.db.lock() {
         let _ = db.update_local_progress(&id, 0.0, Some(req.value));
+        state.invalidate_defaults(&id);
     }
     if let Ok((jf, uid)) = state.client_and_user().await {
         if jf.set_played(&uid, &id, req.value).await.is_err()
@@ -582,10 +613,13 @@ async fn get_artwork(
     Path((id, kind)): Path<(String, String)>,
     Query(q): Query<ArtworkQuery>,
 ) -> Response {
-    if !crate::proxy::valid_media_id(&id) {
-        return bad_req("invalid item id");
-    }
-    match crate::sync::ensure_artwork(&state, &id, &kind, q.w.clamp(120, 1920)).await {
+    let (id, item) = match media_item(&state, &id) {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    match crate::sync::artwork_for_item(&state, &id, item.as_ref(), &kind, q.w.clamp(120, 1920))
+        .await
+    {
         Ok(path) => match tokio::fs::read(&path).await {
             Ok(bytes) => Response::builder()
                 .status(StatusCode::OK)
@@ -596,6 +630,16 @@ async fn get_artwork(
             Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
         },
         Err(e) if e.is::<crate::sync::ArtworkMissing>() => StatusCode::NOT_FOUND.into_response(),
+        Err(e)
+            if item.is_none()
+                && matches!(
+                    e.downcast_ref::<reqwest::Error>()
+                        .and_then(reqwest::Error::status),
+                    Some(StatusCode::BAD_REQUEST | StatusCode::INTERNAL_SERVER_ERROR)
+                ) =>
+        {
+            error(StatusCode::NOT_FOUND, "item not found")
+        }
         Err(e) => api_err(e),
     }
 }
@@ -739,6 +783,31 @@ async fn get_track_decision(
 /// Another client may have changed tracks since the last sync. Keeps the synced defaults when
 /// Jellyfin is slow, offline, or describes a different file than the catalog does.
 async fn refresh_server_defaults(state: &AppState, item: &mut MediaItem) {
+    const TTL: Duration = Duration::from_secs(60);
+    // Serialize refreshes for one item only. Removing a slot during a fetch also
+    // prevents the in-flight response from repopulating an invalidated entry.
+    let slot = {
+        let Ok(mut cache) = state.server_defaults.lock() else {
+            return;
+        };
+        if cache.len() >= 128 && !cache.contains_key(&item.id) {
+            cache.retain(|_, slot| {
+                Arc::get_mut(slot).is_none_or(|slot| {
+                    slot.get_mut()
+                        .as_ref()
+                        .is_some_and(|(at, _)| at.elapsed() < TTL)
+                })
+            });
+        }
+        cache.entry(item.id.clone()).or_default().clone()
+    };
+    let mut cached = slot.lock().await;
+    if let Some((at, info)) = cached.as_ref()
+        && at.elapsed() < TTL
+    {
+        apply_server_defaults(item, info);
+        return;
+    }
     let fetch = async {
         let (jf, user) = state.client_and_user().await?;
         jf.fetch_playback_info(&user, &item.id).await
@@ -754,6 +823,11 @@ async fn refresh_server_defaults(state: &AppState, item: &mut MediaItem) {
             return;
         }
     };
+    apply_server_defaults(item, &info);
+    *cached = Some((Instant::now(), info));
+}
+
+fn apply_server_defaults(item: &mut MediaItem, info: &runefin_core::PlaybackInfo) {
     let source_id = item.media_source_id.as_deref().unwrap_or(&item.id);
     let Some(source) = info.media_sources.iter().find(|s| s.id == source_id) else {
         return;
@@ -976,7 +1050,10 @@ async fn post_track_override(
         saved = saved.and_then(|()| db.save_track_decision(&d, true));
     }
     match saved {
-        Ok(()) => Json(d).into_response(),
+        Ok(()) => {
+            state.invalidate_defaults(&id);
+            Json(d).into_response()
+        }
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -1086,6 +1163,7 @@ async fn post_playback_progress(
     let played_opt = if completed { Some(true) } else { None };
     if let Ok(db) = state.db.lock() {
         let _ = db.update_local_progress(&req.item_id, req.position_secs, played_opt);
+        state.invalidate_defaults(&req.item_id);
     }
     if let Ok((jf, uid)) = state.client_and_user().await {
         let res = if req.stopped {
@@ -2559,11 +2637,18 @@ mod tests {
         assert_ne!(decide("e3").await["source"], "user_override");
 
         // The newest series-wide choice wins everywhere, including where the last one was made.
-        let from_e2 = Request::post("/tracks/e2/override");
+        state
+            .server_defaults
+            .lock()
+            .unwrap()
+            .entry("e2".into())
+            .or_default();
+        let from_e2 = Request::put("/tracks/e2/override");
         assert_eq!(
             call(&state, from_e2, json!({ "audio_index": 3 })).await.0,
             200
         );
+        assert!(!state.server_defaults.lock().unwrap().contains_key("e2"));
         assert_eq!(decide("e1").await["audio_index"], 2);
 
         // Wrong kind or unknown index.

@@ -90,9 +90,11 @@ pub fn view(s: &App, p: Paint) -> El {
             col()
                 .w_full()
                 .child(
-                    row()
-                        .px(GUTTER)
-                        .child(p.section_label("related in your archive")),
+                    row().w_full().px(GUTTER).child(
+                        p.section_label("related in your archive")
+                            .grow(1.)
+                            .min_w(0.),
+                    ),
                 )
                 .child(
                     el().key("similar-scroll")
@@ -158,7 +160,7 @@ fn hero(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
     let poster_w = if roomy { 176. } else { 120. };
     let gap = if roomy { 32. } else { 22. };
     let band_w = super::sheet_width(s, p);
-    let prose_w = (band_w * 0.67 - GUTTER - poster_w - gap).clamp(220., PROSE_MAX_W);
+    let prose_w = (band_w * 0.64 - GUTTER - poster_w - gap).clamp(220., PROSE_MAX_W);
     let episode = item.item_type == "Episode" && !item.is_youtube;
     let kicker = if episode {
         [item.series_name.clone(), episode_code(item)]
@@ -198,7 +200,7 @@ fn hero(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
         .child(
             text(item_title(item))
                 .font(if roomy {
-                    serif(38., 600., 44.)
+                    serif(36., 600., 42.)
                 } else {
                     serif(28., 600., 34.)
                 })
@@ -211,7 +213,7 @@ fn hero(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
         copy = copy.child(
             text(super::home::synopsis(
                 overview,
-                (3. * prose_w / 8.5) as usize,
+                (3. * (prose_w - 36.) / 8.5) as usize,
             ))
             .max_w(prose_w)
             .font(sans(14., 420., 21.))
@@ -285,7 +287,7 @@ fn progress_bar(p: Paint, item: &MediaItem, w: f32, h: f32) -> Option<El> {
         el().absolute(0., h - PROGRESS_H)
             .w(w)
             .h(PROGRESS_H)
-            .fill(Color::BLACK.alpha(0.65))
+            .fill(super::progress_track(p))
             .child(
                 el().w((w * progress).max(PROGRESS_H))
                     .h(PROGRESS_H)
@@ -325,9 +327,10 @@ fn action_rail(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
         secondary("det-queue", "Queue", None, p),
         secondary("det-dl", "Download", None, p),
         secondary("det-played", watched, None, p),
-        ghost_action("det-identify", "Identify", None, p).h(36.),
+        ghost_action("det-identify", "Identify", None, p),
     ];
     let mut rail = row().w_full().flex_wrap().center_y().gap(12.).pt(4.);
+    let mut links = row().center_y().gap(4.);
     for (i, button) in buttons.into_iter().enumerate() {
         // Pointer and Enter share one dispatcher, so they can't drift apart.
         let button = button.on_press(move |app: &mut App| {
@@ -336,9 +339,22 @@ fn action_rail(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
             app.open_selected();
         });
         let active = s.detail_actions_focus && s.detail_action_btn == i;
-        rail = rail.child(action_focus(button, p, active, "det-action-focus"));
+        let button = action_focus(button, p, active, "det-action-focus");
+        if i == 4 {
+            links = links.child(button);
+        } else {
+            rail = rail.child(button);
+        }
     }
-    rail
+    let id = item.id.clone();
+    col().w_full().gap(4.).child(rail).child(
+        links.child(
+            ghost_action("det-refresh", "Refresh", None, p)
+                .focusable(true)
+                .focus_ring(2., 2., p.spec.accent)
+                .on_press(move |app: &mut App| app.send(DaemonReq::FetchDetail(id.clone()))),
+        ),
+    )
 }
 
 /// The tracks playback will start with, beside the way out when none of them fit.
@@ -778,6 +794,10 @@ mod tests {
             "Resume S01E02 · 18m left"
         );
         let rt = render(app, (1360., 860.));
+        let [_, y, _, h] = rect(&rt, "det-play");
+        let [_, links_y, _, _] = rect(&rt, "det-identify");
+        assert!(links_y >= y + h);
+        assert_eq!(links_y, rect(&rt, "det-refresh")[1]);
         let [_, y, _, h] = rect(&rt, "detail-scroll");
         let [_, top, _, height] = rect(&rt, "ep-wrap-4");
         assert!(

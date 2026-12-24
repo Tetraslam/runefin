@@ -64,12 +64,6 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-/// Jellyfin ids are plain hex, so anything else in a media URL is a caller's mistake and must not
-/// reach Jellyfin. Looser than hex only to tolerate other id schemes.
-pub(crate) fn valid_media_id(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
 /// Only the startup owner runs this, before workers can claim jobs. Neither old partials nor
 /// a file renamed before a crash prove that the video and its sidecars committed together.
 pub(crate) fn recover(state: &AppState) -> Result<()> {
@@ -1044,17 +1038,16 @@ pub async fn stream_handler(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    if !valid_media_id(&item_id) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
+    let (item_id, item) = match crate::api::media_item(&state, &item_id) {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
     let head_only = method == Method::HEAD;
     let range = requested_range(&method, &headers);
 
-    let (offline, source) = match state.db.lock() {
-        Ok(db) => (
-            db.get_download(&item_id).ok().flatten(),
-            Source::new(&item_id, db.get_item(&item_id).ok().flatten().as_ref()),
-        ),
+    let source = Source::new(&item_id, item.as_ref());
+    let offline = match state.db.lock() {
+        Ok(db) => db.get_download(&item_id).ok().flatten(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
@@ -1078,7 +1071,7 @@ pub async fn stream_handler(
         )
             .into_response();
     };
-    match serve_upstream(&jf, &source, range, head_only).await {
+    match serve_upstream(&jf, &source, range, head_only, item.is_none()).await {
         Ok(resp) => resp,
         Err(e) => {
             let error = sanitize_url_secrets(&format!("{e:#}"));
@@ -1212,6 +1205,7 @@ async fn serve_upstream(
     source: &Source,
     range: Option<ByteRange>,
     head_only: bool,
+    uncatalogued: bool,
 ) -> Result<Response> {
     // `bytes=-0` is never satisfiable, but the 416 has to state the length.
     if range == Some(ByteRange::Suffix(0)) {
@@ -1224,6 +1218,9 @@ async fn serve_upstream(
     let content_type = content_type(resp.headers());
 
     match (resp.status(), range) {
+        (StatusCode::BAD_REQUEST | StatusCode::INTERNAL_SERVER_ERROR, _) if uncatalogued => {
+            Ok(StatusCode::NOT_FOUND.into_response())
+        }
         (StatusCode::NOT_FOUND, _) => Ok(StatusCode::NOT_FOUND.into_response()),
         // Also correct for a server that ignores Range: it is sending the whole file.
         (StatusCode::OK, _) => {
@@ -1280,6 +1277,7 @@ mod tests {
     use tokio::sync::Semaphore;
 
     const KEY: &str = "sentinel-secret-key";
+    const MOVIE: &str = "abcdef0123456789abcdef0123456789";
 
     #[derive(Clone, Copy, PartialEq)]
     enum Fault {
@@ -1411,7 +1409,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut db = crate::db::Db::open_in_memory().unwrap();
             db.upsert_items_batch(&[MediaItem {
-                id: "m1".into(),
+                id: MOVIE.into(),
                 name: "Movie".into(),
                 item_type: "Movie".into(),
                 container: Some("mkv".into()),
@@ -1430,7 +1428,13 @@ mod tests {
             for (name, value) in headers {
                 map.append(*name, value.parse().unwrap());
             }
-            stream_handler(State(self.state.clone()), UrlPath("m1".into()), method, map).await
+            stream_handler(
+                State(self.state.clone()),
+                UrlPath(MOVIE.into()),
+                method,
+                map,
+            )
+            .await
         }
 
         async fn get(&self, range: &str) -> Response {
@@ -1438,12 +1442,12 @@ mod tests {
         }
 
         async fn prewarm(&self) -> Result<()> {
-            prewarm_item(self.state.clone(), "m1".into()).await
+            prewarm_item(self.state.clone(), MOVIE.into()).await
         }
 
         fn job(&self) -> DownloadJob {
             let db = self.state.db.lock().unwrap();
-            db.get_download("m1").unwrap().unwrap()
+            db.get_download(MOVIE).unwrap().unwrap()
         }
 
         async fn wait_for(&self, status: &str) -> DownloadJob {
@@ -1713,7 +1717,7 @@ mod tests {
             .lock()
             .unwrap()
             .upsert_items_batch(&[
-                episode("m1", 1, 2),
+                episode(MOVIE, 1, 2),
                 episode("m2", 1, 1),
                 episode("m3", 2, 1),
             ])
@@ -1731,7 +1735,7 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(request().await["queued"], serde_json::json!(["m2", "m1"]));
+        assert_eq!(request().await["queued"], serde_json::json!(["m2", MOVIE]));
         assert_eq!(request().await["skipped"].as_array().unwrap().len(), 2);
         drop(gate);
         let mut events = rig.state.events.subscribe();
@@ -1744,13 +1748,16 @@ mod tests {
         .unwrap();
         assert_eq!(rig.up.take_log(), ["GET full", "GET full"]);
         assert_eq!(request().await["skipped"].as_array().unwrap().len(), 2);
-        assert_eq!(rig.files("offline"), ["m1.mkv", "m2.mkv"]);
+        assert_eq!(
+            rig.files("offline"),
+            [format!("{MOVIE}.mkv"), "m2.mkv".to_string()]
+        );
     }
 
     #[tokio::test]
     async fn restart_clears_interrupted_jobs_and_keeps_completed_video() {
         let rig = Rig::new(2048).await;
-        spawn_download(rig.state.clone(), "m1".into()).unwrap();
+        spawn_download(rig.state.clone(), MOVIE.into()).unwrap();
         let mut job = rig.wait_for("completed").await;
         job.item_id = "m2".into();
         job.status = "downloading".into();
@@ -1762,7 +1769,7 @@ mod tests {
         assert_eq!(rig.job().status, "completed");
         let db = rig.state.db.lock().unwrap();
         assert_eq!(db.get_download("m2").unwrap().unwrap().status, "failed");
-        assert_eq!(rig.files("offline"), ["m1.mkv"]);
+        assert_eq!(rig.files("offline"), [format!("{MOVIE}.mkv")]);
         assert!(rig.files("prewarm").is_empty());
     }
 
@@ -1770,9 +1777,9 @@ mod tests {
     async fn duplicate_download_is_rejected_and_active_one_cannot_be_deleted() {
         let rig = Rig::new(50_000).await;
         let gate = rig.up.gate.acquire().await.unwrap();
-        spawn_download(rig.state.clone(), "m1".into()).unwrap();
-        assert!(spawn_download(rig.state.clone(), "m1".into()).is_err());
-        assert!(delete_download(&rig.state, "m1").is_err());
+        spawn_download(rig.state.clone(), MOVIE.into()).unwrap();
+        assert!(spawn_download(rig.state.clone(), MOVIE.into()).is_err());
+        assert!(delete_download(&rig.state, MOVIE).is_err());
         drop(gate);
 
         let job = rig.wait_for("completed").await;
@@ -1780,24 +1787,28 @@ mod tests {
         assert_eq!(rig.up.take_log(), ["GET full"]);
         let path = PathBuf::from(job.local_path.unwrap());
         assert!(std::fs::read(&path).unwrap() == rig.up.data);
-        assert_eq!(rig.files("offline"), ["m1.mkv"]);
+        assert_eq!(rig.files("offline"), [format!("{MOVIE}.mkv")]);
 
         // Already here: no second transfer. Plays with no server.
-        spawn_download(rig.state.clone(), "m1".into()).unwrap();
+        spawn_download(rig.state.clone(), MOVIE.into()).unwrap();
         assert!(rig.state.downloads_in_flight.lock().unwrap().is_empty());
         *rig.state.jellyfin.write().await = None;
         rig.check_ranges().await;
         assert!(rig.up.take_log().is_empty());
 
-        std::fs::write(rig.state.offline_dir.join("m1.crashed.part"), "x").unwrap();
-        delete_download(&rig.state, "m1").unwrap();
+        std::fs::write(
+            rig.state.offline_dir.join(format!("{MOVIE}.crashed.part")),
+            "x",
+        )
+        .unwrap();
+        delete_download(&rig.state, MOVIE).unwrap();
         assert!(rig.files("offline").is_empty());
         assert!(
             rig.state
                 .db
                 .lock()
                 .unwrap()
-                .get_download("m1")
+                .get_download(MOVIE)
                 .unwrap()
                 .is_none()
         );
@@ -1809,7 +1820,7 @@ mod tests {
         let mut events = rig.state.events.subscribe();
         for fault in [Fault::Error, Fault::Truncate] {
             rig.up.set(fault);
-            spawn_download(rig.state.clone(), "m1".into()).unwrap();
+            spawn_download(rig.state.clone(), MOVIE.into()).unwrap();
             let job = rig.wait_for("failed").await;
             assert!(!job.error.unwrap().contains(KEY));
             assert!(rig.files("offline").is_empty());
@@ -1818,14 +1829,14 @@ mod tests {
             assert!(!event.payload.to_string().contains(KEY));
         }
         rig.up.set(Fault::None);
-        spawn_download(rig.state.clone(), "m1".into()).unwrap();
+        spawn_download(rig.state.clone(), MOVIE.into()).unwrap();
         rig.wait_for("completed").await;
     }
 
     #[tokio::test]
     async fn truncated_offline_file_is_not_served() {
         let rig = Rig::new(50_000).await;
-        spawn_download(rig.state.clone(), "m1".into()).unwrap();
+        spawn_download(rig.state.clone(), MOVIE.into()).unwrap();
         let job = rig.wait_for("completed").await;
         std::fs::write(job.local_path.unwrap(), "short").unwrap();
         let resp = rig.get("bytes=0-").await;
