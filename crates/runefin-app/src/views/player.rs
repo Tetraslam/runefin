@@ -18,6 +18,18 @@ static ICON_EXIT_FULLSCREEN: Icon = Icon {
     view: 24.0,
     body: r#"<path d="M9 4v4a1 1 0 0 1-1 1H4M15 4v4a1 1 0 0 0 1 1h4M9 20v-4a1 1 0 0 0-1-1H4M15 20v-4a1 1 0 0 1 1-1h4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+static ICON_PIP: Icon = Icon {
+    name: "rf-pip",
+    view: 24.0,
+    body: r#"<rect x="3" y="5" width="18" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="12" y="11" width="6.5" height="5" rx="1.2" fill="currentColor"/>"#,
+};
+
+static ICON_STATS: Icon = Icon {
+    name: "rf-stats",
+    view: 24.0,
+    body: r#"<path d="M4 18V12M9 18V7M14 18V11M19 18V5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+};
 use rune_ui::Paint;
 
 use runefin_core::models::{AudioDeviceInfo, Chapter, MediaItem, format_duration};
@@ -69,6 +81,17 @@ fn maybe_motion(el: El, p: Paint) -> El {
     }
 }
 
+#[inline]
+fn hud_fade(el: El, shown: bool, p: Paint) -> El {
+    let el = if p.reduced_motion {
+        el
+    } else {
+        el.motion(motion::SETTLE)
+    }
+    .opacity(if shown { 1.0 } else { 0.0 });
+    if shown { el } else { el.inert() }
+}
+
 pub fn view_fullscreen(s: &App, p: Paint, full_screen: bool) -> El {
     let pb = &s.playback;
     let panel_open = s.player_popover != PlayerPopover::None;
@@ -117,7 +140,7 @@ pub fn view_fullscreen(s: &App, p: Paint, full_screen: bool) -> El {
         );
 
     if s.stats_for_nerds {
-        root = root.child(stats_card(s, p));
+        root = root.child(stats_card(s, p, hud_shown));
     }
 
     // The countdown survives HUD fade; never mount its buttons behind a panel.
@@ -137,15 +160,15 @@ pub fn view_fullscreen(s: &App, p: Paint, full_screen: bool) -> El {
         root = root.child(card);
     }
 
-    let segment = s
-        .active_segment_at(pb.position_secs)
-        .filter(|_| !panel_open);
+    let segment = s.active_segment_at(pb.position_secs);
+    let skip_shown = segment.is_some() && !panel_open && (s.skip_pill_visible || hud_shown);
     if let Some(seg) = segment {
         let label = format!("Skip {}", seg.kind.to_ascii_lowercase());
         root = root.child(
-            maybe_motion(
+            hud_fade(
                 el().key("skip-segment-pill")
                     .pin(Some(28.0), None, None, Some(overlay_bottom)),
+                skip_shown,
                 p,
             )
             .child(
@@ -162,19 +185,14 @@ pub fn view_fullscreen(s: &App, p: Paint, full_screen: bool) -> El {
         } else {
             overlay_bottom
         };
-        let bottom = clearance + if segment.is_some() { 54.0 } else { 0.0 };
+        let bottom = clearance + if skip_shown { 54.0 } else { 0.0 };
         root = root.child(rewind_cue_pill(cue, bottom, cue_right, s.win_w, p));
     }
 
-    if !hud_shown {
-        return root;
-    }
-
-    // Top feathered HUD bar
-    root = root.child(build_top_hud(s, p));
-
-    // Bottom feathered HUD bar (timeline + transport + cinema tools)
-    root = root.child(build_bottom_hud(s, p, full_screen));
+    // Top & bottom feathered HUD bars stay mounted so hiding fades smoothly out instead of
+    // snapping off; `.inert()` lets clicks reach the video surface while hidden.
+    root = root.child(hud_fade(build_top_hud(s, p), hud_shown, p));
+    root = root.child(hud_fade(build_bottom_hud(s, p, full_screen), hud_shown, p));
 
     // A single outside press consumes the click, including over transport controls.
     // Keep this a sibling: padding, rows and the close button belong to the sheet.
@@ -235,24 +253,37 @@ fn build_top_hud(s: &App, p: Paint) -> El {
     }
     let subtitle_line = sub_parts.join(" · ");
 
-    let telemetry = build_telemetry_text(s);
     // Mounted but unpainted under a tall sheet: the title keeps its room and tools their nodes.
     let covered = sheet_covers_top_hud(s);
     let seen = if covered { 0.0 } else { 1.0 };
-    let dot_color = if pb.buffering { amber() } else { emerald() };
+    let roomy = s.win_w >= 1120.0;
+    let compact = s.win_w < 860.0;
 
-    let telemetry_pill = row()
+    let back_btn = glass_cta("hud-back-pip", "← Back", roomy.then_some("Esc"))
+        .h(34.0)
+        .px(if compact { 10.0 } else { 13.0 })
+        .label("Back")
+        .on_press(|app: &mut App| app.go_back());
+
+    let mut stats_btn = row()
         .key("hud-telemetry")
         .opacity(seen)
-        .h(32.0)
-        .px(12.0)
-        .gap(8.0)
+        .h(34.0)
+        .px(if compact { 10.0 } else { 12.0 })
+        .gap(7.0)
         .radius(8.0)
         .center_y()
         .backdrop_blur(if covered { 0.0 } else { 14.0 })
-        .fill(Color::srgba_u8(12, 12, 15, 176))
-        .cursor(Cursor::Pointer)
-        .hover_fill(Color::srgba_u8(35, 33, 31, 220))
+        .fill(if s.stats_for_nerds {
+            Color::srgba_u8(212, 134, 62, 54)
+        } else {
+            Color::srgba_u8(18, 18, 22, 184)
+        })
+        .hover_fill(if s.stats_for_nerds {
+            Color::srgba_u8(212, 134, 62, 76)
+        } else {
+            Color::srgba_u8(38, 36, 34, 218)
+        })
         .border(
             p.hair,
             if s.stats_for_nerds {
@@ -261,69 +292,113 @@ fn build_top_hud(s: &App, p: Paint) -> El {
                 Color::WHITE.alpha(0.16)
             },
         )
+        .focus_ring(2.0, 2.0, p.spec.accent)
+        .cursor(Cursor::Pointer)
+        .label("Stats for Nerds")
         .on_press(|app: &mut App| {
             app.stats_for_nerds = !app.stats_for_nerds;
             app.touch_hud();
         })
-        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color).shadow(
-            0.0,
-            6.0,
-            dot_color.alpha(0.70),
-        ))
-        .child(
-            text(telemetry)
-                .font(mono(11.0, 500.0, 14.0))
-                .color(if pb.buffering { amber() } else { muted() }),
-        )
-        .child(hud_keycap("I", p));
+        .child(icon(&ICON_STATS, 14.0).color(if s.stats_for_nerds { amber() } else { ivory() }));
+    if !compact {
+        stats_btn = stats_btn.child(
+            text("Stats")
+                .font(sans(12.5, 500.0, 16.0))
+                .color(if s.stats_for_nerds { amber() } else { ivory() }),
+        );
+    }
+    if roomy {
+        stats_btn = stats_btn.child(hud_keycap("I", p));
+    }
+
+    let mut pip_btn = row()
+        .key("hud-pip")
+        .opacity(seen)
+        .h(34.0)
+        .px(if compact { 10.0 } else { 12.0 })
+        .gap(7.0)
+        .radius(8.0)
+        .center_y()
+        .backdrop_blur(if covered { 0.0 } else { 14.0 })
+        .fill(Color::srgba_u8(18, 18, 22, 184))
+        .hover_fill(Color::srgba_u8(38, 36, 34, 218))
+        .border(p.hair, Color::WHITE.alpha(0.16))
+        .focus_ring(2.0, 2.0, p.spec.accent)
+        .cursor(Cursor::Pointer)
+        .label("Picture in picture")
+        .on_press(|app: &mut App| app.enter_pip())
+        .child(icon(&ICON_PIP, 14.0).color(ivory()));
+    if !compact {
+        pip_btn = pip_btn.child(text("PiP").font(sans(12.5, 500.0, 16.0)).color(ivory()));
+    }
+    if roomy {
+        pip_btn = pip_btn.child(hud_keycap("P", p));
+    }
 
     let stop_btn = maybe_motion(
         row()
             .key("hud-stop")
             .opacity(seen)
-            .h(32.0)
+            .h(34.0)
             .px(12.0)
             .radius(8.0)
             .center_y()
+            .backdrop_blur(if covered { 0.0 } else { 14.0 })
             .cursor(Cursor::Pointer)
-            .fill(Color::WHITE.alpha(0.07))
-            .hover_fill(crimson().alpha(0.24))
-            .border(1.0, Color::WHITE.alpha(0.11))
-            .hover_border(crimson().alpha(0.55))
+            .fill(Color::srgba_u8(18, 18, 22, 184))
+            .hover_fill(crimson().alpha(0.28))
+            .border(p.hair, Color::WHITE.alpha(0.16))
+            .hover_border(crimson().alpha(0.60))
+            .focus_ring(2.0, 2.0, p.spec.accent)
             .child(text("Stop").font(sans(12.5, 500.0, 16.0)).color(ivory()))
             .on_press(|app: &mut App| app.stop_playback()),
         p,
     );
 
-    let title_col = col()
-        .key("hud-title")
-        .max_w_full()
-        .px(10.)
-        .py(5.)
-        .radius(9.)
-        .fill(Color::BLACK.alpha(0.52))
-        .gap(2.0)
-        .child(
-            text(display_title)
-                .font(serif(19.0, 600.0, 23.0))
-                .color(ivory())
-                .truncate(),
+    let mut right_actions = row().key("hud-top-actions").gap(8.0).center_y();
+    if pb.buffering {
+        right_actions = right_actions.child(
+            row()
+                .key("hud-buffering")
+                .opacity(seen)
+                .h(34.0)
+                .px(11.0)
+                .radius(8.0)
+                .center_y()
+                .fill(Color::srgba_u8(240, 178, 84, 34))
+                .border(p.hair, amber().alpha(0.45))
+                .child(
+                    text("Buffering…")
+                        .font(mono(11.0, 600.0, 14.0))
+                        .color(amber()),
+                ),
         );
+    }
+    right_actions = right_actions
+        .child(stats_btn)
+        .child(pip_btn)
+        .child(stop_btn);
+
+    let title_col = col().key("hud-title").grow(1.0).min_w(0.0).gap(2.0).child(
+        text(display_title)
+            .font(serif(18.5, 600.0, 22.0))
+            .color(ivory())
+            .truncate(),
+    );
     let title_col = if subtitle_line.is_empty() {
         title_col
     } else {
         title_col.child(
             text(subtitle_line)
                 .font(num(12.0, 450.0, 16.0))
-                .color(ivory())
+                .color(muted())
                 .truncate(),
         )
     };
-
-    let mut title_col = row().grow(1.).min_w(0.).child(title_col);
+    let mut title_slot = row().grow(1.).min_w(0.).center_y().child(title_col);
     if covered {
         // The sheet reaches about this far left of the pills.
-        title_col = title_col.pr(200.0);
+        title_slot = title_slot.pr(200.0);
     }
 
     let ink = Color::srgb(0x070709);
@@ -331,8 +406,8 @@ fn build_top_hud(s: &App, p: Paint) -> El {
         .linear_gradient(
             PI,
             [
-                (0., ink.alpha(0.90)),
-                (0.55, ink.alpha(0.58)),
+                (0., ink.alpha(0.92)),
+                (0.58, ink.alpha(0.64)),
                 (1., ink.alpha(0.)),
             ],
         )
@@ -344,16 +419,12 @@ fn build_top_hud(s: &App, p: Paint) -> El {
             row()
                 .w_full()
                 .px(28.0)
-                .pt(15.0)
+                .pt(18.0)
                 .gap(16.0)
                 .center_y()
-                .child(
-                    glass_cta("hud-back-pip", "← Library", Some("Esc"))
-                        .on_press(|app: &mut App| app.go_back()),
-                )
-                .child(title_col)
-                .child(telemetry_pill)
-                .child(stop_btn),
+                .child(back_btn)
+                .child(title_slot)
+                .child(right_actions),
         )
 }
 
@@ -2337,7 +2408,7 @@ fn measured_stats(s: &App) -> Vec<(&'static str, String)> {
 }
 
 /// Playback numbers, top left. Takes no input, so presses reach the video under it.
-fn stats_card(s: &App, p: Paint) -> El {
+fn stats_card(s: &App, p: Paint, hud_shown: bool) -> El {
     let st = &s.playback.stats;
     let rows = if st.video_codec.trim().is_empty() && st.video_dims.trim().is_empty() {
         waiting_stats(s)
@@ -2345,10 +2416,10 @@ fn stats_card(s: &App, p: Paint) -> El {
         measured_stats(s)
     };
 
-    let mut body = col().w_full().px(14.0).py(12.0).gap(5.0).child(
+    let mut body = col().w_full().px(14.0).py(12.0).gap(6.0).child(
         row()
             .w_full()
-            .pb(3.0)
+            .pb(4.0)
             .center_y()
             .child(
                 text("STATS FOR NERDS")
@@ -2365,12 +2436,12 @@ fn stats_card(s: &App, p: Paint) -> El {
         body = body.child(
             row()
                 .w_full()
-                .gap(10.0)
+                .gap(12.0)
                 .child(
                     text(label)
                         .font(mono(10.5, 500.0, 15.0))
                         .color(faint())
-                        .w(54.0),
+                        .w(64.0),
                 )
                 .child(
                     text(value)
@@ -2384,14 +2455,22 @@ fn stats_card(s: &App, p: Paint) -> El {
         );
     }
 
-    glass_popover(p)
-        .key("player-stats")
-        .pin(Some(28.0), Some(82.0), None, None)
-        .w(310.0)
-        .fill(Color::srgba_u8(14, 14, 17, 204))
-        .backdrop_blur(24.0)
-        .inert()
-        .child(body)
+    maybe_motion(
+        glass_popover(p)
+            .key("player-stats")
+            .pin(
+                Some(28.0),
+                Some(if hud_shown { 76.0 } else { 28.0 }),
+                None,
+                None,
+            )
+            .w(320.0)
+            .fill(Color::srgba_u8(14, 14, 17, 212))
+            .backdrop_blur(24.0)
+            .inert()
+            .child(body),
+        p,
+    )
 }
 
 /// The next episode, bottom right. Hidden while a popover occupies the same corner.
@@ -2790,34 +2869,6 @@ fn format_speed(sp: f64) -> String {
     }
 }
 
-fn build_telemetry_text(s: &App) -> String {
-    let pb = &s.playback;
-    let status = if pb.buffering {
-        "BUFFERING"
-    } else if pb.paused {
-        "PAUSED"
-    } else {
-        "PLAYING"
-    };
-    if s.win_w < 960.0 {
-        return status.into();
-    }
-    let mut parts = vec![status.to_owned()];
-    let hw = pb.hwdec.trim();
-    if hw.eq_ignore_ascii_case("no") {
-        parts.push("SW".into());
-    } else if !hw.is_empty() {
-        parts.push(hw.to_ascii_uppercase());
-    }
-
-    if pb.gpu_pass_us > 0 {
-        parts.push(format!("{:.2}ms GPU", pb.gpu_pass_us as f64 / 1000.0));
-    }
-
-    parts.push(format!("+{:.0}s BUF", pb.cache_ahead_secs.max(0.0)));
-    parts.join(" · ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2878,7 +2929,7 @@ mod tests {
         rt.frame(1. / 60.);
         assert_eq!(bounds(&rt, "hud-top")[3], 112.);
         let [x, _, w, h] = bounds(&rt, "hud-title");
-        assert!(h >= 41. && x + w < bounds(&rt, "hud-telemetry")[0]);
+        assert!(h >= 38. && x + w <= bounds(&rt, "hud-telemetry")[0]);
         let [_, y, _, h] = bounds(&rt, "rewind-cue-banner");
         assert!(y + h <= rt.state.win_h - 112.);
         assert!(y + h < bounds(&rt, "scrub-track")[1]);
@@ -2964,16 +3015,62 @@ mod tests {
             s.stats_for_nerds = true;
             s.up_next_countdown = Some((MediaItem::default(), 7.0, true));
         });
-        rt.frame(1.0 / 60.0);
-        assert!(rt.find("hud-stop").is_none());
+        settle(&mut rt);
+        let elements = rt.elements();
+        let top = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("hud-top"))
+            .expect("hud-top stays mounted for fade-out");
+        assert!(top.opacity < 0.02, "hud-top should fade to 0.0 when hidden");
         let [x, _, w, _] = bounds(&rt, "player-stats");
         assert!(x + w < bounds(&rt, "up-next-card")[0]);
         rt.update(|s, _| s.touch_hud());
-        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
         bounds(&rt, "hud-up-next-play");
         bounds(&rt, "hud-up-next-cancel");
         rt.click("hud-up-next-cancel");
         assert!(rt.state.up_next_countdown.is_none());
+    }
+
+    #[test]
+    fn skip_pill_fades_when_idle_and_reappears_on_hud_touch() {
+        let mut rt = cinema();
+        rt.update(|s, _| {
+            s.active_segments.push(runefin_core::models::MediaSegment {
+                id: "intro-1".into(),
+                kind: "Intro".into(),
+                start_secs: 0.0,
+                end_secs: 90.0,
+                source: "jellyfin".into(),
+            });
+            s.playback.position_secs = 20.0;
+            s.playback.paused = false;
+            s.hud_visible = false;
+            s.skip_pill_segment = Some((
+                "Intro:0.0".into(),
+                std::time::Instant::now() - Duration::from_secs(6),
+            ));
+            s.skip_pill_visible = false;
+        });
+        settle(&mut rt);
+        let pill_hidden = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("skip-segment-pill"))
+            .expect("skip pill mounted while inside intro");
+        assert!(pill_hidden.opacity < 0.02, "skip pill fades out after 5s");
+
+        rt.update(|s, _| s.touch_hud());
+        settle(&mut rt);
+        let pill_shown = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("skip-segment-pill"))
+            .expect("skip pill mounted");
+        assert!(
+            pill_shown.opacity > 0.98,
+            "skip pill returns on cursor/HUD activity"
+        );
     }
 
     #[test]

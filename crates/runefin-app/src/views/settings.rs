@@ -183,6 +183,17 @@ fn playback_sec(s: &App, p: Paint) -> El {
                 .build(p),
         )
         .row(
+            SettingsRow::new("set-pip-on-leave", "Picture-in-picture when leaving player")
+                .description(
+                    "Keep video playing in a corner window on Esc or Back. Press P anytime for PiP.",
+                )
+                .switch(pb.pip_on_leave, |app: &mut App, on| {
+                    app.config.playback.pip_on_leave = on;
+                    save(app);
+                })
+                .build(p),
+        )
+        .row(
             SettingsRow::new("set-buf-pause", "Keep buffering while paused")
                 .description("Fill the memory cache for a quicker resume. Applies after a restart.")
                 .switch(pb.buffer_on_pause, |app: &mut App, on| {

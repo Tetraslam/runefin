@@ -439,7 +439,7 @@ fn player_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Some('p') => {
-            s.go_back();
+            s.enter_pip();
             true
         }
         Some(c) => shared_key(s, c, tx),
@@ -1903,18 +1903,32 @@ mod key_tests {
         rig.keys("u").esc();
         assert_eq!(rig.app.player_popover, PlayerPopover::None);
         assert_eq!(rig.app.route, Route::Player);
+        // Default: leaving player via Esc stops playback instead of popping up PiP.
         rig.esc();
         assert_eq!(rig.app.route, Route::Home);
-        assert!(rig.app.pip_mode);
+        assert!(!rig.app.pip_mode);
+        assert!(!rig.app.playback.active);
+
+        // With `pip_on_leave` enabled, Esc docks into corner PiP.
+        let mut rig_pip = Rig::in_player();
+        rig_pip.app.config.playback.pip_on_leave = true;
+        rig_pip.esc();
+        assert_eq!(rig_pip.app.route, Route::Home);
+        assert!(rig_pip.app.pip_mode);
+        assert!(rig_pip.app.playback.active);
     }
 
     #[test]
     fn p_goes_to_pip_and_back() {
         let mut rig = Rig::in_player();
+        assert!(!rig.app.config.playback.pip_on_leave);
         rig.keys("p");
         assert_eq!(rig.app.route, Route::Home);
+        assert!(rig.app.pip_mode);
+        assert!(rig.app.playback.active);
         rig.keys("p");
         assert_eq!(rig.app.route, Route::Player);
+        assert!(!rig.app.pip_mode);
     }
 
     #[test]

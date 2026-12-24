@@ -23,6 +23,7 @@ use crate::client::{DaemonBridge, DaemonReq, DaemonResp};
 use crate::theme::RunefinTheme;
 
 const HUD_IDLE: Duration = Duration::from_millis(2500);
+const SKIP_PILL_IDLE: Duration = Duration::from_secs(5);
 const REWIND_CUE: Duration = Duration::from_millis(2400);
 const SESSIONS_EVERY: Duration = Duration::from_secs(5);
 /// How long an automatic advance may take before its card gives up.
@@ -275,6 +276,9 @@ pub struct App {
     pub hud_visible: bool,
     last_sub_pos: i32,
     pub hud_last_touch: Instant,
+    /// Active intro/outro segment key and when the skip pill was last revealed.
+    pub skip_pill_segment: Option<(String, Instant)>,
+    pub skip_pill_visible: bool,
     pub last_progress_push: Instant,
     pub last_state_push: Instant,
     pub last_skipped_seg_id: Option<String>,
@@ -389,6 +393,8 @@ impl App {
             hud_visible: true,
             last_sub_pos: 100,
             hud_last_touch: Instant::now(),
+            skip_pill_segment: None,
+            skip_pill_visible: false,
             last_progress_push: Instant::now(),
             last_state_push: Instant::now(),
             last_skipped_seg_id: None,
@@ -641,8 +647,12 @@ impl App {
             self.admin_forms.mal_confirm.disarm();
         }
         self.remember_cursor(&next);
-        if self.route == Route::Player && self.playback.active {
-            self.pip_mode = true;
+        if self.route == Route::Player && self.playback.active && !self.pip_mode {
+            if self.config.playback.pip_on_leave {
+                self.pip_mode = true;
+            } else {
+                self.stop_playback_only();
+            }
         }
         if next == Route::Player {
             self.pip_mode = false;
@@ -866,8 +876,23 @@ impl App {
     }
 
     pub fn touch_hud(&mut self) {
+        let now = Instant::now();
         self.hud_visible = true;
-        self.hud_last_touch = Instant::now();
+        self.hud_last_touch = now;
+        if let Some((_, shown_at)) = &mut self.skip_pill_segment {
+            *shown_at = now;
+            self.skip_pill_visible = true;
+        }
+    }
+
+    /// Explicitly docks the active player into corner picture-in-picture and returns to browsing.
+    pub fn enter_pip(&mut self) {
+        if self.playback.active {
+            self.pip_mode = true;
+        }
+        if self.route == Route::Player {
+            self.go_back();
+        }
     }
 
     pub fn request_artwork(&mut self, item_id: &str, kind: &str, width: u32) {
@@ -1832,6 +1857,8 @@ impl App {
                     self.active_decision = Some(decision);
                     self.active_segments = segments;
                     self.last_skipped_seg_id = None;
+                    self.skip_pill_segment = None;
+                    self.skip_pill_visible = false;
                     self.scrub_preview_secs = None;
                     self.rewind_cue_banner = None;
                     self.rewind_origin_text = None;
@@ -2041,6 +2068,58 @@ impl App {
             } else {
                 tx.wake_after(wait);
             }
+        }
+
+        // Skip Intro / Credits pill: show for 5s on entering a segment, fade when idle,
+        // and reappear whenever the cursor moves or HUD shows while still inside the segment.
+        if self.route == Route::Player && self.playback.active {
+            let hud_active = self.hud_visible
+                || self.playback.paused
+                || self.dialog.is_some()
+                || self.player_popover != PlayerPopover::None
+                || self.palette.is_open()
+                || self.scrub_preview_secs.is_some();
+            if let Some(seg) = self.active_segment_at(self.playback.position_secs) {
+                let key = format!("{}:{:.1}", seg.kind, seg.start_secs);
+                let is_new =
+                    self.skip_pill_segment.as_ref().map(|(k, _)| k.as_str()) != Some(key.as_str());
+                if is_new {
+                    self.skip_pill_segment = Some((key, Instant::now()));
+                    self.skip_pill_visible = true;
+                    changed = true;
+                    tx.wake_after(SKIP_PILL_IDLE);
+                } else if hud_active {
+                    if !self.skip_pill_visible {
+                        self.skip_pill_visible = true;
+                        changed = true;
+                    }
+                    if let Some((_, shown_at)) = &mut self.skip_pill_segment {
+                        *shown_at = Instant::now();
+                    }
+                } else if let Some((_, shown_at)) = &self.skip_pill_segment {
+                    let wait = SKIP_PILL_IDLE.saturating_sub(shown_at.elapsed());
+                    if wait.is_zero() {
+                        if self.skip_pill_visible {
+                            self.skip_pill_visible = false;
+                            changed = true;
+                        }
+                    } else {
+                        if !self.skip_pill_visible {
+                            self.skip_pill_visible = true;
+                            changed = true;
+                        }
+                        tx.wake_after(wait);
+                    }
+                }
+            } else if self.skip_pill_segment.is_some() || self.skip_pill_visible {
+                self.skip_pill_segment = None;
+                self.skip_pill_visible = false;
+                changed = true;
+            }
+        } else if self.skip_pill_segment.is_some() || self.skip_pill_visible {
+            self.skip_pill_segment = None;
+            self.skip_pill_visible = false;
+            changed = true;
         }
 
         // Queue the first position directly behind Load, before telemetry goes active.
@@ -2362,7 +2441,7 @@ impl App {
         }
     }
 
-    pub fn stop_playback(&mut self) {
+    fn stop_playback_only(&mut self) {
         self.play_gen += 1;
         self.advancing_since = None;
         if self.playback.active {
@@ -2376,6 +2455,8 @@ impl App {
         self.scrub_preview_secs = None;
         self.rewind_cue_banner = None;
         self.rewind_origin_text = None;
+        self.skip_pill_segment = None;
+        self.skip_pill_visible = false;
         self.up_next_countdown = None;
         self.up_next_item = None;
         self.active_item = None;
@@ -2386,6 +2467,10 @@ impl App {
         self.playback.clip_mark_out = None;
         // The next poll sees no change to push, so tell the daemon here.
         self.send(DaemonReq::PushPlaybackState(self.playback.clone()));
+    }
+
+    pub fn stop_playback(&mut self) {
+        self.stop_playback_only();
         if self.route == Route::Player {
             self.go_back();
         }

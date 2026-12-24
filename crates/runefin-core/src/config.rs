@@ -71,6 +71,10 @@ pub struct PlaybackConfig {
     pub audio_device: Option<String>,
     /// Prefer 10-bit zero-copy DMA-BUF (`ABGR2101010`) output when available.
     pub prefer_10bit: bool,
+    /// Keep video playing in corner picture-in-picture when leaving playback via Back/Esc.
+    /// Off by default; press `P` or click PiP in the player to enter PiP explicitly.
+    #[serde(default)]
+    pub pip_on_leave: bool,
     /// Subtitle normalization settings.
     #[serde(default)]
     pub subtitles: SubtitleStyleConfig,
@@ -88,6 +92,7 @@ impl Default for PlaybackConfig {
             audio_policy: AudioDefaultPolicy::SystemDefault,
             audio_device: None,
             prefer_10bit: true,
+            pip_on_leave: false,
             subtitles: SubtitleStyleConfig::default(),
         }
     }
