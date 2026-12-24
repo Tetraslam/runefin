@@ -100,6 +100,16 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let bare = !ev.mods.shift && !ev.mods.alt;
     let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
 
+    if ev.key == Key::Function(11) && plain {
+        if !tx.key_repeat() {
+            if s.route == Route::Player {
+                s.touch_hud();
+            }
+            tx.toggle_full_screen();
+        }
+        return true;
+    }
+
     // Ctrl+K / Cmd+K toggles Command Palette from anywhere but a sheet.
     if is_primary_key(ev, 'k') && bare {
         s.chord.cancel();
@@ -421,6 +431,11 @@ fn player_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if !s.queue.is_empty() || !s.play_up_next() {
                 s.send(DaemonReq::QueuePopAndPlay);
             }
+            true
+        }
+        Some('f') => {
+            s.touch_hud();
+            tx.toggle_full_screen();
             true
         }
         Some('p') => {
@@ -1119,8 +1134,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     p.layout.compact_nav = win_w < COMPACT_W;
     let mut layer = Vec::new();
 
+    let is_full_screen = cx.is_full_screen();
     let window = if s.route == Route::Player {
-        let mut player = views::player::view_fullscreen(s, p);
+        let mut player = views::player::view_fullscreen(s, p, is_full_screen);
         player_controls(&mut player, p);
         player
     } else {
@@ -1146,7 +1162,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             Route::SyncPlay => views::syncplay::view(s, p),
             Route::Admin(tab) => views::admin::view(s, p, *tab),
             Route::Settings => views::settings::view(s, p),
-            Route::Player => views::player::view_fullscreen(s, p),
+            Route::Player => views::player::view_fullscreen(s, p, is_full_screen),
         };
 
         let body = col()

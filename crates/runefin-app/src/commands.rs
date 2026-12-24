@@ -183,6 +183,8 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
             "Appearance",
         )
         .icon(&icons::PALETTE),
+        PaletteItem::new("act:fullscreen", "Toggle fullscreen (F11)", "Window")
+            .icon(&icons::MONITOR),
         PaletteItem::new("act:shortcuts", "Show keyboard shortcuts", "Help").icon(&icons::KEYBOARD),
     ]);
     out.extend(DirectionTheme::ALL.into_iter().map(|theme| {
@@ -386,6 +388,7 @@ pub fn run(app: &mut App, id: &str, tx: &mut Tx) {
                 app.theme = RunefinTheme::ScreeningRoom;
                 tx.instant();
             }
+            "act:fullscreen" => tx.toggle_full_screen(),
             "act:shortcuts" => app.dialog = Some(Dialog::Shortcuts),
             _ => {}
         }

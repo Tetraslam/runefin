@@ -862,6 +862,7 @@ const CINEMA: &[Shortcut] = &[
     ("[", "Mark clip start"),
     ("]", "End clip and send to Zipline"),
     ("Z X", "Subtitle delay -/+ 0.1 s"),
+    ("F", "Toggle fullscreen"),
 ];
 const PANELS: &[Shortcut] = &[
     ("U", "Tracks & subtitles"),

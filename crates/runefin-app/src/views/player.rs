@@ -3,7 +3,20 @@ use std::time::Duration;
 
 use rune::tok::{TextStyle, motion};
 use rune::{
-    Color, Cursor, Drag, El, Phase, ScrollSpec, SurfaceFit, Tx, col, el, row, spacer, text,
+    Color, Cursor, Drag, El, Icon, Phase, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, spacer,
+    text,
+};
+
+static ICON_ENTER_FULLSCREEN: Icon = Icon {
+    name: "rf-enter-fullscreen",
+    view: 24.0,
+    body: r#"<path d="M4 9V5a1 1 0 0 1 1-1h4M20 9V5a1 1 0 0 0-1-1h-4M4 15v4a1 1 0 0 0 1 1h4M20 15v4a1 1 0 0 1-1 1h-4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static ICON_EXIT_FULLSCREEN: Icon = Icon {
+    name: "rf-exit-fullscreen",
+    view: 24.0,
+    body: r#"<path d="M9 4v4a1 1 0 0 1-1 1H4M15 4v4a1 1 0 0 0 1 1h4M9 20v-4a1 1 0 0 0-1-1H4M15 20v-4a1 1 0 0 1 1-1h4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 use rune_ui::Paint;
 
@@ -56,7 +69,7 @@ fn maybe_motion(el: El, p: Paint) -> El {
     }
 }
 
-pub fn view_fullscreen(s: &App, p: Paint) -> El {
+pub fn view_fullscreen(s: &App, p: Paint, full_screen: bool) -> El {
     let pb = &s.playback;
     let panel_open = s.player_popover != PlayerPopover::None;
     let hud_shown = s.hud_visible || pb.paused || panel_open || s.scrub_preview_secs.is_some();
@@ -88,6 +101,10 @@ pub fn view_fullscreen(s: &App, p: Paint) -> El {
                     if let Some(ref pl) = app.player {
                         pl.send(PlayerCmd::TogglePause);
                     }
+                })
+                .on_double_press(|app: &mut App, tx: &mut Tx| {
+                    app.touch_hud();
+                    tx.toggle_full_screen();
                 }),
         );
 
@@ -149,7 +166,7 @@ pub fn view_fullscreen(s: &App, p: Paint) -> El {
     root = root.child(build_top_hud(s, p));
 
     // Bottom feathered HUD bar (timeline + transport + cinema tools)
-    root = root.child(build_bottom_hud(s, p));
+    root = root.child(build_bottom_hud(s, p, full_screen));
 
     // A single outside press consumes the click, including over transport controls.
     // Keep this a sibling: padding, rows and the close button belong to the sheet.
@@ -511,7 +528,7 @@ fn volume_slider(s: &App, width: f32, p: Paint) -> El {
 }
 
 /// Two fixed rows, 112 pt tall in total: labels shorten with the window, never the timeline.
-fn build_bottom_hud(s: &App, p: Paint) -> El {
+fn build_bottom_hud(s: &App, p: Paint, full_screen: bool) -> El {
     let pb = &s.playback;
     let display_pos = shown_position(s);
     let remaining = shown_duration(s).map_or_else(
@@ -749,11 +766,59 @@ fn build_bottom_hud(s: &App, p: Paint) -> El {
         controls_row = controls_row.child(chapters_btn);
     }
 
+    let fs_icon = if full_screen {
+        &ICON_EXIT_FULLSCREEN
+    } else {
+        &ICON_ENTER_FULLSCREEN
+    };
+    let mut fs_btn = row()
+        .key("hud-fullscreen")
+        .h(32.0)
+        .px(if compact { 8.0 } else { 10.0 })
+        .gap(6.0)
+        .radius(8.0)
+        .center_y()
+        .backdrop_blur(14.0)
+        .fill(if full_screen {
+            Color::srgba_u8(212, 134, 62, 54)
+        } else {
+            Color::srgba_u8(20, 20, 24, 180)
+        })
+        .hover_fill(if full_screen {
+            Color::srgba_u8(212, 134, 62, 76)
+        } else {
+            Color::srgba_u8(38, 36, 34, 214)
+        })
+        .border(
+            p.hair,
+            if full_screen {
+                amber()
+            } else {
+                Color::WHITE.alpha(0.18)
+            },
+        )
+        .focus_ring(2.0, 2.0, p.spec.accent)
+        .cursor(Cursor::Pointer)
+        .label(if full_screen {
+            "Exit fullscreen"
+        } else {
+            "Fullscreen"
+        })
+        .child(icon(fs_icon, 15.0).color(if full_screen { amber() } else { ivory() }))
+        .on_press(|app: &mut App, tx: &mut Tx| {
+            app.touch_hud();
+            tx.toggle_full_screen();
+        });
+    if roomy {
+        fs_btn = fs_btn.child(keycap("F", p));
+    }
+
     controls_row = controls_row
         .child(speed_btn)
         .child(audio_out_btn)
         .child(tracks_btn)
-        .child(next_btn);
+        .child(next_btn)
+        .child(fs_btn);
 
     hud_bottom_gradient()
         .key("hud-bottom")
@@ -2827,7 +2892,13 @@ mod tests {
             });
         });
         rt.frame(1.0 / 60.0);
-        for key in ["hud-play-toggle", "hud-mute", "hud-tracks", "hud-speed"] {
+        for key in [
+            "hud-play-toggle",
+            "hud-mute",
+            "hud-tracks",
+            "hud-speed",
+            "hud-fullscreen",
+        ] {
             bounds(&rt, key);
         }
     }
