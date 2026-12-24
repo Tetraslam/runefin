@@ -1,27 +1,52 @@
-use rune::{El, Tx, row};
+use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_ui::{
-    Button, ButtonSize, Density, FactRow, Paint, Segmented, SettingsRow, SettingsSection, icons,
-    page,
+    Button, ButtonSize, Density, FactRow, Paint, Segmented, SettingsRow, SettingsSection,
+    StatusPill, Tone, icons, page,
 };
 
 use runefin_core::config::AudioDefaultPolicy;
 
 use crate::client::DaemonReq;
 use crate::state::{App, Dialog};
+use crate::theme::{ghost_action, serif};
 
 const SEG_W: f32 = 128.0;
 
 pub fn view(s: &App, p: Paint) -> El {
-    page(
-        p,
-        "settings",
-        [
-            appearance_sec(s, p),
-            playback_sec(s, p),
-            subtitles_decider_sec(s, p),
-            ecosystem_sec(s, p),
-        ],
-    )
+    col()
+        .w_full()
+        .h_full()
+        .child(
+            row()
+                .w_full()
+                .px(28.)
+                .py(18.)
+                .center_y()
+                .child(text("settings").font(serif(29., 600., 36.)).color(p.text()))
+                .child(spacer())
+                .child(
+                    ghost_action("settings-shortcuts", "Keyboard shortcuts", Some("?"), p)
+                        .on_press(|app: &mut App| app.dialog = Some(Dialog::Shortcuts)),
+                ),
+        )
+        .child(p.divider())
+        .child(
+            col()
+                .w_full()
+                .grow(1.)
+                .min_h(0.)
+                .scroll(ScrollSpec::default())
+                .child(col().w_full().px(28.).py(20.).child(page(
+                    p,
+                    "settings",
+                    [
+                        appearance_sec(s, p),
+                        playback_sec(s, p),
+                        subtitles_decider_sec(s, p),
+                        ecosystem_sec(s, p),
+                    ],
+                ))),
+        )
 }
 
 fn appearance_sec(s: &App, p: Paint) -> El {
@@ -45,7 +70,7 @@ fn appearance_sec(s: &App, p: Paint) -> El {
         )
         .row(
             SettingsRow::new("set-dark", "Room lighting")
-                .description("Screening Room dark by default, or archival program paper light.")
+                .description("Choose dark for the screening room or light for a paper background.")
                 .control(
                     Segmented::new("set-dark-seg", &["Light", "Dark"], Some(dark_idx))
                         .fit()
@@ -92,7 +117,15 @@ fn playback_sec(s: &App, p: Paint) -> El {
     SettingsSection::new("set-playback", "Playback & Performance")
         .row(
             SettingsRow::new("set-audio-pol", "Audio output on play")
-                .description("Default uses your system PipeWire sink; manual switches only override when your system didn't switch automatically.")
+                .description(match pb.audio_policy {
+                    AudioDefaultPolicy::SystemDefault => "Follow the current PipeWire output.",
+                    AudioDefaultPolicy::RememberLastManual => {
+                        "Reuse the last output you chose in the player."
+                    }
+                    AudioDefaultPolicy::PinnedDevice => {
+                        "Start each title on the device selected below."
+                    }
+                })
                 .control(
                     Segmented::new(
                         "set-audio-pol-seg",
@@ -131,7 +164,7 @@ fn playback_sec(s: &App, p: Paint) -> El {
         )
         .row(
             SettingsRow::new("set-buf-pause", "Keep buffering while paused")
-                .description("Continues pulling stream data into RAM cache when paused so playback never stutters on resume.")
+                .description("Keep filling the memory cache for a quicker resume.")
                 .switch(pb.buffer_on_pause, |app: &mut App, on| {
                     app.config.playback.buffer_on_pause = on;
                     app.send(DaemonReq::SaveConfig(app.config.clone()));
@@ -139,8 +172,8 @@ fn playback_sec(s: &App, p: Paint) -> El {
                 .build(p),
         )
         .row(
-            SettingsRow::new("set-10bit", "10-bit zero-copy DMA-BUF (ABGR2101010)")
-                .description("Preferred output format for 10-bit HEVC anime and HDR content into Rune Vulkan.")
+            SettingsRow::new("set-10bit", "Prefer 10-bit DMA-BUF")
+                .description("Use zero-copy ABGR2101010 output for 10-bit HEVC and HDR.")
                 .switch(pb.prefer_10bit, |app: &mut App, on| {
                     app.config.playback.prefer_10bit = on;
                     app.send(DaemonReq::SaveConfig(app.config.clone()));
@@ -169,15 +202,30 @@ fn playback_sec(s: &App, p: Paint) -> El {
 }
 
 fn subtitles_decider_sec(s: &App, p: Paint) -> El {
-    let decider_ready = s.config.resolve_decider_key().is_some();
+    let (status, tone, detail) = if !s.config.decider.enabled {
+        (
+            "off",
+            Tone::Muted,
+            "Use local rules to choose audio and subtitles.",
+        )
+    } else if s.config.resolve_decider_key().is_some() {
+        (
+            "configured",
+            Tone::Success,
+            "Prefer original audio and full English subtitles. Save choices per series.",
+        )
+    } else {
+        (
+            "local fallback",
+            Tone::Warning,
+            "Add an OpenRouter key to ~/.config/runefin/decider.json to enable automatic selection.",
+        )
+    };
     SettingsSection::new("set-brain", "Track Brain & Subtitles")
         .row(
             SettingsRow::new("set-decider", "pplx-decider automatic track selection")
-                .description(if decider_ready {
-                    "Active (~perplexity/pplx-decider-flash-latest via OpenRouter). Picks original audio + cleanest full English subs and caches per series."
-                } else {
-                    "Heuristic active. Add an OpenRouter key in ~/.config/runefin/decider.json or ~/.config/post/decider.json to enable pplx-decider."
-                })
+                .tag(StatusPill::new(status).tone(tone).build(p))
+                .description(detail)
                 .switch(s.config.decider.enabled, |app: &mut App, on| {
                     app.config.decider.enabled = on;
                     app.send(DaemonReq::SaveConfig(app.config.clone()));
@@ -186,7 +234,9 @@ fn subtitles_decider_sec(s: &App, p: Paint) -> El {
         )
         .row(
             SettingsRow::new("set-ass", "Preserve ASS/SSA anime typesetting")
-                .description("Never overrides styled ASS subtitles; normalizes only plain SRT/VTT tracks.")
+                .description(
+                    "Never overrides styled ASS subtitles; normalizes only plain SRT/VTT tracks.",
+                )
                 .switch(
                     s.config.playback.subtitles.respect_ass_typesetting,
                     |app: &mut App, on| {
@@ -213,12 +263,12 @@ fn ecosystem_sec(s: &App, p: Paint) -> El {
         )
         .row(
             SettingsRow::new("set-mal", "MyAnimeList sync (mal-sync)")
-                .description("Runs your ~/Programming/mal-sync Jellyfin fetch/dry-run workflow.")
+                .description("Fetch Jellyfin history, then preview the changes without updating MyAnimeList.")
                 .control(
                     row()
                         .gap(8.0)
                         .child(
-                            Button::new("Fetch MAL review")
+                            Button::new("Fetch review")
                                 .key("set-mal-fetch")
                                 .size(ButtonSize::Small)
                                 .on_press(|app: &mut App| {
@@ -227,7 +277,7 @@ fn ecosystem_sec(s: &App, p: Paint) -> El {
                                 .build(p),
                         )
                         .child(
-                            Button::new("Dry-run apply")
+                            Button::new("Dry run")
                                 .key("set-mal-apply")
                                 .size(ButtonSize::Small)
                                 .on_press(|app: &mut App| {

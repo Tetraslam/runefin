@@ -1,6 +1,6 @@
 use rune::{El, ScrollSpec, TextEdit, col, el, row, spacer, text};
 use rune_ui::{
-    Button, ButtonSize, ButtonTone, Callout, ConfirmButton, EmptyState, FactRow, ListRow, Paint,
+    Button, ButtonSize, ButtonTone, Callout, ConfirmButton, EmptyState, FactRow, Paint,
     SettingsRow, SettingsSection, StatusPill, SurfaceLevel, TabBar, TabItem, Tone, icons, surface,
 };
 
@@ -8,6 +8,10 @@ use runefin_core::models::{AdminOverview, format_duration};
 
 use crate::client::DaemonReq;
 use crate::state::{AdminTab, App, Dialog, Route};
+use crate::theme::{
+    GUT, clean_display_title, floating_sheet, ghost_action, mono, num, primary_cta, sans, serif,
+    serif_i,
+};
 
 pub fn view(s: &App, p: Paint, tab: AdminTab) -> El {
     let tab_items = vec![
@@ -29,7 +33,7 @@ pub fn view(s: &App, p: Paint, tab: AdminTab) -> El {
                 .pb(10.0)
                 .gap(12.0)
                 .center_y()
-                .child(text("admin · tetrapod").font(p.headline()).color(p.text()))
+                .child(text("tetrapod").font(serif(29., 600., 36.)).color(p.text()))
                 .child(
                     s.admin
                         .as_ref()
@@ -42,19 +46,12 @@ pub fn view(s: &App, p: Paint, tab: AdminTab) -> El {
                 )
                 .child(spacer())
                 .child(
-                    Button::new("Scan all libraries")
-                        .key("admin-scan")
-                        .tone(ButtonTone::Primary)
-                        .size(ButtonSize::Small)
-                        .on_press(|app: &mut App| app.send(DaemonReq::AdminScan))
-                        .build(p),
+                    ghost_action("admin-refresh", "Refresh", None, p)
+                        .on_press(|app: &mut App| app.send(DaemonReq::FetchAdminOverview)),
                 )
                 .child(
-                    Button::new("Refresh")
-                        .key("admin-refresh")
-                        .size(ButtonSize::Small)
-                        .on_press(|app: &mut App| app.send(DaemonReq::FetchAdminOverview))
-                        .build(p),
+                    primary_cta("admin-scan", "Scan all libraries", None, p)
+                        .on_press(|app: &mut App| app.send(DaemonReq::AdminScan)),
                 ),
         )
         .child(
@@ -101,15 +98,77 @@ pub fn view(s: &App, p: Paint, tab: AdminTab) -> El {
     )
 }
 
+fn meter(p: Paint, fraction: f64) -> El {
+    el().w_full()
+        .h(3.)
+        .radius(1.5)
+        .fill(p.spec.ink.alpha(0.1))
+        .child(
+            el().h_full()
+                .w_frac(fraction.clamp(0., 1.) as f32)
+                .radius(1.5)
+                .fill(p.spec.accent),
+        )
+}
+
 fn daily_ops(ov: &AdminOverview, p: Paint) -> El {
-    let mut c = col().w_full().px(28.0).py(20.0).gap(20.0);
+    let active = ov
+        .sessions
+        .iter()
+        .filter(|s| s.now_playing_id.is_some() || s.now_playing_name.is_some())
+        .count();
+    let mut metrics = row().w_full().center_y();
+    for (i, (label, value, ink)) in [
+        (
+            "ACTIVE STREAMS",
+            active,
+            if active > 0 { p.spec.accent } else { p.text() },
+        ),
+        (
+            "TRANSCODING",
+            ov.transcoding_count,
+            if ov.transcoding_count > 0 {
+                p.danger()
+            } else {
+                p.text()
+            },
+        ),
+        ("USERS", ov.users.len(), p.text()),
+        ("PLUGINS", ov.plugins.len(), p.text()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i > 0 {
+            metrics = metrics.child(el().w(1.).h(44.).fill(p.spec.border));
+        }
+        metrics = metrics.child(
+            col()
+                .w(0.)
+                .grow(1.)
+                .px(16.)
+                .gap(4.)
+                .child(text(label).font(mono(10.5, 500., 14.)).color(p.muted()))
+                .child(
+                    text(value.to_string())
+                        .font(num(22.0, 600.0, 26.0))
+                        .color(ink),
+                ),
+        );
+    }
+    let mut c = col()
+        .w_full()
+        .px(28.0)
+        .py(20.0)
+        .gap(20.0)
+        .child(floating_sheet(p).w_full().py(16.).child(metrics));
 
     if ov.transcoding_count > 0 {
         c = c.child(
             Callout::danger(
                 "transcode-alert",
                 format!(
-                    "{} active session(s) transcoding on Graviton (CPU-only)",
+                    "Graviton is transcoding on CPU · {} active",
                     ov.transcoding_count
                 ),
             )
@@ -120,55 +179,97 @@ fn daily_ops(ov: &AdminOverview, p: Paint) -> El {
 
     let mut sess_section = col()
         .w_full()
-        .gap(8.0)
+        .gap(GUT)
         .child(p.section_label("active sessions & direct-play telemetry"));
     if ov.sessions.is_empty() {
         sess_section = sess_section.child(
-            text("no active Jellyfin sessions right now.")
-                .font(p.description())
+            text("No active sessions.")
+                .font(serif_i(17., 450., 23.))
                 .color(p.muted()),
         );
     } else {
         for sess in &ov.sessions {
-            let title = format!(
-                "{} · {} ({})",
-                sess.user_name, sess.device_name, sess.client
-            );
-            let playing = match &sess.now_playing_name {
-                Some(n) => format!(
-                    "{}{}  ({} / {})",
-                    sess.now_playing_series
-                        .as_deref()
-                        .map(|sn| format!("{sn} — "))
-                        .unwrap_or_default(),
-                    n,
-                    format_duration(sess.position_secs),
-                    format_duration(sess.runtime_secs)
-                ),
-                None => "idle".into(),
-            };
-            let (tag_label, tag_tone) = if sess.is_transcoding {
-                (
-                    format!(
-                        "TRANSCODE ({})",
-                        sess.transcode_reasons
-                            .first()
-                            .map(String::as_str)
-                            .unwrap_or("cpu")
-                    ),
-                    Tone::Danger,
-                )
-            } else if sess.now_playing_name.is_some() {
-                ("direct play".into(), Tone::Success)
+            let playing = sess.now_playing_name.is_some() || sess.now_playing_id.is_some();
+            let (label, tone) = if sess.is_transcoding {
+                ("transcode", Tone::Danger)
+            } else if !playing {
+                ("idle", Tone::Muted)
+            } else if sess.play_method.eq_ignore_ascii_case("DirectStream") {
+                ("direct stream", Tone::Success)
             } else {
-                ("idle".into(), Tone::Muted)
+                ("direct play", Tone::Success)
             };
-            sess_section = sess_section.child(
-                ListRow::new(format!("sess-{}", sess.id), title)
-                    .secondary(playing)
-                    .tag(tag_label, tag_tone)
-                    .build(p),
-            );
+            let mut card = col()
+                .key(format!("sess-{}", sess.id))
+                .w_full()
+                .px(16.)
+                .py(13.)
+                .gap(9.)
+                .fill(p.spec.bg_card)
+                .radius(p.m.radii.md)
+                .border(1., p.spec.border)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.)
+                        .center_y()
+                        .child(
+                            text(sess.user_name.clone())
+                                .font(sans(13., 600., 18.))
+                                .color(p.text()),
+                        )
+                        .child(
+                            text(format!("{} · {}", sess.client, sess.device_name))
+                                .font(p.meta())
+                                .color(p.muted())
+                                .grow(1.)
+                                .min_w(0.)
+                                .truncate(),
+                        )
+                        .child(StatusPill::new(label).tone(tone).build(p)),
+                );
+            if playing {
+                let title =
+                    clean_display_title(sess.now_playing_name.as_deref().unwrap_or("Untitled"));
+                let title = match &sess.now_playing_series {
+                    Some(series) => format!("{series} · {title}"),
+                    None => title,
+                };
+                let mut clock = format_duration(sess.position_secs);
+                if sess.runtime_secs > 0. {
+                    clock.push_str(&format!(" / {}", format_duration(sess.runtime_secs)));
+                }
+                if sess.is_paused {
+                    clock.insert_str(0, "paused · ");
+                }
+                card = card.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(12.)
+                        .child(
+                            text(title)
+                                .font(serif(19., 550., 24.))
+                                .color(p.text())
+                                .grow(1.)
+                                .min_w(0.)
+                                .truncate(),
+                        )
+                        .child(text(clock).font(mono(11.5, 500., 16.)).color(p.muted())),
+                );
+                if sess.runtime_secs > 0. {
+                    card = card.child(meter(p, sess.position_secs / sess.runtime_secs));
+                }
+            }
+            if sess.is_transcoding && !sess.transcode_reasons.is_empty() {
+                card = card.child(
+                    text(sess.transcode_reasons.join(" · "))
+                        .font(p.meta())
+                        .color(p.danger())
+                        .wrap(),
+                );
+            }
+            sess_section = sess_section.child(card);
         }
     }
     c = c.child(sess_section);
@@ -193,28 +294,16 @@ fn daily_ops(ov: &AdminOverview, p: Paint) -> El {
 }
 
 fn users_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
-    let c = col().w_full().px(28.0).py(20.0).gap(16.0).child(
-        row()
-            .w_full()
-            .center_y()
-            .child(p.section_label("users & playback policies"))
-            .child(spacer())
-            .child(
-                Button::new("+ New user")
-                    .key("admin-new-user")
-                    .tone(ButtonTone::Primary)
-                    .size(ButtonSize::Small)
-                    .on_press(|app: &mut App| {
-                        app.admin_forms.new_user_name = TextEdit::new("");
-                        app.admin_forms.new_user_password = TextEdit::new("");
-                        app.admin_forms.new_user_error = None;
-                        app.dialog = Some(Dialog::CreateUser);
-                    })
-                    .build(p),
-            ),
-    );
-
-    let mut sec = SettingsSection::new("admin-users-sec", "Accounts");
+    let add_user = primary_cta("admin-new-user", "+ New user", None, p)
+        .h(30.)
+        .on_press(|app: &mut App| {
+            app.admin_forms.new_user_name = TextEdit::new("");
+            app.admin_forms.new_user_password = TextEdit::new("").secure();
+            app.admin_forms.new_user_error = None;
+            app.dialog = Some(Dialog::CreateUser);
+        });
+    let mut sec =
+        SettingsSection::new("admin-users-sec", "Accounts & playback policies").accessory(add_user);
     for u in &ov.users {
         let uid_admin = u.id.clone();
         let next_admin = !u.is_admin;
@@ -230,18 +319,28 @@ fn users_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
             .unwrap_or_default();
 
         let desc = format!(
-            "admin: {} · video transcoding: {} · remote: {}",
-            if u.is_admin { "yes" } else { "no" },
+            "{} · {}",
             if u.enable_video_transcoding {
-                "allowed"
+                "transcode allowed"
             } else {
-                "blocked"
+                "transcode blocked"
             },
-            if u.enable_remote_access { "yes" } else { "no" }
+            if u.enable_remote_access {
+                "remote access"
+            } else {
+                "local only"
+            }
         );
-
-        let is_self = u.name.eq_ignore_ascii_case(&s.config.jellyfin_user);
-        let mut controls = row().gap(8.0).center_y().child(
+        let mut badges = row().gap(6.).center_y().child(
+            StatusPill::new(if u.is_admin { "admin" } else { "viewer" })
+                .tone(Tone::Neutral)
+                .build(p),
+        );
+        if u.is_disabled {
+            badges = badges.child(StatusPill::new("disabled").tone(Tone::Danger).build(p));
+        }
+        let is_self = u.name.eq_ignore_ascii_case(s.config.jellyfin_user.trim());
+        let mut controls = row().gap(GUT).center_y().child(
             Button::new(if u.enable_video_transcoding {
                 "Block transcode"
             } else {
@@ -260,7 +359,7 @@ fn users_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
             .build(p),
         );
         if is_self {
-            controls = controls.child(
+            badges = badges.child(
                 StatusPill::new("current account")
                     .tone(Tone::Accent)
                     .build(p),
@@ -307,55 +406,101 @@ fn users_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
 
         sec = sec.row(
             SettingsRow::new(format!("user-row-{}", u.id), u.name.clone())
+                .tag(badges)
                 .description(desc)
                 .control(controls)
                 .build(p),
         );
     }
 
-    c.child(sec.build(p))
+    col().w_full().px(28.).py(20.).child(sec.build(p))
 }
 
 fn tasks_tab(ov: &AdminOverview, p: Paint) -> El {
-    let mut sec = SettingsSection::new("admin-tasks-sec", "Scheduled tasks");
+    let mut groups = std::collections::BTreeMap::new();
     for t in &ov.tasks {
-        let tid = t.id.clone();
-        let is_running = t.state.eq_ignore_ascii_case("Running");
-        let desc = match (t.current_progress_percentage, &t.last_execution_status) {
-            (Some(pct), _) if is_running => format!("{} · running ({pct:.0}%)", t.category),
-            (_, Some(st)) => format!("{} · last: {st} — {}", t.category, t.description),
-            _ => format!("{} — {}", t.category, t.description),
-        };
-        let btn = if is_running {
-            Button::new("Stop")
-                .key(format!("task-stop-{}", t.id))
-                .size(ButtonSize::Small)
-                .tone(ButtonTone::Danger)
-                .on_press(move |app: &mut App| app.send(DaemonReq::AdminTaskStop(tid.clone())))
-                .build(p)
-        } else {
-            Button::new("Run")
-                .key(format!("task-run-{}", t.id))
-                .size(ButtonSize::Small)
-                .on_press(move |app: &mut App| app.send(DaemonReq::AdminTaskRun(tid.clone())))
-                .build(p)
-        };
-        sec = sec.row(
-            SettingsRow::new(format!("task-{}", t.id), t.name.clone())
-                .description(desc)
-                .control(btn)
-                .build(p),
-        );
+        groups
+            .entry(t.category.as_str())
+            .or_insert_with(Vec::new)
+            .push(t);
     }
-    col().w_full().px(28.0).py(20.0).child(sec.build(p))
+    let mut body = col().w_full().px(28.).py(20.).gap(18.);
+    for (category, tasks) in groups {
+        let mut sec = SettingsSection::new(
+            format!("admin-tasks-{category}"),
+            if category.is_empty() {
+                "Other"
+            } else {
+                category
+            },
+        );
+        for t in tasks {
+            let tid = t.id.clone();
+            let is_running = t.state.eq_ignore_ascii_case("Running");
+            let btn = if is_running {
+                Button::new("Stop")
+                    .key(format!("task-stop-{}", t.id))
+                    .size(ButtonSize::Small)
+                    .tone(ButtonTone::Danger)
+                    .on_press(move |app: &mut App| app.send(DaemonReq::AdminTaskStop(tid.clone())))
+                    .build(p)
+            } else {
+                Button::new("Run")
+                    .key(format!("task-run-{}", t.id))
+                    .size(ButtonSize::Small)
+                    .on_press(move |app: &mut App| app.send(DaemonReq::AdminTaskRun(tid.clone())))
+                    .build(p)
+            };
+            let mut task = SettingsRow::new(format!("task-{}", t.id), t.name.clone())
+                .description(t.description.clone())
+                .control(btn);
+            let pct = t
+                .current_progress_percentage
+                .filter(|n| n.is_finite())
+                .map(|n| n.clamp(0., 100.));
+            if is_running {
+                task = task.tag(
+                    StatusPill::new(
+                        pct.map_or_else(|| "running".into(), |n| format!("running · {n:.0}%")),
+                    )
+                    .tone(Tone::Accent)
+                    .build(p),
+                );
+            } else if let Some(last) = &t.last_execution_status {
+                task = task.tag(
+                    StatusPill::new(format!("last: {last}"))
+                        .tone(if last.eq_ignore_ascii_case("Failed") {
+                            Tone::Danger
+                        } else {
+                            Tone::Muted
+                        })
+                        .build(p),
+                );
+            }
+            let mut line = col().w_full().child(task.build(p));
+            if is_running && let Some(n) = pct {
+                line = line.child(meter(p, n / 100.));
+            }
+            sec = sec.row(line);
+        }
+        body = body.child(sec.build(p));
+    }
+    body
 }
 
 fn keys_plugins_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
-    let mut key_sec = SettingsSection::new("admin-keys-sec", "API keys");
-    for k in &ov.api_keys {
+    let create = primary_cta("admin-new-key", "+ Create API key", None, p)
+        .h(30.)
+        .on_press(|app: &mut App| {
+            app.admin_forms.new_key_app = TextEdit::new("");
+            app.admin_forms.new_key_error = None;
+            app.dialog = Some(Dialog::CreateApiKey);
+        });
+    let mut key_sec = SettingsSection::new("admin-keys-sec", "API keys").accessory(create);
+    for (idx, k) in ov.api_keys.iter().enumerate() {
         let tok = k.access_token.clone();
         let tok_state = k.access_token.clone();
-        let masked = if tok.len() > 8 {
+        let masked = if tok.is_ascii() && tok.len() > 8 {
             format!("{}••••{}", &tok[..4], &tok[tok.len() - 4..])
         } else {
             "••••".into()
@@ -368,14 +513,14 @@ fn keys_plugins_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
             .unwrap_or_default();
 
         key_sec = key_sec.row(
-            SettingsRow::new(format!("key-{}", k.access_token), k.app_name.clone())
+            SettingsRow::new(format!("key-{idx}"), k.app_name.clone())
                 .description(format!(
                     "{masked} · created {}",
-                    &k.date_created[..k.date_created.len().min(10)]
+                    k.date_created.chars().take(10).collect::<String>()
                 ))
                 .control(
                     ConfirmButton::new(
-                        format!("key-rev-{}", k.access_token),
+                        format!("key-rev-{idx}"),
                         "Revoke",
                         confirm_st,
                         move |app: &mut App| {
@@ -418,32 +563,13 @@ fn keys_plugins_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
         .px(28.0)
         .py(20.0)
         .gap(20.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(p.section_label("api keys"))
-                .child(spacer())
-                .child(
-                    Button::new("+ Create API key")
-                        .key("admin-new-key")
-                        .tone(ButtonTone::Primary)
-                        .size(ButtonSize::Small)
-                        .on_press(|app: &mut App| {
-                            app.admin_forms.new_key_app = TextEdit::new("");
-                            app.admin_forms.new_key_error = None;
-                            app.dialog = Some(Dialog::CreateApiKey);
-                        })
-                        .build(p),
-                ),
-        )
         .child(key_sec.build(p))
         .child(plugin_sec.build(p))
 }
 
 fn logs_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
-    let mut files_row = row().gap(8.0).wrap();
-    for log in ov.logs.iter().take(10) {
+    let mut files_row = row().gap(GUT).wrap();
+    for log in &ov.logs {
         let name = log.name.clone();
         let selected = s.admin_forms.selected_log.as_deref() == Some(&log.name);
         files_row = files_row.child(
@@ -462,23 +588,43 @@ fn logs_tab(s: &App, ov: &AdminOverview, p: Paint) -> El {
         );
     }
 
+    let mut lines = col().w_full().gap(3.);
+    if s.admin_forms.log_content.is_empty() {
+        lines = lines.child(
+            text(if s.admin_forms.selected_log.is_some() {
+                "This log is empty."
+            } else {
+                "Select a file to read its last 180 lines."
+            })
+            .font(p.description())
+            .color(p.muted()),
+        );
+    }
+    for line in s.admin_forms.log_content.lines() {
+        let color = if line.contains("[ERR]") || line.contains("[FTL]") {
+            p.danger()
+        } else if line.contains("[WRN]") {
+            p.tone_mark(Tone::Warning)
+        } else {
+            p.text()
+        };
+        lines = lines.child(
+            text(line.to_owned())
+                .w_full()
+                .font(mono(12., 400., 19.))
+                .color(color)
+                .wrap(),
+        );
+    }
     let log_box = surface::apply(
         col()
             .w_full()
             .padding(16.0)
             .fill(p.spec.bg_card)
             .border(p.hair.max(1.0), p.spec.border)
-            .child(
-                text(if s.admin_forms.log_content.is_empty() {
-                    "select a log file above to tail the latest 180 lines from tetrapod."
-                        .to_string()
-                } else {
-                    s.admin_forms.log_content.clone()
-                })
-                .font(p.mono())
-                .color(p.text())
-                .wrap(),
-            ),
+            .max_h(510.)
+            .scroll(ScrollSpec::default())
+            .child(lines),
         p,
         SurfaceLevel::Card,
         p.m.radii.md,

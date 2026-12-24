@@ -3,7 +3,47 @@ use rune_ui::{Button, ButtonSize, ButtonTone, EmptyState, ListRow, Paint, TextFi
 
 use crate::client::DaemonReq;
 use crate::state::App;
-use crate::views::library::poster_grid;
+use crate::theme::{floating_sheet, ghost_action, primary_cta, sans, serif};
+
+fn create_room(app: &mut App, tx: &mut rune::Tx) {
+    let name = app.syncplay_new_room.text.trim();
+    if name.is_empty() {
+        app.toast("Enter a room name", None, tx);
+        return;
+    }
+    app.send(DaemonReq::SyncPlayCreate(name.to_owned()));
+    tx.blur();
+}
+
+fn find_movies(app: &mut App, tx: &mut rune::Tx) {
+    let runtime = app.room_max_mins.text.trim();
+    let max_runtime_mins = if runtime.is_empty() {
+        None
+    } else if let Ok(n) = runtime.parse::<f64>()
+        && n.is_finite()
+        && n > 0.
+    {
+        Some(n)
+    } else {
+        app.toast("Enter a positive runtime in minutes", None, tx);
+        return;
+    };
+    let other_users = app
+        .room_other_users
+        .text
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    app.send(DaemonReq::RoomFilter {
+        other_users,
+        max_runtime_mins,
+        exclude_anime: app.room_exclude_anime,
+        movies_only: true,
+    });
+    tx.blur();
+}
 
 pub fn view(s: &App, p: Paint) -> El {
     let header = row()
@@ -14,23 +54,13 @@ pub fn view(s: &App, p: Paint) -> El {
         .center_y()
         .child(
             text("syncplay & room night")
-                .font(p.headline())
+                .font(serif(29., 600., 36.))
                 .color(p.text()),
         )
         .child(spacer())
         .child(
-            Button::new("Leave room")
-                .key("sp-leave")
-                .size(ButtonSize::Small)
-                .on_press(|app: &mut App| app.send(DaemonReq::SyncPlayLeave))
-                .build(p),
-        )
-        .child(
-            Button::new("Refresh")
-                .key("sp-refresh")
-                .size(ButtonSize::Small)
-                .on_press(|app: &mut App| app.send(DaemonReq::FetchSyncPlay))
-                .build(p),
+            ghost_action("sp-refresh", "Refresh", None, p)
+                .on_press(|app: &mut App| app.send(DaemonReq::FetchSyncPlay)),
         );
 
     let create_row = row()
@@ -38,32 +68,24 @@ pub fn view(s: &App, p: Paint) -> El {
         .gap(10.0)
         .center_y()
         .child(
-            rune::el().w(280.0).child(
+            rune::el().grow(1.).min_w(0.).child(
                 TextField::new("sp-room-name", &s.syncplay_new_room, |app: &mut App| {
                     &mut app.syncplay_new_room
                 })
-                .placeholder("room name (e.g. softmax movie night)")
+                .placeholder("Room name")
+                .on_submit(create_room)
                 .build(p),
             ),
         )
         .child(
-            Button::new("Create SyncPlay room")
-                .key("sp-create")
-                .tone(ButtonTone::Primary)
-                .on_press(|app: &mut App| {
-                    let name = app.syncplay_new_room.text.trim().to_string();
-                    if !name.is_empty() {
-                        app.send(DaemonReq::SyncPlayCreate(name));
-                    }
-                })
-                .build(p),
+            primary_cta("sp-create", "Create SyncPlay room", None, p)
+                .h(34.)
+                .on_press(create_room),
         );
 
     let groups_el = if s.syncplay_groups.is_empty() {
         EmptyState::new("sp-empty", &icons::GLOBE, "No active SyncPlay rooms")
-            .description(
-                "Create a room above to watch in sync with housemates or friends on tetrapod.",
-            )
+            .description("Create a room to watch together on tetrapod.")
             .build(p)
     } else {
         let mut c = col().w_full().gap(4.0);
@@ -97,97 +119,108 @@ pub fn view(s: &App, p: Paint) -> El {
         c
     };
 
-    let room_controls = row()
+    let room_fields = row()
         .w_full()
-        .gap(10.0)
+        .gap(12.)
         .child(
-            rune::el().w(220.0).child(
+            rune::el().min_w(0.).grow(1.).child(
                 TextField::new("room-users", &s.room_other_users, |app: &mut App| {
                     &mut app.room_other_users
                 })
                 .label("Also unwatched by")
                 .placeholder("arav, bill")
+                .on_submit(find_movies)
                 .build(p),
             ),
         )
         .child(
-            rune::el().w(120.0).child(
+            rune::el().w(150.).child(
                 TextField::new("room-mins", &s.room_max_mins, |app: &mut App| {
                     &mut app.room_max_mins
                 })
-                .label("Max runtime (m)")
-                .placeholder("135")
+                .label("Max runtime (min)")
+                .placeholder("Any length")
+                .on_submit(find_movies)
                 .build(p),
-            ),
-        )
-        .child(
-            rune::el().pt(22.0).child(
-                Button::new(if s.room_exclude_anime {
-                    "Exclude anime: On"
-                } else {
-                    "Exclude anime: Off"
-                })
-                .key("room-anime-toggle")
-                .size(ButtonSize::Small)
-                .on_press(|app: &mut App| app.room_exclude_anime = !app.room_exclude_anime)
-                .build(p),
-            ),
-        )
-        .child(
-            rune::el().pt(22.0).child(
-                Button::new("Find movies for room")
-                    .key("room-find")
-                    .tone(ButtonTone::Primary)
-                    .on_press(|app: &mut App| {
-                        let others: Vec<String> = app
-                            .room_other_users
-                            .text
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string)
-                            .collect();
-                        let max_mins = app.room_max_mins.text.trim().parse::<f64>().ok();
-                        app.send(DaemonReq::RoomFilter {
-                            other_users: others,
-                            max_runtime_mins: max_mins,
-                            exclude_anime: app.room_exclude_anime,
-                            movies_only: true,
-                        });
-                    })
-                    .build(p),
             ),
         );
-
-    let body = col()
+    let room_actions = row()
         .w_full()
-        .px(28.0)
-        .py(20.0)
-        .gap(24.0)
+        .center_y()
+        .gap(10.)
         .child(
-            col()
-                .w_full()
-                .gap(12.0)
-                .child(p.section_label("active syncplay groups"))
+            Button::new(if s.room_exclude_anime {
+                "Anime excluded"
+            } else {
+                "Anime included"
+            })
+            .key("room-anime-toggle")
+            .size(ButtonSize::Small)
+            .on_press(|app: &mut App| app.room_exclude_anime = !app.room_exclude_anime)
+            .build(p),
+        )
+        .child(spacer())
+        .child(
+            primary_cta("room-find", "Find movies for room", None, p)
+                .h(34.)
+                .on_press(find_movies),
+        );
+    let card = || floating_sheet(p).w_full().padding(20.).gap(14.);
+    let mut body = col()
+        .w_full()
+        .px(28.)
+        .py(20.)
+        .gap(24.)
+        .child(
+            card()
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(
+                            text(format!("SyncPlay rooms · {}", s.syncplay_groups.len()))
+                                .font(sans(15., 600., 20.))
+                                .color(p.text()),
+                        )
+                        .child(spacer())
+                        .child(
+                            ghost_action("sp-leave", "Leave room", None, p)
+                                .on_press(|app: &mut App| app.send(DaemonReq::SyncPlayLeave)),
+                        ),
+                )
                 .child(create_row)
+                .child(p.divider())
                 .child(groups_el),
         )
-        .child(p.divider())
         .child(
-            col()
-                .w_full()
-                .gap(14.0)
-                .child(p.section_label("room-night picker"))
-                .child(room_controls)
-                .child(if s.room_results.is_empty() {
-                    text("pick who's in the room and click Find movies to filter unwatched titles across accounts.")
-                        .font(p.description())
-                        .color(p.muted())
-                } else {
-                    poster_grid(s, p, &s.room_results, "room", false)
-                }),
+            card()
+                .child(
+                    text("Room-night picker")
+                        .font(sans(15., 600., 20.))
+                        .color(p.text()),
+                )
+                .child(
+                    text(
+                        "Find movies nobody has watched. Separate Jellyfin usernames with commas.",
+                    )
+                    .font(p.description())
+                    .color(p.muted())
+                    .wrap(),
+                )
+                .child(room_fields)
+                .child(room_actions),
         );
-
+    if !s.room_results.is_empty() {
+        body = body
+            .child(p.section_label(&format!("{} matches", s.room_results.len())))
+            .child(crate::views::library::poster_grid(
+                s,
+                p,
+                &s.room_results,
+                "room",
+                false,
+            ));
+    }
     col()
         .w_full()
         .h_full()
@@ -195,8 +228,9 @@ pub fn view(s: &App, p: Paint) -> El {
         .child(p.divider())
         .child(
             col()
-                .grow(1.0)
-                .min_h(0.0)
+                .w_full()
+                .grow(1.)
+                .min_h(0.)
                 .scroll(ScrollSpec::default())
                 .child(body),
         )
