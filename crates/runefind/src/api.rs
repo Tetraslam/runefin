@@ -957,7 +957,8 @@ async fn post_mal_sync(
     Json(req): Json<MalSyncBody>,
 ) -> Response {
     let eco = state.config.read().await.ecosystem.clone();
-    let res = tokio::task::spawn_blocking(move || ecosystem::run_mal_sync(&eco, req.apply)).await;
+    let res =
+        tokio::task::spawn_blocking(move || ecosystem::run_mal_sync(&eco, req.apply, true)).await;
     match res {
         Ok(Ok(out)) => Json(json!({ "ok": true, "output": out })).into_response(),
         Ok(Err(e)) => api_err(e),
