@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -7,6 +7,17 @@ use serde_json::{Value, json};
 use runefin_core::config::Config;
 use runefin_core::models::{format_duration, format_runtime_short};
 
+mod api;
+mod control;
+mod format;
+use format::Page;
+mod power;
+mod resolve;
+#[cfg(test)]
+mod tests;
+use api::Api;
+use resolve::{finite, nonnegative, parse_deeplink, resolve_item, seek, subtitle};
+
 #[derive(Parser)]
 #[command(
     name = "runefin",
@@ -14,7 +25,7 @@ use runefin_core::models::{format_duration, format_runtime_short};
     version
 )]
 struct Cli {
-    /// Emit raw machine-readable JSON output for every command
+    /// Emit machine-readable JSON output for every command
     #[arg(long, global = true)]
     json: bool,
 
@@ -33,7 +44,10 @@ enum Commands {
     /// Trigger an immediate Jellyfin catalog sync into runefind SQLite
     Sync,
     /// Show Home shelves (hero, continue watching, next up, queue)
-    Home,
+    Home {
+        #[arg(long)]
+        compact: bool,
+    },
     /// List libraries or items inside a library
     List {
         /// Library name/id (`movies`, `shows`, `youtube`) or `continue`, `next-up`, `recent`
@@ -41,23 +55,40 @@ enum Commands {
         target: String,
         #[arg(long)]
         unwatched: bool,
-        #[arg(long, default_value = "title")]
-        sort: String,
+        #[arg(long,value_parser=["title","recent","date","year","runtime"])]
+        sort: Option<String>,
+        #[command(flatten)]
+        page: Page,
     },
     /// Instant local FTS5 search (and optional live Seerr search)
     Search {
+        #[arg(required=true,value_parser=nonblank)]
         query: Vec<String>,
         #[arg(long)]
         seerr: bool,
-        #[arg(long, default_value_t = 25)]
-        limit: usize,
+        #[command(flatten)]
+        page: Page,
     },
     /// Show full item metadata, streams, chapters, credits, and track decision
-    Show { id: String },
+    Show {
+        id: String,
+        #[arg(long)]
+        all: bool,
+    },
     /// Find every movie/show in the library featuring a person (director, actor, composer)
-    Person { name: Vec<String> },
+    Person {
+        #[arg(required=true,value_parser=nonblank)]
+        name: Vec<String>,
+        #[command(flatten)]
+        page: Page,
+    },
     /// Find every movie/show by a studio
-    Studio { name: Vec<String> },
+    Studio {
+        #[arg(required=true,value_parser=nonblank)]
+        name: Vec<String>,
+        #[command(flatten)]
+        page: Page,
+    },
     /// Filter movies/shows for a room watch-night (unwatched by you + named friends)
     RoomFilter {
         /// Comma-separated Jellyfin usernames who also shouldn't have seen it (e.g. arav)
@@ -69,18 +100,24 @@ enum Commands {
         exclude_anime: bool,
         #[arg(long)]
         include_shows: bool,
+        #[command(flatten)]
+        page: Page,
     },
     /// Play an item (by exact ID or search query) on local Runefin or a remote Jellyfin session
     Play {
+        #[arg(required = true,value_parser=nonblank)]
         target: Vec<String>,
-        #[arg(long)]
+        /// Start runefin-app if disconnected (local playback only)
+        #[arg(long, conflicts_with = "session")]
+        launch: bool,
+        #[arg(long,value_parser=nonnegative)]
         at: Option<f64>,
-        #[arg(long)]
+        #[arg(long, value_parser=clap::value_parser!(i32).range(0..))]
         audio: Option<i32>,
-        #[arg(long)]
+        #[arg(long,allow_negative_numbers=true,value_parser=subtitle)]
         sub: Option<i32>,
-        /// Target a remote Jellyfin session ID (e.g. TV) instead of local Runefin
-        #[arg(long)]
+        /// Target a remote session by ID, device, client or username instead of local Runefin
+        #[arg(long,value_parser=nonblank)]
         session: Option<String>,
     },
     /// Pause active playback
@@ -94,7 +131,10 @@ enum Commands {
     /// Advance to next item in queue or next episode
     Next,
     /// Seek to absolute seconds or relative offset (e.g. `+15`, `-10`, `125`)
-    Seek { target: String },
+    Seek {
+        #[arg(allow_negative_numbers=true,value_parser=seek)]
+        target: String,
+    },
     /// Line-accurate subtitle rewind (jump to start of previous subtitle cue)
     RewindLine,
     /// Line-accurate subtitle forward (jump to start of next subtitle cue)
@@ -123,9 +163,9 @@ enum Commands {
     Clip {
         #[arg(long)]
         item: String,
-        #[arg(long)]
+        #[arg(long,value_parser=nonnegative)]
         start: f64,
-        #[arg(long)]
+        #[arg(long,value_parser=nonnegative)]
         end: f64,
         #[arg(long)]
         burn_subs: bool,
@@ -133,10 +173,13 @@ enum Commands {
         zipline: bool,
     },
     /// List all active Jellyfin sessions (laptop, TV, friends)
-    Sessions,
+    Sessions {
+        #[arg(long)]
+        controllable: bool,
+    },
     /// Control any remote Jellyfin session (TV, web, mobile)
     Cast {
-        session_id: String,
+        target: String,
         #[command(subcommand)]
         action: CastCmd,
     },
@@ -150,10 +193,38 @@ enum Commands {
         #[command(subcommand)]
         action: SeerrCmd,
     },
-    /// Trigger mal-sync fetch or dry-run apply
+    /// Set watched status
+    Played {
+        id: String,
+        #[arg(long)]
+        unwatched: bool,
+    },
+    /// Set favorite status
+    Favorite {
+        id: String,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Library counts and live player statistics
+    Stats,
+    /// Request a video frame from runefin-app
+    Screenshot {
+        #[arg(long)]
+        with_subs: bool,
+        #[arg(long)]
+        zipline: bool,
+    },
+    /// Request subtitles from Bazarr
+    Bazarr {
+        #[command(subcommand)]
+        action: BazarrCmd,
+    },
+    /// Fetch MAL data, preview changes (--dry-run), or write them (--apply)
     Mal {
         #[arg(long)]
         apply: bool,
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
     },
     /// Full Jellyfin server admin controls (overview, scan, tasks, users, api-keys, identify, plugins, logs)
     Admin {
@@ -161,11 +232,22 @@ enum Commands {
         action: AdminCmd,
     },
     /// Open a `runefin://` deeplink (`runefin://play/<id>?at=120`, `runefin://item/<id>`, `runefin://admin`)
-    Open { uri: String },
+    Open {
+        uri: String,
+        #[arg(long)]
+        launch: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BazarrCmd {
+    Search { item_id: String },
 }
 
 #[derive(Subcommand)]
 enum TrackCmd {
+    /// Live mpv track IDs and selections
+    List,
     /// Ask pplx-decider / cached track brain for an item's ideal audio + sub tracks
     Decide { item_id: String },
     /// Switch active audio track (and optionally save per-series)
@@ -176,14 +258,19 @@ enum TrackCmd {
     },
     /// Switch active subtitle track (`-1` for off)
     Sub {
+        #[arg(allow_negative_numbers=true,value_parser=subtitle)]
         index: i32,
         #[arg(long)]
         item_id: Option<String>,
     },
     /// Switch secondary dual-subtitle track (`-1` for off)
-    SecondarySub { index: i32 },
+    SecondarySub {
+        #[arg(allow_negative_numbers=true,value_parser=subtitle)]
+        index: i32,
+    },
     /// Set subtitle delay in seconds (saved per episode)
     SubDelay {
+        #[arg(allow_negative_numbers=true,value_parser=finite)]
         secs: f64,
         #[arg(long)]
         item_id: Option<String>,
@@ -207,23 +294,43 @@ enum QueueCmd {
 
 #[derive(Subcommand)]
 enum DownloadCmd {
+    /// Queue all episodes of a season (0 for specials)
+    Season {
+        series: String,
+        #[arg(value_parser=clap::value_parser!(i32).range(0..))]
+        season_number: i32,
+    },
     List,
-    Add { item_id: String },
-    Remove { item_id: String },
+    Add {
+        item_id: String,
+    },
+    Remove {
+        item_id: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum CastCmd {
+    Volume {
+        #[arg(value_parser=clap::value_parser!(u8).range(0..=100))]
+        level: u8,
+    },
     Play {
         item_id: String,
-        #[arg(long)]
+        #[arg(long,value_parser=nonnegative)]
         at: Option<f64>,
+        #[arg(long, value_parser=clap::value_parser!(i32).range(0..))]
+        audio: Option<i32>,
+        #[arg(long,allow_negative_numbers=true,value_parser=subtitle)]
+        sub: Option<i32>,
     },
     Pause,
+    #[command(alias = "resume")]
     Unpause,
     Stop,
     Seek {
-        secs: f64,
+        #[arg(allow_negative_numbers=true,value_parser=seek)]
+        secs: String,
     },
     Message {
         header: String,
@@ -234,18 +341,31 @@ enum CastCmd {
 #[derive(Subcommand)]
 enum SyncplayCmd {
     List,
-    Create { name: String },
-    Join { group_id: String },
+    Create {
+        name: String,
+    },
+    Join {
+        group_id: String,
+    },
     Leave,
     Play,
     Pause,
-    Seek { secs: f64 },
+    Seek {
+        #[arg(value_parser=nonnegative)]
+        secs: f64,
+    },
 }
 
 #[derive(Subcommand)]
 enum SeerrCmd {
-    Search { query: Vec<String> },
-    Request { media_type: String, tmdb_id: i64 },
+    Search {
+        #[arg(required=true,value_parser=nonblank)]
+        query: Vec<String>,
+    },
+    Request {
+        media_type: String,
+        tmdb_id: i64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -279,7 +399,13 @@ enum AdminCmd {
         remote_access: Option<bool>,
     },
     /// List API keys
-    ApiKeys,
+    ApiKeys {
+        /// Print full access tokens, including in JSON
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// Reset a Jellyfin user password
+    UserPassword { user_id: String, password: String },
     /// Create a new API key
     KeyCreate { app_name: String },
     /// Revoke an API key
@@ -306,68 +432,6 @@ enum AdminCmd {
     RefreshItem { item_id: String },
 }
 
-struct Api {
-    base: String,
-    http: reqwest::Client,
-}
-
-impl Api {
-    fn new(base: String) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(60))
-            .build()?;
-        Ok(Self {
-            base: base.trim_end_matches('/').to_string(),
-            http,
-        })
-    }
-
-    async fn get(&self, path: &str) -> Result<Value> {
-        let url = format!("{}{}", self.base, path);
-        let resp = self.http.get(&url).send().await.with_context(|| {
-            format!(
-                "could not reach runefind at {} (is runefind running?)",
-                self.base
-            )
-        })?;
-        let status = resp.status();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
-        if !status.is_success() {
-            anyhow::bail!("GET {path} failed ({status}): {val}");
-        }
-        Ok(val)
-    }
-
-    async fn post(&self, path: &str, body: Value) -> Result<Value> {
-        let url = format!("{}{}", self.base, path);
-        let resp = self
-            .http
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("could not reach runefind at {}", self.base))?;
-        let status = resp.status();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
-        if !status.is_success() {
-            anyhow::bail!("POST {path} failed ({status}): {val}");
-        }
-        Ok(val)
-    }
-
-    async fn delete(&self, path: &str) -> Result<Value> {
-        let url = format!("{}{}", self.base, path);
-        let resp = self.http.delete(&url).send().await?;
-        let status = resp.status();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
-        if !status.is_success() {
-            anyhow::bail!("DELETE {path} failed ({status}): {val}");
-        }
-        Ok(val)
-    }
-}
-
 fn emit(json_mode: bool, val: &Value, human: impl FnOnce(&Value)) {
     if json_mode {
         println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
@@ -377,13 +441,83 @@ fn emit(json_mode: bool, val: &Value, human: impl FnOnce(&Value)) {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
     // Allow piping `runefin ... | head` without Rust broken-pipe panics.
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) if !err.use_stderr() => err.exit(),
+        Err(err) => {
+            let args: Vec<_> = std::env::args_os().take_while(|a| a != "--").collect();
+            let sensitive = args
+                .iter()
+                .any(|a| a == "user-password" || a == "user-create" || a == "key-revoke");
+            let message = if sensitive {
+                "invalid admin arguments; see --help".to_owned()
+            } else {
+                err.to_string()
+            };
+            report_error(
+                args.iter().any(|a| a == "--json"),
+                "invalid_arguments",
+                &message,
+                None,
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let j = cli.json;
+    if matches!(&cli.command, Commands::Clip {start,end,..} if start>=end) {
+        report_error(
+            j,
+            "invalid_arguments",
+            "--start must be less than --end",
+            None,
+        );
+        return ExitCode::from(2);
+    }
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let status = error
+                .downcast_ref::<reqwest::StatusCode>()
+                .map(|s| s.as_u16());
+            report_error(
+                j,
+                if status.is_some() {
+                    "http_error"
+                } else {
+                    "command_failed"
+                },
+                &error.to_string(),
+                status,
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn nonblank(raw: &str) -> Result<String> {
+    anyhow::ensure!(!raw.trim().is_empty(), "expected nonblank text");
+    Ok(raw.to_owned())
+}
+
+fn report_error(j: bool, code: &str, message: &str, status: Option<u16>) {
+    let message = runefin_core::sanitize_url_secrets(message);
+    if j {
+        eprintln!(
+            "{}",
+            json!({"error":{"code":code,"message":message,"status":status,"retryable":false}})
+        );
+    } else {
+        eprintln!("error: {message}");
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
     let cfg = Config::load_or_default();
     let base = cli.daemon.unwrap_or_else(|| cfg.daemon_base_url());
     let api = Api::new(base)?;
@@ -392,12 +526,28 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Status => {
             let health = api.get("/health").await?;
-            let playback = api.get("/playback").await?;
+            let mut playback = api.get("/playback").await?;
+            anyhow::ensure!(playback["active"].is_boolean(), "invalid playback snapshot");
+            let disconnected = health["ui_connected"] == false || playback["ui_connected"] == false;
+            playback["stale"] =
+                json!(playback["active"] == true && (disconnected || power::stale(&playback)));
+            if playback["stale"] == true {
+                playback["active"] = json!(false);
+            }
             let combined = json!({ "health": health, "playback": playback });
             emit(j, &combined, |v| {
                 let ok = v["health"]["ok"].as_bool().unwrap_or(false);
                 println!("runefind: {}", if ok { "running" } else { "down" });
+                let health = &v["health"];
+                println!(
+                    "jellyfin configured: {} · last sync (epoch ms): {}",
+                    health["jellyfin_configured"], health["last_sync_epoch_ms"]
+                );
                 let pb = &v["playback"];
+                if pb["stale"] == true {
+                    println!("playback: stale snapshot; player activity unknown");
+                    return;
+                }
                 if pb["active"].as_bool().unwrap_or(false) {
                     let pos = pb["position_secs"].as_f64().unwrap_or(0.0);
                     let dur = pb["duration_secs"].as_f64().unwrap_or(0.0);
@@ -425,8 +575,18 @@ async fn main() -> Result<()> {
                 println!("synced {} items", v["synced_items"].as_u64().unwrap_or(0));
             });
         }
-        Commands::Home => {
-            let res = api.get("/home").await?;
+        Commands::Home { compact } => {
+            let mut res = api.get("/home").await?;
+            if compact {
+                format::compact(&mut res["hero"]);
+                for key in ["continue_watching", "next_up", "recently_added"] {
+                    Page {
+                        compact: true,
+                        ..Default::default()
+                    }
+                    .apply(&mut res[key])?;
+                }
+            }
             emit(j, &res, |v| {
                 if let Some(h) = v.get("hero").filter(|h| !h.is_null()) {
                     println!(
@@ -434,6 +594,17 @@ async fn main() -> Result<()> {
                         h["name"].as_str().unwrap_or(""),
                         h["id"].as_str().unwrap_or("")
                     );
+                }
+                if let Some(entries) = v["queue"].as_array().filter(|a| !a.is_empty()) {
+                    println!("\nqueue:");
+                    for entry in entries {
+                        println!(
+                            "  #{}  {}  {}",
+                            entry["id"],
+                            entry["item_id"].as_str().unwrap_or_default(),
+                            entry["title"].as_str().unwrap_or_default()
+                        );
+                    }
                 }
                 for (label, key) in [
                     ("continue watching", "continue_watching"),
@@ -445,8 +616,7 @@ async fn main() -> Result<()> {
                         for it in arr.iter().take(8) {
                             println!(
                                 "  {}  {}  {}",
-                                &it["id"].as_str().unwrap_or("")
-                                    [..8.min(it["id"].as_str().unwrap_or("").len())],
+                                it["id"].as_str().unwrap_or(""),
                                 it["series_name"]
                                     .as_str()
                                     .map(|s| format!("{s} — "))
@@ -462,6 +632,7 @@ async fn main() -> Result<()> {
             target,
             unwatched,
             sort,
+            page,
         } => {
             let lower = target.to_ascii_lowercase();
             if matches!(lower.as_str(), "continue" | "next-up" | "recent") {
@@ -471,7 +642,9 @@ async fn main() -> Result<()> {
                     "next-up" => "next_up",
                     _ => "recently_added",
                 };
-                let arr = home[key].clone();
+                let mut arr = home[key].clone();
+                format::shelf(&mut arr, unwatched, sort.as_deref())?;
+                page.apply(&mut arr)?;
                 emit(j, &arr, print_items_table);
             } else {
                 let libs = api.get("/libraries").await?;
@@ -495,17 +668,19 @@ async fn main() -> Result<()> {
                     "/libraries/{}/items?unwatched={}&sort={}",
                     urlencoding::encode(&lib_id),
                     unwatched,
-                    urlencoding::encode(&sort)
+                    sort.as_deref().unwrap_or("title")
                 );
-                let items = api.get(&path).await?;
+                let mut items = api.get(&path).await?;
+                page.apply(&mut items)?;
                 emit(j, &items, print_items_table);
             }
         }
         Commands::Search {
             query,
             seerr,
-            limit,
+            mut page,
         } => {
+            let limit = u64::from(page.offset) + u64::from(*page.limit.get_or_insert(25));
             let q = query.join(" ");
             let path = format!(
                 "/search?q={}&limit={}&seerr={}",
@@ -513,7 +688,8 @@ async fn main() -> Result<()> {
                 limit,
                 seerr
             );
-            let res = api.get(&path).await?;
+            let mut res = api.get(&path).await?;
+            page.apply(&mut res["local"])?;
             emit(j, &res, |v| {
                 if let Some(local) = v["local"].as_array() {
                     println!("local ({}):", local.len());
@@ -534,7 +710,7 @@ async fn main() -> Result<()> {
                 }
             });
         }
-        Commands::Show { id } => {
+        Commands::Show { id, all } => {
             let res = api
                 .get(&format!("/items/{}", urlencoding::encode(&id)))
                 .await?;
@@ -565,9 +741,30 @@ async fn main() -> Result<()> {
                         );
                     }
                 }
+                for chapter in it["chapters"].as_array().into_iter().flatten() {
+                    println!(
+                        "  {}  {}",
+                        format_duration(chapter["start_secs"].as_f64().unwrap_or_default()),
+                        chapter["name"].as_str().unwrap_or_default()
+                    );
+                }
+                for credit in it["people"].as_array().into_iter().flatten() {
+                    println!(
+                        "  {}  {}  {}",
+                        credit["kind"].as_str().unwrap_or_default(),
+                        credit["name"].as_str().unwrap_or_default(),
+                        credit["role"].as_str().unwrap_or_default()
+                    );
+                }
+                if v["track_decision"].is_object() {
+                    format::decision(&v["track_decision"]);
+                }
                 if let Some(eps) = v["episodes"].as_array().filter(|a| !a.is_empty()) {
                     println!("\nepisodes ({}):", eps.len());
-                    for ep in eps.iter().take(20) {
+                    if !all && eps.len() > 20 {
+                        println!("showing first 20; use --all for the rest");
+                    }
+                    for ep in eps.iter().take(if all { eps.len() } else { 20 }) {
                         println!(
                             "  {}  S{:02}E{:02}  {}",
                             ep["id"].as_str().unwrap_or(""),
@@ -579,18 +776,20 @@ async fn main() -> Result<()> {
                 }
             });
         }
-        Commands::Person { name } => {
+        Commands::Person { name, page } => {
             let n = name.join(" ");
-            let res = api
+            let mut res = api
                 .get(&format!("/people/{}", urlencoding::encode(&n)))
                 .await?;
+            page.apply(&mut res["items"])?;
             emit(j, &res, |v| print_items_table(&v["items"]));
         }
-        Commands::Studio { name } => {
+        Commands::Studio { name, page } => {
             let n = name.join(" ");
-            let res = api
+            let mut res = api
                 .get(&format!("/studios/{}", urlencoding::encode(&n)))
                 .await?;
+            page.apply(&mut res["items"])?;
             emit(j, &res, |v| print_items_table(&v["items"]));
         }
         Commands::RoomFilter {
@@ -598,8 +797,13 @@ async fn main() -> Result<()> {
             max_mins,
             exclude_anime,
             include_shows,
+            page,
         } => {
-            let res = api
+            anyhow::ensure!(
+                max_mins.is_none_or(|m| m.is_finite() && m > 0.0),
+                "--max-mins must be positive and finite"
+            );
+            let mut res = api
                 .post(
                     "/room-filter",
                     json!({
@@ -610,6 +814,12 @@ async fn main() -> Result<()> {
                     }),
                 )
                 .await?;
+            if max_mins.is_some()
+                && let Some(items) = res.as_array_mut()
+            {
+                items.retain(|it| it["runtime_secs"].as_f64().is_some_and(|n| n > 0.0));
+            }
+            page.apply(&mut res)?;
             emit(j, &res, print_items_table);
         }
         Commands::Play {
@@ -618,46 +828,29 @@ async fn main() -> Result<()> {
             audio,
             sub,
             session,
+            launch,
         } => {
-            let raw = target.join(" ");
-            // Resolve by exact ID first, else FTS5 top match.
-            let item_id = if api
-                .get(&format!("/items/{}", urlencoding::encode(&raw)))
-                .await
-                .is_ok()
-            {
-                raw
-            } else {
-                let s = api
-                    .get(&format!("/search?q={}&limit=1", urlencoding::encode(&raw)))
-                    .await?;
-                s["local"]
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|i| i["id"].as_str())
-                    .map(ToString::to_string)
-                    .with_context(|| format!("no item matching '{raw}'"))?
-            };
-            let res = if let Some(sid) = session {
-                api.post(
-                    &format!("/cast/{}/play", urlencoding::encode(&sid)),
-                    json!({ "item_ids": [item_id], "start_secs": at }),
+            let item_id = resolve_item(&api, &target.join(" "), false).await?;
+            if let Some(target) = session {
+                control::cast(
+                    &api,
+                    j,
+                    &target,
+                    CastCmd::Play {
+                        item_id,
+                        at,
+                        audio,
+                        sub,
+                    },
                 )
-                .await?
+                .await?;
             } else {
-                api.post(
-                    "/playback/command",
-                    json!({
-                        "cmd": "play",
-                        "item_id": item_id,
-                        "start_secs": at,
-                        "audio_index": audio,
-                        "subtitle_index": sub,
-                    }),
-                )
-                .await?
-            };
-            emit(j, &res, |_| println!("playing {item_id}"));
+                let cmd = json!({
+                    "cmd":"play", "item_id":item_id, "start_secs":at,
+                    "audio_index":audio, "subtitle_index":sub,
+                });
+                control::dispatch(&api, j, cmd, launch).await?;
+            }
         }
         Commands::Pause => dispatch_simple(&api, j, json!({ "cmd": "pause" })).await?,
         Commands::Resume => dispatch_simple(&api, j, json!({ "cmd": "resume" })).await?,
@@ -681,42 +874,25 @@ async fn main() -> Result<()> {
             dispatch_simple(&api, j, json!({ "cmd": "sub_seek", "dir": 1 })).await?
         }
         Commands::Tracks { action } => match action {
+            TrackCmd::List => power::tracks(&api, j).await?,
             TrackCmd::Decide { item_id } => {
                 let res = api
                     .get(&format!("/tracks/{}/decide", urlencoding::encode(&item_id)))
                     .await?;
-                emit(j, &res, |v| {
-                    println!(
-                        "audio={:?} sub={:?} ({}) — {}",
-                        v["audio_index"],
-                        v["subtitle_index"],
-                        v["source"].as_str().unwrap_or(""),
-                        v["reason"].as_str().unwrap_or("")
-                    );
-                });
+                emit(j, &res, format::decision);
             }
             TrackCmd::Audio { index, item_id } => {
-                dispatch_simple(&api, j, json!({ "cmd": "set_audio", "index": index })).await?;
-                if let Some(id) = item_id {
-                    let _ = api
-                        .post(
-                            &format!("/tracks/{}/override", urlencoding::encode(&id)),
-                            json!({ "audio_index": index, "series_wide": true }),
-                        )
-                        .await;
-                }
+                control::preference(&api, j, item_id, json!({"cmd":"set_audio","index":index}))
+                    .await?;
             }
             TrackCmd::Sub { index, item_id } => {
-                let idx_val = if index < 0 { Value::Null } else { json!(index) };
-                dispatch_simple(&api, j, json!({ "cmd": "set_sub", "index": idx_val })).await?;
-                if let Some(id) = item_id {
-                    let _ = api
-                        .post(
-                            &format!("/tracks/{}/override", urlencoding::encode(&id)),
-                            json!({ "subtitle_index": idx_val, "series_wide": true }),
-                        )
-                        .await;
-                }
+                control::preference(
+                    &api,
+                    j,
+                    item_id,
+                    json!({"cmd":"set_sub","index":(index>=0).then_some(index)}),
+                )
+                .await?;
             }
             TrackCmd::SecondarySub { index } => {
                 let idx_val = if index < 0 { Value::Null } else { json!(index) };
@@ -728,15 +904,8 @@ async fn main() -> Result<()> {
                 .await?;
             }
             TrackCmd::SubDelay { secs, item_id } => {
-                dispatch_simple(&api, j, json!({ "cmd": "set_sub_delay", "secs": secs })).await?;
-                if let Some(id) = item_id {
-                    let _ = api
-                        .post(
-                            &format!("/prefs/sub-delay/{}", urlencoding::encode(&id)),
-                            json!({ "value": secs }),
-                        )
-                        .await;
-                }
+                control::preference(&api, j, item_id, json!({"cmd":"set_sub_delay","secs":secs}))
+                    .await?;
             }
         },
         Commands::AudioDevices { action } => match action.unwrap_or(AudioDevCmd::List) {
@@ -796,12 +965,19 @@ async fn main() -> Result<()> {
                     if v["empty"].as_bool().unwrap_or(false) {
                         println!("queue is empty");
                     } else {
-                        println!("playing next: {}", v["title"].as_str().unwrap_or(""));
+                        println!("requested next: {}", v["title"].as_str().unwrap_or(""));
                     }
                 });
             }
         },
         Commands::Download { action } => match action {
+            DownloadCmd::Season {
+                series,
+                season_number,
+            } => {
+                let id = resolve_item(&api, &series, true).await?;
+                power::season(&api, j, &id, season_number).await?;
+            }
             DownloadCmd::List => {
                 let res = api.get("/downloads").await?;
                 emit(j, &res, |v| {
@@ -864,73 +1040,43 @@ async fn main() -> Result<()> {
                 }
             });
         }
-        Commands::Sessions => {
-            let res = api.get("/sessions").await?;
+        Commands::Sessions { controllable } => {
+            let mut res = api.get("/sessions").await?;
+            let sessions = res.as_array_mut().context("invalid session list")?;
+            if controllable {
+                sessions.retain(|s| s["supports_remote_control"] == true);
+            }
             emit(j, &res, |v| {
-                for s in v.as_array().cloned().unwrap_or_default() {
-                    let flag = if s["is_transcoding"].as_bool().unwrap_or(false) {
-                        "TRANSCODE!"
+                for s in v.as_array().into_iter().flatten() {
+                    let text = |k: &str| s[k].as_str().unwrap_or("");
+                    let state = if s["now_playing_id"].is_null() {
+                        "idle"
+                    } else if s["is_paused"] == true {
+                        "paused"
                     } else {
-                        "direct"
+                        "playing"
                     };
                     println!(
-                        "  {}  {:12} {:18} {:10} {}",
-                        s["id"].as_str().unwrap_or(""),
-                        s["user_name"].as_str().unwrap_or(""),
-                        s["device_name"].as_str().unwrap_or(""),
-                        flag,
-                        s["now_playing_name"].as_str().unwrap_or("idle")
+                        "{}  {}  {}  {}  remote={}  {} {} {} {} {}",
+                        text("id"),
+                        text("device_name"),
+                        text("client"),
+                        text("user_name"),
+                        s["supports_remote_control"],
+                        state,
+                        text("now_playing_series"),
+                        text("now_playing_name"),
+                        format_duration(s["position_secs"].as_f64().unwrap_or_default()),
+                        text("play_method")
                     );
                 }
             });
         }
-        Commands::Cast { session_id, action } => {
-            let sid = urlencoding::encode(&session_id);
-            let res = match action {
-                CastCmd::Play { item_id, at } => {
-                    api.post(
-                        &format!("/cast/{sid}/play"),
-                        json!({ "item_ids": [item_id], "start_secs": at }),
-                    )
-                    .await?
-                }
-                CastCmd::Pause => {
-                    api.post(
-                        &format!("/cast/{sid}/playstate"),
-                        json!({ "command": "Pause" }),
-                    )
-                    .await?
-                }
-                CastCmd::Unpause => {
-                    api.post(
-                        &format!("/cast/{sid}/playstate"),
-                        json!({ "command": "Unpause" }),
-                    )
-                    .await?
-                }
-                CastCmd::Stop => {
-                    api.post(
-                        &format!("/cast/{sid}/playstate"),
-                        json!({ "command": "Stop" }),
-                    )
-                    .await?
-                }
-                CastCmd::Seek { secs } => {
-                    api.post(
-                        &format!("/cast/{sid}/playstate"),
-                        json!({ "command": "Seek", "seek_secs": secs }),
-                    )
-                    .await?
-                }
-                CastCmd::Message { header, text } => {
-                    api.post(
-                        &format!("/cast/{sid}/message"),
-                        json!({ "header": header, "text": text }),
-                    )
-                    .await?
-                }
-            };
-            emit(j, &res, |_| println!("cast ok"));
+        Commands::Cast { target, mut action } => {
+            if let CastCmd::Play { item_id, .. } = &mut action {
+                *item_id = resolve_item(&api, item_id, false).await?;
+            }
+            control::cast(&api, j, &target, action).await?;
         }
         Commands::Syncplay { action } => {
             let res = match action {
@@ -978,15 +1124,22 @@ async fn main() -> Result<()> {
                 });
             }
         },
-        Commands::Mal { apply } => {
-            let res = api.post("/mal/sync", json!({ "apply": apply })).await?;
-            emit(j, &res, |v| {
-                println!("{}", v["output"].as_str().unwrap_or(""))
-            });
+        Commands::Played { id, unwatched } => {
+            power::flag(&api, j, &id, "played", !unwatched).await?
         }
+        Commands::Favorite { id, remove } => power::flag(&api, j, &id, "favorite", !remove).await?,
+        Commands::Stats => power::stats(&api, j).await?,
+        Commands::Screenshot { with_subs, zipline } => {
+            power::screenshot(&api, j, with_subs, zipline).await?
+        }
+        Commands::Bazarr {
+            action: BazarrCmd::Search { item_id },
+        } => power::bazarr(&api, j, &item_id).await?,
+        Commands::Mal { apply, dry_run } => power::mal(&api, j, apply, dry_run).await?,
         Commands::Admin { action } => match action {
             AdminCmd::Overview => {
-                let res = api.get("/admin/overview").await?;
+                let mut res = api.get("/admin/overview").await?;
+                control::mask_keys(&mut res);
                 emit(j, &res, |v| {
                     println!(
                         "server: {} v{} · {} sessions ({} transcoding) · {} users · {} plugins",
@@ -1085,8 +1238,28 @@ async fn main() -> Result<()> {
                     .await?;
                 emit(j, &res, |_| println!("updated policy for {user_id}"));
             }
-            AdminCmd::ApiKeys => {
-                let res = api.get("/admin/api-keys").await?;
+            AdminCmd::UserPassword { user_id, password } => {
+                power::password(&api, j, &user_id, &password).await?
+            }
+            AdminCmd::ApiKeys { reveal } => {
+                let mut res = api
+                    .get(if reveal {
+                        "/admin/api-keys?reveal=true"
+                    } else {
+                        "/admin/api-keys"
+                    })
+                    .await?;
+                if !reveal {
+                    control::mask_keys(&mut res);
+                } else {
+                    let keys = res.as_array().context("invalid API key list")?;
+                    anyhow::ensure!(
+                        keys.iter().all(|k| k["access_token"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && !s.starts_with('•'))),
+                        "runefind only returned masked keys; this daemon does not permit --reveal"
+                    );
+                }
                 emit(j, &res, |v| {
                     for k in v.as_array().cloned().unwrap_or_default() {
                         println!(
@@ -1098,16 +1271,15 @@ async fn main() -> Result<()> {
                 });
             }
             AdminCmd::KeyCreate { app_name } => {
-                let res = api
-                    .post("/admin/api-keys", json!({ "name": app_name }))
+                api.post("/admin/api-keys", json!({ "name": app_name }))
                     .await?;
+                let res = json!({"ok":true});
                 emit(j, &res, |_| println!("created api key for {app_name}"));
             }
             AdminCmd::KeyRevoke { key } => {
-                let res = api
-                    .delete(&format!("/admin/api-keys/{}", urlencoding::encode(&key)))
+                api.delete(&format!("/admin/api-keys/{}", urlencoding::encode(&key)))
                     .await?;
-                emit(j, &res, |_| println!("revoked api key"));
+                emit(j, &json!({"ok":true}), |_| println!("revoked api key"));
             }
             AdminCmd::Plugins => {
                 let res = api.get("/admin/plugins").await?;
@@ -1135,13 +1307,16 @@ async fn main() -> Result<()> {
                 });
             }
             AdminCmd::LogRead { name, tail } => {
-                let res = api
+                let mut res = api
                     .get(&format!(
                         "/admin/logs/{}?tail={}",
                         urlencoding::encode(&name),
                         tail
                     ))
                     .await?;
+                res["content"] = json!(runefin_core::sanitize_url_secrets(
+                    res["content"].as_str().context("missing log content")?
+                ));
                 emit(j, &res, |v| {
                     println!("{}", v["content"].as_str().unwrap_or(""))
                 });
@@ -1182,38 +1357,23 @@ async fn main() -> Result<()> {
                 emit(j, &res, |_| println!("refreshed metadata for {item_id}"));
             }
         },
-        Commands::Open { uri } => {
-            let parsed = url::Url::parse(&uri).context("invalid runefin:// URI")?;
-            let host = parsed.host_str().unwrap_or("");
-            let path_seg = parsed.path().trim_start_matches('/').to_string();
-            let at = parsed
-                .query_pairs()
-                .find(|(k, _)| k == "at")
-                .and_then(|(_, v)| v.parse::<f64>().ok());
-            let cmd = match host {
-                "play" => json!({ "cmd": "play", "item_id": path_seg, "start_secs": at }),
-                "item" => json!({ "cmd": "navigate", "route": "detail", "item_id": path_seg }),
-                "admin" => json!({ "cmd": "navigate", "route": "admin" }),
-                _ => anyhow::bail!("unsupported deeplink host '{host}'"),
-            };
-            dispatch_simple(&api, j, cmd).await?;
+        Commands::Open { uri, launch } => {
+            control::dispatch(&api, j, parse_deeplink(&uri)?, launch).await?
         }
     }
     Ok(())
 }
 
 async fn dispatch_simple(api: &Api, json_mode: bool, cmd: Value) -> Result<()> {
-    let res = api.post("/playback/command", cmd).await?;
-    emit(json_mode, &res, |_| println!("ok"));
-    Ok(())
+    control::dispatch(api, json_mode, cmd, false).await
 }
 
 fn print_items_table(v: &Value) {
-    for it in v.as_array().cloned().unwrap_or_default() {
+    for it in v.as_array().into_iter().flatten() {
         let id = it["id"].as_str().unwrap_or("");
-        let short_id = &id[..id.len().min(10)];
         let year = it["production_year"]
             .as_i64()
+            .or_else(|| it["year"].as_i64())
             .map(|y| y.to_string())
             .unwrap_or_else(|| "----".into());
         let rt = it["runtime_secs"].as_f64().unwrap_or(0.0);
@@ -1222,9 +1382,19 @@ fn print_items_table(v: &Value) {
         } else {
             "-".into()
         };
+        let series = it["series_name"]
+            .as_str()
+            .map(|s| {
+                format!(
+                    "{s} S{:02}E{:02}  ",
+                    it["season_number"].as_i64().unwrap_or(1),
+                    it["episode_number"].as_i64().unwrap_or(0)
+                )
+            })
+            .unwrap_or_default();
         println!(
-            "  {:10}  {:7}  {:4}  {:6}  {}",
-            short_id,
+            "  {:10}  {:7}  {:4}  {:6}  {series}{}",
+            id,
             it["item_type"].as_str().unwrap_or(""),
             year,
             rt_str,

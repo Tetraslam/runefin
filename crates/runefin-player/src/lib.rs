@@ -1,5 +1,14 @@
 mod dmabuf_pool;
 mod ffi;
+mod playback;
+mod property;
+mod telemetry;
+#[cfg(test)]
+mod tests;
+mod tracks;
+
+use playback::Playback;
+use property::mpv_get_json;
 
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,7 +19,7 @@ use std::time::{Duration, Instant};
 use rune::NativeSurface;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, linux};
 use runefin_core::config::{AudioDefaultPolicy, PlaybackConfig};
-use runefin_core::models::{AudioDeviceInfo, PlaybackSnapshot};
+use runefin_core::models::{AudioDeviceInfo, ExternalSubtitle, MediaStream, PlaybackSnapshot};
 
 use dmabuf_pool::{DmabufPool, EglGbmContext, mpv_get_proc_address};
 
@@ -22,14 +31,19 @@ pub struct LoadRequest {
     pub subtitle_line: String,
     pub series_id: Option<String>,
     pub start_secs: f64,
-    pub audio_mpv_id: Option<i32>,
-    pub sub_mpv_id: Option<i32>,
-    pub secondary_sub_mpv_id: Option<i32>,
+    pub jellyfin_streams: Vec<MediaStream>,
+    pub external_subtitles: Vec<ExternalSubtitle>,
+    /// None uses mpv's default audio.
+    pub jellyfin_audio_index: Option<i32>,
+    /// None disables this subtitle slot.
+    pub jellyfin_sub_index: Option<i32>,
+    pub jellyfin_secondary_sub_index: Option<i32>,
     pub sub_delay_secs: f64,
     pub speed: f64,
     pub audio_device_override: Option<String>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum PlayerCmd {
     Load(LoadRequest),
@@ -41,13 +55,17 @@ pub enum PlayerCmd {
     SubSeek(i32),
     FrameStep,
     FrameBackStep,
+    /// Live mpv audio ID for the current load. None disables audio.
     SetAudioTrack(Option<i32>),
+    /// Live mpv subtitle ID. None clears both subtitle slots.
     SetSubTrack(Option<i32>),
+    /// Live mpv subtitle ID. None clears only the second slot.
     SetSecondarySubTrack(Option<i32>),
     SetSubDelay(f64),
     SetSpeed(f64),
     SetVolume(f64),
     ToggleMute,
+    SetMuted(bool),
     SetAudioDevice(String),
     Screenshot {
         path: String,
@@ -66,6 +84,7 @@ pub struct PlayerEngine {
     pub state: Arc<Mutex<PlaybackSnapshot>>,
     pub audio_devices: Arc<Mutex<Vec<AudioDeviceInfo>>>,
     running: Arc<AtomicBool>,
+    worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
 impl PlayerEngine {
@@ -99,7 +118,7 @@ impl PlayerEngine {
         let devs_t = audio_devices.clone();
         let run_t = running.clone();
 
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("runefin-mpv".into())
             .spawn(move || {
                 if let Err(e) = run_engine(
@@ -124,6 +143,7 @@ impl PlayerEngine {
             state,
             audio_devices,
             running,
+            worker: Arc::new(Mutex::new(Some(worker))),
         }
     }
 
@@ -146,6 +166,11 @@ impl PlayerEngine {
     pub fn shutdown(&self) {
         self.running.store(false, Ordering::Relaxed);
         self.send(PlayerCmd::Shutdown);
+        if let Ok(mut worker) = self.worker.lock()
+            && let Some(handle) = worker.take()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -189,7 +214,24 @@ unsafe extern "C" fn mpv_update_cb(ctx: *mut c_void) {
     wake.notify();
 }
 
-type PendingTracks = (Option<i32>, Option<i32>, Option<i32>, f64);
+struct Mpv(*mut ffi::mpv_handle);
+
+impl Drop for Mpv {
+    fn drop(&mut self) {
+        unsafe { ffi::mpv_terminate_destroy(self.0) };
+    }
+}
+
+struct Renderer(*mut ffi::mpv_render_context);
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::mpv_render_context_set_update_callback(self.0, None, std::ptr::null_mut());
+            ffi::mpv_render_context_free(self.0);
+        }
+    }
+}
 
 #[allow(clippy::large_enum_variant)]
 enum RenderBackend {
@@ -203,6 +245,14 @@ enum RenderBackend {
         size: [u32; 2],
         buf: Vec<u8>,
     },
+}
+
+impl Drop for RenderBackend {
+    fn drop(&mut self) {
+        if let Self::Dmabuf { egl, pool, .. } = self {
+            pool.destroy(egl);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -276,29 +326,28 @@ fn run_engine(
     if mpv.is_null() {
         return Err("mpv_create returned null".into());
     }
+    let _client = Mpv(mpv);
 
     mpv_set_opt(mpv, "vo", "libmpv")?;
     mpv_set_opt(mpv, "terminal", "no")?;
     mpv_set_opt(mpv, "keep-open", "yes")?;
     mpv_set_opt(mpv, "idle", "yes")?;
-    mpv_set_opt(mpv, "cache", "yes")?;
-    mpv_set_opt(
-        mpv,
-        "demuxer-max-bytes",
-        &format!("{}MiB", config.demuxer_max_mib.max(128)),
-    )?;
-    mpv_set_opt(
-        mpv,
-        "demuxer-readahead-secs",
-        if config.buffer_on_pause { "3600" } else { "60" },
-    )?;
+    telemetry::configure_cache(mpv, &config)?;
+    mpv_set_opt(mpv, "sub-auto", "no")?;
+    mpv_set_opt(mpv, "ytdl", "no")?;
     mpv_set_opt(mpv, "vd-lavc-dr", "yes")?;
     mpv_set_opt(mpv, "hr-seek", "yes")?;
 
     // Subtitle normalization: keep ASS/SSA typesetting untouched, normalize plain SRT/VTT cleanly.
-    if config.subtitles.respect_ass_typesetting {
-        mpv_set_opt(mpv, "sub-ass-override", "no")?;
-    }
+    mpv_set_opt(
+        mpv,
+        "sub-ass-override",
+        if config.subtitles.respect_ass_typesetting {
+            "no"
+        } else {
+            "yes"
+        },
+    )?;
     mpv_set_opt(
         mpv,
         "sub-scale",
@@ -315,7 +364,7 @@ fn run_engine(
 
     if let RenderBackend::Dmabuf { ref egl, .. } = backend {
         mpv_set_opt(mpv, "vaapi-device", &egl.render_node)?;
-        mpv_set_opt(mpv, "hwdec", "vaapi-copy,nvdec-copy,auto-safe")?;
+        mpv_set_opt(mpv, "hwdec", "vaapi-copy,nvdec-copy,auto-copy")?;
     } else {
         mpv_set_opt(mpv, "hwdec", "no")?;
     }
@@ -326,12 +375,25 @@ fn run_engine(
 
     let rc = unsafe { ffi::mpv_initialize(mpv) };
     if rc < 0 {
-        unsafe { ffi::mpv_terminate_destroy(mpv) };
         return Err(format!("mpv_initialize failed: {rc}"));
     }
 
     // Populate initial PipeWire/ALSA audio device list.
     refresh_audio_devices(mpv, &audio_devices);
+    for (index, property) in [c"track-list", c"aid", c"sid", c"secondary-sid"]
+        .into_iter()
+        .enumerate()
+    {
+        // Polling also reconciles changes when observation isn't available.
+        unsafe {
+            ffi::mpv_observe_property(
+                mpv,
+                index as u64 + 1,
+                property.as_ptr(),
+                ffi::MPV_FORMAT_NONE,
+            );
+        }
+    }
 
     let mut render_ctx: *mut ffi::mpv_render_context = std::ptr::null_mut();
     let api_gl = CString::new("opengl").expect("cstr");
@@ -390,9 +452,9 @@ fn run_engine(
         }
     };
     if rc < 0 || render_ctx.is_null() {
-        unsafe { ffi::mpv_terminate_destroy(mpv) };
         return Err(format!("mpv_render_context_create failed: {rc}"));
     }
+    let _renderer = Renderer(render_ctx);
 
     let wake_ptr = Arc::as_ptr(&wakeup) as *mut c_void;
     unsafe {
@@ -402,23 +464,30 @@ fn run_engine(
     let mut frame_id = 1u64;
     let sw_fmt = CString::new("bgr0").expect("cstr");
     let mut last_poll = Instant::now();
-    let mut pending_tracks: Option<PendingTracks> = None;
+    let mut playback = Playback::default();
+    let mut frame_due = false;
+    let mut last_devices = Instant::now();
 
     'engine: while running.load(Ordering::Relaxed) {
-        while let Ok(cmd) = rx.try_recv() {
+        let mut resize = None;
+        loop {
+            let cmd = match rx.try_recv() {
+                Ok(cmd) => cmd,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => break 'engine,
+            };
             match cmd {
                 PlayerCmd::Shutdown => break 'engine,
                 PlayerCmd::StopPlayback => {
+                    playback.stop(mpv, &state);
                     let _ = mpv_cmd(mpv, &["stop"]);
                     surface.clear();
-                    if let Ok(mut s) = state.lock() {
-                        s.active = false;
-                        s.paused = true;
-                        s.item_id = None;
-                        s.active_sub_text.clear();
-                    }
+                    frame_due = false;
                 }
                 PlayerCmd::Load(req) => {
+                    surface.clear();
+                    last_gpu_us.store(0, Ordering::Relaxed);
+                    frame_due = false;
                     // Apply audio output policy on play start.
                     let target_dev = match config.audio_policy {
                         AudioDefaultPolicy::SystemDefault => "auto".to_string(),
@@ -435,75 +504,40 @@ fn run_engine(
                     let _ = mpv_set_prop(
                         mpv,
                         "start",
-                        &if req.start_secs > 1.0 {
+                        &if req.start_secs > 0.0 {
                             format!("{:.2}", req.start_secs)
                         } else {
                             "none".into()
                         },
                     );
-                    let _ = mpv_set_prop(mpv, "pause", "no");
-                    pending_tracks = Some((
-                        req.audio_mpv_id,
-                        req.sub_mpv_id,
-                        req.secondary_sub_mpv_id,
-                        req.sub_delay_secs,
-                    ));
-                    let _ = mpv_cmd(mpv, &["loadfile", &req.url, "replace"]);
-                    if let Ok(mut s) = state.lock() {
-                        s.active = true;
-                        s.item_id = Some(req.item_id);
-                        s.title = req.title;
-                        s.subtitle_line = req.subtitle_line;
-                        s.series_id = req.series_id;
-                        s.position_secs = req.start_secs;
-                        s.paused = false;
-                        s.buffering = true;
-                        s.speed = req.speed;
-                        s.sub_delay_secs = req.sub_delay_secs;
-                        s.clip_mark_in = None;
-                        s.clip_mark_out = None;
-                    }
+                    playback.load(mpv, &state, req);
                 }
-                PlayerCmd::TogglePause => {
-                    let _ = mpv_cmd(mpv, &["cycle", "pause"]);
-                }
-                PlayerCmd::SetPaused(p) => {
-                    let _ = mpv_set_prop(mpv, "pause", if p { "yes" } else { "no" });
-                }
+                PlayerCmd::TogglePause => playback.pause(mpv, None),
+                PlayerCmd::SetPaused(p) => playback.pause(mpv, Some(p)),
                 PlayerCmd::SeekAbsolute(secs) => {
                     let s = format!("{:.3}", secs.max(0.0));
-                    let _ = mpv_cmd(mpv, &["seek", &s, "absolute+exact"]);
+                    playback.seek(mpv, &state, &["seek", &s, "absolute+exact"]);
                 }
                 PlayerCmd::SeekRelative(delta) => {
                     let s = format!("{delta:.2}");
-                    let _ = mpv_cmd(mpv, &["seek", &s, "relative"]);
+                    playback.seek(mpv, &state, &["seek", &s, "relative"]);
                 }
                 PlayerCmd::SubSeek(dir) => {
-                    // Intuitive line-accurate subtitle rewind/advance!
                     let d = dir.to_string();
-                    let _ = mpv_cmd(mpv, &["sub-seek", &d]);
+                    playback.seek(mpv, &state, &["sub-seek", &d]);
                 }
                 PlayerCmd::FrameStep => {
                     let _ = mpv_cmd(mpv, &["frame-step"]);
                 }
                 PlayerCmd::FrameBackStep => {
-                    let _ = mpv_cmd(mpv, &["frame-back-step"]);
+                    playback.seek(mpv, &state, &["frame-back-step"]);
                 }
-                PlayerCmd::SetAudioTrack(id) => {
-                    let val = id.map(|i| i.to_string()).unwrap_or_else(|| "no".into());
-                    let _ = mpv_set_prop(mpv, "aid", &val);
-                }
-                PlayerCmd::SetSubTrack(id) => {
-                    let val = id.map(|i| i.to_string()).unwrap_or_else(|| "no".into());
-                    let _ = mpv_set_prop(mpv, "sid", &val);
-                }
+                PlayerCmd::SetAudioTrack(id) => playback.select(mpv, &state, "aid", id),
+                PlayerCmd::SetSubTrack(id) => playback.select(mpv, &state, "sid", id),
                 PlayerCmd::SetSecondarySubTrack(id) => {
-                    let val = id.map(|i| i.to_string()).unwrap_or_else(|| "no".into());
-                    let _ = mpv_set_prop(mpv, "secondary-sid", &val);
+                    playback.select(mpv, &state, "secondary-sid", id)
                 }
-                PlayerCmd::SetSubDelay(secs) => {
-                    let _ = mpv_set_prop(mpv, "sub-delay", &format!("{secs:.3}"));
-                }
+                PlayerCmd::SetSubDelay(secs) => playback.delay(mpv, secs),
                 PlayerCmd::SetSpeed(sp) => {
                     let _ = mpv_set_prop(mpv, "speed", &format!("{:.2}", sp.clamp(0.25, 4.0)));
                 }
@@ -512,6 +546,9 @@ fn run_engine(
                 }
                 PlayerCmd::ToggleMute => {
                     let _ = mpv_cmd(mpv, &["cycle", "mute"]);
+                }
+                PlayerCmd::SetMuted(muted) => {
+                    let _ = mpv_set_prop(mpv, "mute", if muted { "yes" } else { "no" });
                 }
                 PlayerCmd::SetAudioDevice(dev) => {
                     let _ = mpv_set_prop(mpv, "audio-device", &dev);
@@ -522,33 +559,40 @@ fn run_engine(
                     let _ = mpv_cmd(mpv, &["screenshot-to-file", &path, mode]);
                 }
                 PlayerCmd::Resize(new_size) => {
-                    if new_size[0] >= 160 && new_size[1] >= 90 {
-                        match &mut backend {
-                            RenderBackend::Dmabuf {
-                                egl,
-                                pool,
-                                rune_formats,
-                                prefer_10bit,
-                            } => {
-                                if pool.info.size != new_size
-                                    && let Ok(new_pool) =
-                                        DmabufPool::new(egl, new_size, rune_formats, *prefer_10bit)
-                                {
-                                    let old = std::mem::replace(pool, new_pool);
-                                    old.destroy(egl);
-                                }
-                            }
-                            RenderBackend::Sw { size, buf } => {
-                                *size = new_size;
-                                buf.resize((new_size[0] as usize) * (new_size[1] as usize) * 4, 0);
-                            }
-                        }
+                    if (160..=7680).contains(&new_size[0]) && (90..=4320).contains(&new_size[1]) {
+                        resize = Some(new_size);
                     }
                 }
             }
         }
+        if let Some(new_size) = resize {
+            match &mut backend {
+                RenderBackend::Dmabuf {
+                    egl,
+                    pool,
+                    rune_formats,
+                    prefer_10bit,
+                } => {
+                    if pool.info.size != new_size
+                        && let Ok(new_pool) =
+                            DmabufPool::new(egl, new_size, rune_formats, *prefer_10bit)
+                    {
+                        let mut old = std::mem::replace(pool, new_pool);
+                        old.destroy(egl);
+                        frame_due = playback.gate.ready();
+                    }
+                }
+                RenderBackend::Sw { size, buf } if *size != new_size => {
+                    *size = new_size;
+                    buf.resize((new_size[0] as usize) * (new_size[1] as usize) * 4, 0);
+                    frame_due = playback.gate.ready();
+                }
+                _ => {}
+            }
+        }
 
         // Drain mpv events.
+        let mut dirty = false;
         loop {
             let ev = unsafe { ffi::mpv_wait_event(mpv, 0.0) };
             if ev.is_null() {
@@ -561,36 +605,46 @@ fn run_engine(
             if id == ffi::MPV_EVENT_SHUTDOWN {
                 break 'engine;
             }
-            if id == ffi::MPV_EVENT_FILE_LOADED {
-                if let Some((aid, sid, sec_sid, delay)) = pending_tracks.take() {
-                    if let Some(a) = aid {
-                        let _ = mpv_set_prop(mpv, "aid", &a.to_string());
-                    }
-                    match sid {
-                        Some(s) => {
-                            let _ = mpv_set_prop(mpv, "sid", &s.to_string());
-                        }
-                        None => {
-                            let _ = mpv_set_prop(mpv, "sid", "no");
-                        }
-                    }
-                    if let Some(ss) = sec_sid {
-                        let _ = mpv_set_prop(mpv, "secondary-sid", &ss.to_string());
-                    }
-                    if delay.abs() > 0.001 {
-                        let _ = mpv_set_prop(mpv, "sub-delay", &format!("{delay:.3}"));
-                    }
-                }
+            playback.event(mpv, &state, unsafe { &*ev });
+            dirty |= id == ffi::MPV_EVENT_PROPERTY_CHANGE;
+            if id == ffi::MPV_EVENT_FILE_LOADED && playback.gate.ready() {
                 refresh_audio_devices(mpv, &audio_devices);
+            } else if matches!(id, ffi::MPV_EVENT_END_FILE | ffi::MPV_EVENT_QUEUE_OVERFLOW)
+                && !playback.gate.ready()
+            {
+                surface.clear();
             }
+        }
+
+        if dirty && playback.gate.ready() {
+            playback.refresh(mpv, &state);
         }
 
         // Render any due frame into Rune's NativeSurface.
         let flags = unsafe { ffi::mpv_render_context_update(render_ctx) };
-        if (flags & ffi::MPV_RENDER_UPDATE_FRAME) != 0 {
+        frame_due |= flags & ffi::MPV_RENDER_UPDATE_FRAME != 0;
+        if frame_due && !playback.gate.ready() {
+            let mut skip: c_int = 1;
+            let mut params = [
+                ffi::mpv_render_param {
+                    r#type: ffi::MPV_RENDER_PARAM_SKIP_RENDERING,
+                    data: (&mut skip as *mut c_int).cast(),
+                },
+                ffi::mpv_render_param {
+                    r#type: ffi::MPV_RENDER_PARAM_INVALID,
+                    data: std::ptr::null_mut(),
+                },
+            ];
+            unsafe {
+                ffi::mpv_render_context_render(render_ctx, params.as_mut_ptr());
+                ffi::mpv_render_context_report_swap(render_ctx);
+            }
+            frame_due = false;
+        } else if frame_due {
             match &mut backend {
                 RenderBackend::Dmabuf { egl, pool, .. } => {
                     if let Some(lease) = pool.tracker.acquire() {
+                        frame_due = false;
                         let slot_idx = lease.index();
                         let slot = &pool.slots[slot_idx];
                         let [w, h] = pool.info.size;
@@ -640,6 +694,7 @@ fn run_engine(
                     }
                 }
                 RenderBackend::Sw { size, buf } => {
+                    frame_due = false;
                     let [w, h] = *size;
                     let mut sw_size: [c_int; 2] = [w as c_int, h as c_int];
                     let mut stride: usize = (w as usize) * 4;
@@ -695,77 +750,27 @@ fn run_engine(
         }
 
         // Poll live mpv telemetry at ~8Hz so UI HUD & daemon stay fresh without overhead.
-        if last_poll.elapsed() >= Duration::from_millis(120) {
+        if playback.gate.ready() && last_poll.elapsed() >= Duration::from_millis(120) {
             last_poll = Instant::now();
-            poll_mpv_state(mpv, &state, last_gpu_us.load(Ordering::Relaxed));
+            playback.refresh(mpv, &state);
+            playback
+                .telemetry
+                .poll(mpv, &state, last_gpu_us.load(Ordering::Relaxed), &backend);
+        }
+        if last_devices.elapsed() >= Duration::from_secs(2) {
+            last_devices = Instant::now();
+            refresh_audio_devices(mpv, &audio_devices);
         }
     }
 
+    playback.stop(mpv, &state);
     surface.clear();
-    unsafe {
-        ffi::mpv_render_context_set_update_callback(render_ctx, None, std::ptr::null_mut());
-        ffi::mpv_render_context_free(render_ctx);
-        ffi::mpv_terminate_destroy(mpv);
-    }
-    if let RenderBackend::Dmabuf { egl, pool, .. } = backend {
-        pool.destroy(&egl);
-        drop(egl);
-    }
     Ok(())
 }
 
-fn poll_mpv_state(
-    mpv: *mut ffi::mpv_handle,
-    state: &Arc<Mutex<PlaybackSnapshot>>,
-    gpu_pass_us: u64,
-) {
-    let pos = mpv_get_f64(mpv, "time-pos").unwrap_or(0.0);
-    let dur = mpv_get_f64(mpv, "duration").unwrap_or(0.0);
-    let paused = mpv_get_flag(mpv, "pause").unwrap_or(true);
-    let buffering = mpv_get_flag(mpv, "paused-for-cache").unwrap_or(false);
-    let cache_secs = mpv_get_f64(mpv, "demuxer-cache-duration").unwrap_or(0.0);
-    let speed = mpv_get_f64(mpv, "speed").unwrap_or(1.0);
-    let volume = mpv_get_f64(mpv, "volume").unwrap_or(100.0);
-    let muted = mpv_get_flag(mpv, "mute").unwrap_or(false);
-    let sub_delay = mpv_get_f64(mpv, "sub-delay").unwrap_or(0.0);
-    let sub_text = mpv_get_str(mpv, "sub-text");
-    let hwdec = mpv_get_str(mpv, "hwdec-current");
-    let audio_dev = mpv_get_str(mpv, "audio-device");
-    let aid = mpv_get_i64(mpv, "aid").map(|v| v as i32);
-    let sid = mpv_get_i64(mpv, "sid").map(|v| v as i32);
-    let sec_sid = mpv_get_i64(mpv, "secondary-sid").map(|v| v as i32);
-
-    if let Ok(mut s) = state.lock()
-        && s.active
-    {
-        s.position_secs = pos;
-        if dur > 0.0 {
-            s.duration_secs = dur;
-        }
-        s.paused = paused;
-        s.buffering = buffering;
-        s.cache_ahead_secs = cache_secs;
-        s.speed = speed;
-        s.volume = volume;
-        s.muted = muted;
-        s.sub_delay_secs = sub_delay;
-        s.active_sub_text = sub_text;
-        s.hwdec = hwdec;
-        s.audio_device = audio_dev;
-        s.audio_index = aid;
-        s.subtitle_index = sid;
-        s.secondary_subtitle_index = sec_sid;
-        s.gpu_pass_us = gpu_pass_us;
-        s.updated_at_ms = chrono::Utc::now().timestamp_millis();
-    }
-}
-
 fn refresh_audio_devices(mpv: *mut ffi::mpv_handle, out: &Arc<Mutex<Vec<AudioDeviceInfo>>>) {
-    let raw = mpv_get_str(mpv, "audio-device-list");
-    if raw.is_empty() {
-        return;
-    }
-    if let Ok(list) = serde_json::from_str::<Vec<AudioDeviceInfo>>(&raw)
+    if let Some(raw) = mpv_get_json(mpv, "audio-device-list")
+        && let Ok(list) = serde_json::from_value::<Vec<AudioDeviceInfo>>(raw)
         && let Ok(mut g) = out.lock()
     {
         *g = list;
@@ -811,15 +816,28 @@ fn mpv_set_prop(mpv: *mut ffi::mpv_handle, k: &str, v: &str) -> Result<(), Strin
 }
 
 fn mpv_cmd(mpv: *mut ffi::mpv_handle, args: &[&str]) -> Result<(), String> {
+    command(mpv, None, args)
+}
+
+fn mpv_cmd_async(mpv: *mut ffi::mpv_handle, userdata: u64, args: &[&str]) -> Result<(), String> {
+    command(mpv, Some(userdata), args)
+}
+
+fn command(mpv: *mut ffi::mpv_handle, userdata: Option<u64>, args: &[&str]) -> Result<(), String> {
     let cstrings: Vec<CString> = args
         .iter()
         .map(|s| CString::new(*s).map_err(|e| e.to_string()))
         .collect::<Result<_, _>>()?;
     let mut ptrs: Vec<*const std::ffi::c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
     ptrs.push(std::ptr::null());
-    let rc = unsafe { ffi::mpv_command(mpv, ptrs.as_ptr()) };
+    let rc = unsafe {
+        match userdata {
+            Some(id) => ffi::mpv_command_async(mpv, id, ptrs.as_ptr()),
+            None => ffi::mpv_command(mpv, ptrs.as_ptr()),
+        }
+    };
     if rc < 0 {
-        Err(format!("mpv_command({args:?}): {rc}"))
+        Err(format!("mpv_command({}): {rc}", args[0]))
     } else {
         Ok(())
     }

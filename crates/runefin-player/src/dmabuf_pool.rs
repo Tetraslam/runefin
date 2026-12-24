@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::fs::OpenOptions;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rune::native_surface::linux::{
@@ -66,7 +66,7 @@ impl Drop for SlotLease {
 }
 
 impl SlotTracker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             in_use: Mutex::new([false; SLOT_COUNT]),
             cv: Condvar::new(),
@@ -74,7 +74,7 @@ impl SlotTracker {
     }
 
     pub fn acquire(self: &Arc<Self>) -> Option<SlotLease> {
-        let mut guard = self.in_use.lock().ok()?;
+        let mut guard = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
         let deadline = Instant::now() + Duration::from_millis(40);
         loop {
             if let Some(idx) = guard.iter().position(|used| !*used) {
@@ -88,7 +88,10 @@ impl SlotTracker {
             if now >= deadline {
                 return None;
             }
-            let (g, res) = self.cv.wait_timeout(guard, deadline - now).ok()?;
+            let (g, res) = self
+                .cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner);
             guard = g;
             if res.timed_out() {
                 return guard.iter().position(|used| !*used).map(|idx| {
@@ -103,12 +106,10 @@ impl SlotTracker {
     }
 
     fn release(&self, idx: usize) {
-        if let Ok(mut guard) = self.in_use.lock()
-            && idx < SLOT_COUNT
-        {
-            guard[idx] = false;
-            self.cv.notify_all();
-        }
+        // Runs from `SlotLease::drop` on Rune's threads: a poisoned lock must not strand the slot.
+        let mut guard = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
+        guard[idx] = false;
+        self.cv.notify_one();
     }
 }
 
@@ -122,11 +123,38 @@ struct EglProcs {
     image_target_texture_2d: ffi::PFNGLEGLIMAGETARGETTEXTURE2DOESPROC,
 }
 
-pub struct EglGbmContext {
-    drm_file: std::fs::File,
+/// Owns whatever part of the GBM + EGL stack exists so far, so every early return in
+/// `EglGbmContext::new` tears it down. `Drop` releases EGL, then GBM, then the DRM fd.
+struct EglHandles {
     gbm: *mut ffi::gbm_device,
     dpy: ffi::EGLDisplay,
+    initialized: bool,
     ctx: ffi::EGLContext,
+    drm_file: std::fs::File,
+}
+
+impl Drop for EglHandles {
+    fn drop(&mut self) {
+        unsafe {
+            if self.ctx != ffi::EGL_NO_CONTEXT {
+                ffi::eglMakeCurrent(
+                    self.dpy,
+                    ffi::EGL_NO_SURFACE,
+                    ffi::EGL_NO_SURFACE,
+                    ffi::EGL_NO_CONTEXT,
+                );
+                ffi::eglDestroyContext(self.dpy, self.ctx);
+            }
+            if self.initialized {
+                ffi::eglTerminate(self.dpy);
+            }
+            ffi::gbm_device_destroy(self.gbm);
+        }
+    }
+}
+
+pub struct EglGbmContext {
+    handles: EglHandles,
     procs: EglProcs,
     pub render_node: String,
     pub gl_renderer: String,
@@ -135,6 +163,14 @@ pub struct EglGbmContext {
 
 impl EglGbmContext {
     pub fn new(render_node: &str) -> Result<Self, String> {
+        Self::with_proc_loader(render_node, load_proc)
+    }
+
+    /// `new` with an injectable GL/EGL symbol loader, so tests can fail initialization late.
+    pub(crate) fn with_proc_loader(
+        render_node: &str,
+        load_proc: impl Fn(&str) -> Option<*mut c_void>,
+    ) -> Result<Self, String> {
         let drm_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -146,25 +182,33 @@ impl EglGbmContext {
             return Err(format!("gbm_create_device failed on {render_node}"));
         }
 
+        let mut handles = EglHandles {
+            gbm,
+            dpy: ffi::EGL_NO_DISPLAY,
+            initialized: false,
+            ctx: ffi::EGL_NO_CONTEXT,
+            drm_file,
+        };
+
         let dpy = unsafe {
             ffi::eglGetPlatformDisplay(ffi::EGL_PLATFORM_GBM_KHR, gbm.cast(), std::ptr::null())
         };
         if dpy == ffi::EGL_NO_DISPLAY {
-            unsafe { ffi::gbm_device_destroy(gbm) };
             return Err(format!(
                 "eglGetPlatformDisplay(GBM) failed: 0x{:x}",
                 unsafe { ffi::eglGetError() }
             ));
         }
+        handles.dpy = dpy;
 
         let mut major = 0;
         let mut minor = 0;
         if unsafe { ffi::eglInitialize(dpy, &mut major, &mut minor) } == ffi::EGL_FALSE {
-            unsafe { ffi::gbm_device_destroy(gbm) };
             return Err(format!("eglInitialize failed: 0x{:x}", unsafe {
                 ffi::eglGetError()
             }));
         }
+        handles.initialized = true;
 
         let exts = unsafe {
             let p = ffi::eglQueryString(dpy, ffi::EGL_EXTENSIONS);
@@ -176,14 +220,10 @@ impl EglGbmContext {
         };
 
         let ctx = create_gl_context(dpy)?;
+        handles.ctx = ctx;
         if unsafe { ffi::eglMakeCurrent(dpy, ffi::EGL_NO_SURFACE, ffi::EGL_NO_SURFACE, ctx) }
             == ffi::EGL_FALSE
         {
-            unsafe {
-                ffi::eglDestroyContext(dpy, ctx);
-                ffi::eglTerminate(dpy);
-                ffi::gbm_device_destroy(gbm);
-            }
             return Err(format!("eglMakeCurrent failed: 0x{:x}", unsafe {
                 ffi::eglGetError()
             }));
@@ -242,10 +282,7 @@ impl EglGbmContext {
             && dup_native_fence_fd.is_some();
 
         Ok(Self {
-            drm_file,
-            gbm,
-            dpy,
-            ctx,
+            handles,
             procs: EglProcs {
                 create_image_khr,
                 destroy_image_khr,
@@ -262,7 +299,7 @@ impl EglGbmContext {
     }
 
     pub fn drm_fd(&self) -> RawFd {
-        self.drm_file.as_raw_fd()
+        self.handles.drm_file.as_raw_fd()
     }
 
     pub fn export_fence(&self) -> Option<OwnedFd> {
@@ -276,14 +313,14 @@ impl EglGbmContext {
                 ffi::glFlush();
                 let attribs = [ffi::EGL_NONE];
                 let sync = create_sync(
-                    self.dpy,
+                    self.handles.dpy,
                     ffi::EGL_SYNC_NATIVE_FENCE_ANDROID,
                     attribs.as_ptr(),
                 );
                 if sync != ffi::EGL_NO_SYNC_KHR {
                     ffi::glFlush();
-                    let fd = dup_fd(self.dpy, sync);
-                    destroy_sync(self.dpy, sync);
+                    let fd = dup_fd(self.handles.dpy, sync);
+                    destroy_sync(self.handles.dpy, sync);
                     if fd >= 0 {
                         return Some(OwnedFd::from_raw_fd(fd));
                     }
@@ -299,7 +336,7 @@ impl EglGbmContext {
         let mut count: ffi::EGLint = 0;
         let ok = unsafe {
             query(
-                self.dpy,
+                self.handles.dpy,
                 fourcc as ffi::EGLint,
                 0,
                 std::ptr::null_mut(),
@@ -314,7 +351,7 @@ impl EglGbmContext {
         let mut ext_only = vec![0 as ffi::EGLBoolean; count as usize];
         let ok = unsafe {
             query(
-                self.dpy,
+                self.handles.dpy,
                 fourcc as ffi::EGLint,
                 count,
                 mods.as_mut_ptr(),
@@ -326,28 +363,12 @@ impl EglGbmContext {
             return None;
         }
         let mut set = HashSet::new();
-        for i in 0..(count as usize) {
+        for i in 0..(count.max(0) as usize).min(mods.len()) {
             if ext_only[i] == ffi::EGL_FALSE && mods[i] != DRM_FORMAT_MOD_INVALID {
                 set.insert(mods[i]);
             }
         }
         Some(set)
-    }
-}
-
-impl Drop for EglGbmContext {
-    fn drop(&mut self) {
-        unsafe {
-            ffi::eglMakeCurrent(
-                self.dpy,
-                ffi::EGL_NO_SURFACE,
-                ffi::EGL_NO_SURFACE,
-                ffi::EGL_NO_CONTEXT,
-            );
-            ffi::eglDestroyContext(self.dpy, self.ctx);
-            ffi::eglTerminate(self.dpy);
-            ffi::gbm_device_destroy(self.gbm);
-        }
     }
 }
 
@@ -450,8 +471,14 @@ impl DmabufPool {
         })
     }
 
-    pub fn destroy(self, ctx: &EglGbmContext) {
-        for s in self.slots {
+    /// Frees the GL, EGL and GBM side of every slot. `ctx` must be current on this thread and be
+    /// the context the pool was built with. Dropping a pool without calling this leaks its slots.
+    /// Idempotent. The pool has no slots afterwards, so it must not be rendered into again.
+    ///
+    /// Safe while Rune still holds frames: those keep their own `DmabufBuffer` fds, and their
+    /// leases release into this pool's tracker, never a replacement pool's.
+    pub fn destroy(&mut self, ctx: &EglGbmContext) {
+        for s in self.slots.drain(..) {
             destroy_slot(ctx, s);
         }
     }
@@ -467,7 +494,7 @@ fn allocate_one_slot(
     let [w, h] = size;
     let mut bo = unsafe {
         ffi::gbm_bo_create_with_modifiers2(
-            ctx.gbm,
+            ctx.handles.gbm,
             w,
             h,
             fourcc,
@@ -479,7 +506,7 @@ fn allocate_one_slot(
     if bo.is_null() {
         bo = unsafe {
             ffi::gbm_bo_create_with_modifiers(
-                ctx.gbm,
+                ctx.handles.gbm,
                 w,
                 h,
                 fourcc,
@@ -595,7 +622,7 @@ fn allocate_one_slot(
 
     let egl_image = unsafe {
         (ctx.procs.create_image_khr)(
-            ctx.dpy,
+            ctx.handles.dpy,
             ffi::EGL_NO_CONTEXT,
             ffi::EGL_LINUX_DMA_BUF_EXT,
             std::ptr::null_mut(),
@@ -605,10 +632,9 @@ fn allocate_one_slot(
     drop(egl_fds);
 
     if egl_image == ffi::EGL_NO_IMAGE_KHR {
+        let code = unsafe { ffi::eglGetError() };
         unsafe { ffi::gbm_bo_destroy(bo) };
-        return Err(format!("eglCreateImageKHR failed: 0x{:x}", unsafe {
-            ffi::eglGetError()
-        }));
+        return Err(format!("eglCreateImageKHR failed: 0x{code:x}"));
     }
 
     let mut texture: c_uint = 0;
@@ -643,7 +669,7 @@ fn allocate_one_slot(
         if status != ffi::GL_FRAMEBUFFER_COMPLETE {
             ffi::glDeleteFramebuffers(1, &fbo);
             ffi::glDeleteTextures(1, &texture);
-            (ctx.procs.destroy_image_khr)(ctx.dpy, egl_image);
+            (ctx.procs.destroy_image_khr)(ctx.handles.dpy, egl_image);
             ffi::gbm_bo_destroy(bo);
             return Err(format!("FBO incomplete: 0x{status:x}"));
         }
@@ -653,7 +679,7 @@ fn allocate_one_slot(
         unsafe {
             ffi::glDeleteFramebuffers(1, &fbo);
             ffi::glDeleteTextures(1, &texture);
-            (ctx.procs.destroy_image_khr)(ctx.dpy, egl_image);
+            (ctx.procs.destroy_image_khr)(ctx.handles.dpy, egl_image);
             ffi::gbm_bo_destroy(bo);
         }
         format!("DmabufBuffer::from_planes: {e}")
@@ -676,7 +702,7 @@ fn destroy_slot(ctx: &EglGbmContext, slot: Slot) {
     unsafe {
         ffi::glDeleteFramebuffers(1, &slot.fbo);
         ffi::glDeleteTextures(1, &slot.texture);
-        (ctx.procs.destroy_image_khr)(ctx.dpy, slot.egl_image);
+        (ctx.procs.destroy_image_khr)(ctx.handles.dpy, slot.egl_image);
         ffi::gbm_bo_destroy(slot.bo);
     }
     drop(slot.buffer);

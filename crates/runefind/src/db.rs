@@ -1,11 +1,50 @@
+use std::borrow::Cow;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
 use runefin_core::models::{
     DownloadJob, HomePayload, ItemDetailPayload, LibraryView, MediaItem, QueueEntry, TrackDecision,
 };
+use runefin_core::sanitize_url_secrets;
+
+/// Columns read by [`decode_item`]. Queries alias `items` as `i` and `downloads` as `d`.
+const ITEM_COLUMNS: &str = "i.id, i.payload_json, d.status, d.local_path";
+const ITEM_SELECT: &str = "SELECT i.id, i.payload_json, d.status, d.local_path
+     FROM items i LEFT JOIN downloads d ON d.item_id = i.id";
+
+/// Decodes a catalog row. The download columns are the only source of offline state, so
+/// whatever the stored payload says is overwritten. Corrupt payloads are logged and skipped.
+fn decode_item(row: &Row<'_>) -> rusqlite::Result<Option<MediaItem>> {
+    let mut item: MediaItem = match serde_json::from_str(row.get_ref(1)?.as_str()?) {
+        Ok(item) => item,
+        Err(e) => {
+            let id: String = row.get(0)?;
+            tracing::warn!(item_id = %id, line = e.line(), column = e.column(), "skipping corrupt catalog payload");
+            return Ok(None);
+        }
+    };
+    item.offline_status = row.get(2)?;
+    item.offline_path = match item.offline_status.as_deref() {
+        Some("completed") => row.get(3)?,
+        _ => None,
+    };
+    Ok(Some(item))
+}
+
+/// Serializes an item for `payload_json` without its download overlay.
+fn catalog_json(item: &MediaItem) -> Result<String> {
+    let item = if item.offline_status.is_some() || item.offline_path.is_some() {
+        let mut clean = item.clone();
+        clean.offline_status = None;
+        clean.offline_path = None;
+        Cow::Owned(clean)
+    } else {
+        Cow::Borrowed(item)
+    };
+    Ok(serde_json::to_string(item.as_ref())?)
+}
 
 pub struct Db {
     conn: Connection,
@@ -144,7 +183,118 @@ impl Db {
             );
             ",
         )?;
+        self.conn.set_prepared_statement_cache_capacity(64);
+        self.scrub_legacy_credentials()?;
+        self.align_fts()?;
         Ok(())
+    }
+
+    /// Older builds stored authenticated URLs in download errors and stream metadata.
+    fn scrub_legacy_credentials(&self) -> Result<()> {
+        let dirty: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT item_id, error FROM downloads WHERE error IS NOT NULL")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut dirty = Vec::new();
+            for row in rows {
+                let (id, error) = row?;
+                let clean = sanitize_url_secrets(&error);
+                if clean != error {
+                    dirty.push((id, clean));
+                }
+            }
+            dirty
+        };
+        let legacy = self.get_meta("delivery_url_removed").is_none();
+        if dirty.is_empty() && !legacy {
+            return Ok(());
+        }
+
+        // Zero the freed bytes so the old text does not linger in the file.
+        let prior: i64 = self
+            .conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
+        self.conn.pragma_update(None, "secure_delete", "ON")?;
+        let tx = self.conn.unchecked_transaction()?;
+        if legacy {
+            let mut query = tx.prepare(
+                r#"SELECT id, payload_json FROM items WHERE instr(payload_json, '"delivery_url"') > 0"#,
+            )?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                let Ok(mut payload) =
+                    serde_json::from_str::<serde_json::Value>(row.get_ref(1)?.as_str()?)
+                else {
+                    continue;
+                };
+                if let Some(streams) = payload["streams"].as_array_mut() {
+                    for stream in streams
+                        .iter_mut()
+                        .filter_map(serde_json::Value::as_object_mut)
+                    {
+                        stream.remove("delivery_url");
+                    }
+                    tx.execute(
+                        "UPDATE items SET payload_json=?1 WHERE id=?2",
+                        params![payload.to_string(), row.get_ref(0)?.as_str()?],
+                    )?;
+                }
+            }
+            self.set_meta("delivery_url_removed", "1")?;
+        }
+        for (id, clean) in &dirty {
+            tx.execute(
+                "UPDATE downloads SET error=?1 WHERE item_id=?2",
+                params![clean, id],
+            )?;
+        }
+        tx.commit()?;
+        self.conn.pragma_update(None, "secure_delete", prior)?;
+        // Best effort: another reader can keep the old WAL frames alive.
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// Search rows share the rowid of their `items` row, which lets writes and joins avoid
+    /// scanning the unindexed `items_fts.id`. Older databases and `VACUUM` (which may renumber
+    /// `items`) break that, so check on open and rebuild when needed.
+    fn align_fts(&self) -> Result<()> {
+        let aligned: bool = self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM items) = (SELECT COUNT(*) FROM items_fts)
+                AND NOT EXISTS (
+                    SELECT 1 FROM items i LEFT JOIN items_fts f ON f.rowid = i.rowid
+                    WHERE f.id IS NOT i.id
+                )",
+            [],
+            |r| r.get(0),
+        )?;
+        if aligned {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DELETE FROM items_fts;
+             INSERT INTO items_fts(rowid, id, name, original_title, series_name, people_text, studios_text, genres_text, overview)
+             SELECT rowid, id, name, COALESCE(original_title, ''), COALESCE(series_name, ''),
+                    people_text, studios_text, genres_text, overview
+             FROM items;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Runs a query selecting [`ITEM_COLUMNS`].
+    fn query_items(&self, sql: &str, params: impl Params) -> Result<Vec<MediaItem>> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(params)?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            items.extend(decode_item(row)?);
+        }
+        Ok(items)
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -199,7 +349,14 @@ impl Db {
     pub fn upsert_items_batch(&mut self, items: &[MediaItem]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
-            let mut upsert = tx.prepare(
+            // No row: new item. False: an indexed field changed.
+            let mut fts_current = tx.prepare_cached(
+                "SELECT name = ?2 AND COALESCE(original_title, '') = ?3
+                    AND COALESCE(series_name, '') = ?4 AND people_text = ?5
+                    AND studios_text = ?6 AND genres_text = ?7 AND overview = ?8
+                 FROM items WHERE id = ?1",
+            )?;
+            let mut upsert = tx.prepare_cached(
                 "INSERT INTO items(
                     id, name, original_title, item_type, library_id, library_name, is_youtube,
                     series_id, series_name, season_id, season_number, episode_number, production_year,
@@ -229,12 +386,12 @@ impl Db {
                     studios_text=excluded.studios_text,
                     genres_text=excluded.genres_text,
                     overview=excluded.overview,
-                    payload_json=excluded.payload_json",
+                    payload_json=excluded.payload_json
+                RETURNING rowid",
             )?;
-            let mut del_fts = tx.prepare("DELETE FROM items_fts WHERE id=?1")?;
-            let mut ins_fts = tx.prepare(
-                "INSERT INTO items_fts(id, name, original_title, series_name, people_text, studios_text, genres_text, overview)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            let mut write_fts = tx.prepare_cached(
+                "INSERT OR REPLACE INTO items_fts(rowid, id, name, original_title, series_name, people_text, studios_text, genres_text, overview)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             )?;
 
             for item in items {
@@ -247,9 +404,28 @@ impl Db {
                 let studios_text = item.studios.join(" ");
                 let genres_text = item.genres.join(" ");
                 let overview = item.overview.as_deref().unwrap_or("");
-                let json = serde_json::to_string(item)?;
+                let original_title = item.original_title.as_deref().unwrap_or("");
+                let series_name = item.series_name.as_deref().unwrap_or("");
+                let json = catalog_json(item)?;
 
-                upsert.execute(params![
+                let search_unchanged = fts_current
+                    .query_row(
+                        params![
+                            item.id,
+                            item.name,
+                            original_title,
+                            series_name,
+                            people_text,
+                            studios_text,
+                            genres_text,
+                            overview
+                        ],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+
+                let params = params![
                     item.id,
                     item.name,
                     item.original_title,
@@ -274,19 +450,22 @@ impl Db {
                     genres_text,
                     overview,
                     json
-                ])?;
+                ];
+                let rowid: i64 = upsert.query_row(params, |r| r.get(0))?;
 
-                del_fts.execute(params![item.id])?;
-                ins_fts.execute(params![
-                    item.id,
-                    item.name,
-                    item.original_title.as_deref().unwrap_or(""),
-                    item.series_name.as_deref().unwrap_or(""),
-                    people_text,
-                    studios_text,
-                    genres_text,
-                    overview
-                ])?;
+                if !search_unchanged {
+                    write_fts.execute(params![
+                        rowid,
+                        item.id,
+                        item.name,
+                        original_title,
+                        series_name,
+                        people_text,
+                        studios_text,
+                        genres_text,
+                        overview
+                    ])?;
+                }
             }
         }
         tx.commit()?;
@@ -308,7 +487,7 @@ impl Db {
                 }
             }
             item.last_played_date = Some(chrono::Utc::now().to_rfc3339());
-            let json = serde_json::to_string(&item)?;
+            let json = catalog_json(&item)?;
             self.conn.execute(
                 "UPDATE items SET position_secs=?1, played=?2, last_played_date=?3, payload_json=?4 WHERE id=?5",
                 params![item.position_secs, i32::from(item.played), item.last_played_date, json, item_id],
@@ -348,107 +527,106 @@ impl Db {
         Ok(rows)
     }
 
-    pub fn clear_pending_progress(&self, item_id: &str) -> Result<()> {
+    pub fn acknowledge_progress(
+        &self,
+        item_id: &str,
+        pos: f64,
+        played: Option<bool>,
+    ) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM pending_progress WHERE item_id=?1",
-            params![item_id],
+            "DELETE FROM pending_progress WHERE item_id=?1 AND position_secs=?2 AND played IS ?3",
+            params![item_id, pos, played],
         )?;
         Ok(())
     }
 
-    fn hydrate_item(&self, payload_json: String) -> Option<MediaItem> {
-        let mut item: MediaItem = serde_json::from_str(&payload_json).ok()?;
-        if let Ok(Some((status, path))) = self
-            .conn
-            .query_row(
-                "SELECT status, local_path FROM downloads WHERE item_id=?1",
-                params![item.id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
-            )
-            .optional()
-        {
-            item.offline_status = Some(status);
-            item.offline_path = path;
+    /// Overlay unsent progress and local changes newer than this library fetch. Use one
+    /// indexed join per chunk instead of reloading and deserializing every episode.
+    pub(crate) fn merge_watch_state(
+        &self,
+        items: &mut [MediaItem],
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        let ids = items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT batch.key, i.last_played_date, i.position_secs, i.played, p.item_id IS NOT NULL
+             FROM json_each(?1) batch CROSS JOIN items i ON i.id=batch.value
+             LEFT JOIN pending_progress p ON p.item_id=i.id
+             WHERE i.last_played_date IS NOT NULL OR p.item_id IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([serde_json::to_string(&ids)?])?;
+        while let Some(row) = rows.next()? {
+            let last: Option<String> = row.get(1)?;
+            if row.get::<_, bool>(4)?
+                || last
+                    .as_deref()
+                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                    .is_some_and(|timestamp| timestamp >= since)
+            {
+                let item = &mut items[row.get::<_, usize>(0)?];
+                item.last_played_date = last;
+                item.position_secs = row.get(2)?;
+                item.played = row.get(3)?;
+            }
         }
-        Some(item)
+        Ok(())
     }
 
     pub fn get_item(&self, item_id: &str) -> Result<Option<MediaItem>> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT payload_json FROM items WHERE id=?1",
-                params![item_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(raw.and_then(|s| self.hydrate_item(s)))
+        let sql = format!("{ITEM_SELECT} WHERE i.id=?1");
+        Ok(self.query_items(&sql, params![item_id])?.pop())
     }
 
     pub fn continue_watching(&self, limit: usize) -> Result<Vec<MediaItem>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT payload_json FROM items
-             WHERE item_type IN ('Movie','Episode','Video') AND position_secs > 10.0 AND played = 0
-             ORDER BY COALESCE(last_played_date, '') DESC, position_secs DESC
-             LIMIT ?1",
-        )?;
-        let rows: Vec<String> = stmt
-            .query_map(params![limit as i64], |r| r.get(0))?
-            .filter_map(Result::ok)
-            .collect();
-        Ok(rows
-            .into_iter()
-            .filter_map(|s| self.hydrate_item(s))
-            .collect())
+        let sql = format!(
+            "{ITEM_SELECT}
+             WHERE i.item_type IN ('Movie','Episode','Video') AND i.position_secs > 10.0 AND i.played = 0
+             ORDER BY COALESCE(i.last_played_date, '') DESC, i.position_secs DESC, i.id
+             LIMIT ?1"
+        );
+        self.query_items(&sql, params![limit as i64])
     }
 
+    /// The first unplayed episode of every series with a played or in-progress episode. The
+    /// position check stays outside `cand`: a series whose first unplayed episode is already
+    /// in progress belongs in continue watching and must not skip ahead.
     pub fn next_up(&self, limit: usize) -> Result<Vec<MediaItem>> {
-        // For each series with at least one played or in-progress episode, find the next unplayed episode.
-        let mut stmt = self.conn.prepare(
-            "SELECT e.payload_json FROM items e
-             WHERE e.item_type = 'Episode' AND e.played = 0 AND e.position_secs <= 10.0
-               AND e.series_id IS NOT NULL
-               AND EXISTS (
-                   SELECT 1 FROM items p
-                   WHERE p.series_id = e.series_id AND p.item_type = 'Episode' AND (p.played = 1 OR p.position_secs > 10.0)
-               )
-               AND e.id = (
-                   SELECT e2.id FROM items e2
-                   WHERE e2.series_id = e.series_id AND e2.item_type = 'Episode' AND e2.played = 0
-                   ORDER BY COALESCE(e2.season_number, 1) ASC, COALESCE(e2.episode_number, 0) ASC
-                   LIMIT 1
-               )
-             ORDER BY (
-                 SELECT MAX(COALESCE(p2.last_played_date, '')) FROM items p2
-                 WHERE p2.series_id = e.series_id AND p2.item_type = 'Episode'
-             ) DESC
-             LIMIT ?1",
-        )?;
-        let rows: Vec<String> = stmt
-            .query_map(params![limit as i64], |r| r.get(0))?
-            .filter_map(Result::ok)
-            .collect();
-        Ok(rows
-            .into_iter()
-            .filter_map(|s| self.hydrate_item(s))
-            .collect())
+        let sql = format!(
+            "WITH active AS MATERIALIZED (
+                 SELECT series_id, MAX(COALESCE(last_played_date, '')) AS last_at
+                 FROM items
+                 WHERE item_type = 'Episode' AND series_id IS NOT NULL
+                 GROUP BY series_id
+                 HAVING MAX(played = 1 OR position_secs > 10.0) = 1
+             ), cand AS (
+                 SELECT a.last_at, a.series_id, (
+                     SELECT e.id FROM items e
+                     WHERE e.series_id = a.series_id AND e.item_type = 'Episode' AND e.played = 0
+                     ORDER BY COALESCE(e.season_number, 1), COALESCE(e.episode_number, 0), e.id
+                     LIMIT 1
+                 ) AS id
+                 FROM active a
+             )
+             SELECT {ITEM_COLUMNS}
+             FROM cand c JOIN items i ON i.id = c.id LEFT JOIN downloads d ON d.item_id = i.id
+             WHERE i.position_secs <= 10.0
+             ORDER BY c.last_at DESC, c.series_id
+             LIMIT ?1"
+        );
+        self.query_items(&sql, params![limit as i64])
     }
 
     pub fn recently_added(&self, limit: usize) -> Result<Vec<MediaItem>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT payload_json FROM items
-             WHERE item_type IN ('Movie','Series')
-             ORDER BY COALESCE(date_created, '') DESC, name ASC
-             LIMIT ?1",
-        )?;
-        let rows: Vec<String> = stmt
-            .query_map(params![limit as i64], |r| r.get(0))?
-            .filter_map(Result::ok)
-            .collect();
-        Ok(rows
-            .into_iter()
-            .filter_map(|s| self.hydrate_item(s))
-            .collect())
+        let sql = format!(
+            "{ITEM_SELECT}
+             WHERE i.item_type IN ('Movie','Series')
+             ORDER BY COALESCE(i.date_created, '') DESC, i.name ASC, i.id
+             LIMIT ?1"
+        );
+        self.query_items(&sql, params![limit as i64])
     }
 
     pub fn home_payload(&self, offline_mode: bool) -> Result<HomePayload> {
@@ -498,33 +676,25 @@ impl Db {
             != 0;
 
         let order = match sort {
-            "recent" | "date" => "COALESCE(date_created, '') DESC, name ASC",
-            "year" => "COALESCE(production_year, 0) DESC, name ASC",
-            "runtime" => "runtime_secs ASC, name ASC",
-            _ => "name COLLATE NOCASE ASC",
+            "recent" | "date" => "COALESCE(i.date_created, '') DESC, i.name ASC",
+            "year" => "COALESCE(i.production_year, 0) DESC, i.name ASC",
+            "runtime" => "i.runtime_secs ASC, i.name ASC",
+            _ => "i.name COLLATE NOCASE ASC",
         };
         let type_clause = if is_yt {
-            "item_type IN ('Episode','Video')"
+            "i.item_type IN ('Episode','Video')"
         } else {
-            "item_type IN ('Movie','Series')"
+            "i.item_type IN ('Movie','Series')"
         };
         let unwatched_clause = if unwatched_only {
-            " AND played = 0"
+            " AND i.played = 0"
         } else {
             ""
         };
         let sql = format!(
-            "SELECT payload_json FROM items WHERE library_id=?1 AND {type_clause}{unwatched_clause} ORDER BY {order}"
+            "{ITEM_SELECT} WHERE i.library_id=?1 AND {type_clause}{unwatched_clause} ORDER BY {order}, i.id"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows: Vec<String> = stmt
-            .query_map(params![library_id], |r| r.get(0))?
-            .filter_map(Result::ok)
-            .collect();
-        let mut items: Vec<MediaItem> = rows
-            .into_iter()
-            .filter_map(|s| self.hydrate_item(s))
-            .collect();
+        let mut items = self.query_items(&sql, params![library_id])?;
 
         if let Some(q) = filter.map(str::trim).filter(|s| !s.is_empty()) {
             let low = q.to_ascii_lowercase();
@@ -549,6 +719,7 @@ impl Db {
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<MediaItem>> {
         let trimmed = query.trim();
+        let limit = limit.min(500);
         if trimmed.is_empty() {
             return self.recently_added(limit);
         }
@@ -573,23 +744,24 @@ impl Db {
             return Ok(Vec::new());
         }
 
-        let mut stmt = self.conn.prepare(
-            "SELECT i.payload_json FROM items_fts f
-             JOIN items i ON i.id = f.id
+        // CROSS JOIN pins the match as the outer loop.
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS}
+             FROM items_fts CROSS JOIN items i ON i.rowid = items_fts.rowid
+             LEFT JOIN downloads d ON d.item_id = i.id
              WHERE items_fts MATCH ?1 AND i.item_type IN ('Movie','Series','Episode','Video')
              ORDER BY
+               CASE WHEN lower(i.name)=?2 OR lower(i.original_title)=?2 THEN 0
+                    WHEN instr(lower(i.name),?2)=1 THEN 1
+                    WHEN instr(' '||lower(i.name),' '||?2)>0 THEN 2 ELSE 3 END,
                CASE i.item_type WHEN 'Movie' THEN 0 WHEN 'Series' THEN 0 ELSE 1 END,
-               bm25(items_fts) ASC
-             LIMIT ?2",
-        )?;
-        let rows: Vec<String> = stmt
-            .query_map(params![fts_query, limit as i64], |r| r.get(0))?
-            .filter_map(Result::ok)
-            .collect();
-        Ok(rows
-            .into_iter()
-            .filter_map(|s| self.hydrate_item(s))
-            .collect())
+               bm25(items_fts,0.0,10.0,8.0,4.0,3.0,2.0,2.0,0.5), i.name COLLATE NOCASE, i.id
+             LIMIT ?3"
+        );
+        self.query_items(
+            &sql,
+            params![fts_query, trimmed.to_ascii_lowercase(), limit as i64],
+        )
     }
 
     pub fn item_detail(&self, item_id: &str) -> Result<Option<ItemDetailPayload>> {
@@ -605,29 +777,17 @@ impl Db {
         let mut seasons = Vec::new();
         let mut episodes = Vec::new();
         if let Some(sid) = series_id {
-            let mut s_stmt = self.conn.prepare(
-                "SELECT payload_json FROM items WHERE series_id=?1 AND item_type='Season' ORDER BY COALESCE(episode_number, season_number, 0) ASC",
-            )?;
-            let s_rows: Vec<String> = s_stmt
-                .query_map(params![sid], |r| r.get(0))?
-                .filter_map(Result::ok)
-                .collect();
-            seasons = s_rows
-                .into_iter()
-                .filter_map(|s| self.hydrate_item(s))
-                .collect();
+            let seasons_sql = format!(
+                "{ITEM_SELECT} WHERE i.series_id=?1 AND i.item_type='Season'
+                 ORDER BY COALESCE(i.episode_number, i.season_number, 0) ASC, i.id"
+            );
+            seasons = self.query_items(&seasons_sql, params![sid])?;
 
-            let mut e_stmt = self.conn.prepare(
-                "SELECT payload_json FROM items WHERE series_id=?1 AND item_type='Episode' ORDER BY COALESCE(season_number, 1) ASC, COALESCE(episode_number, 0) ASC",
-            )?;
-            let e_rows: Vec<String> = e_stmt
-                .query_map(params![sid], |r| r.get(0))?
-                .filter_map(Result::ok)
-                .collect();
-            episodes = e_rows
-                .into_iter()
-                .filter_map(|s| self.hydrate_item(s))
-                .collect();
+            let episodes_sql = format!(
+                "{ITEM_SELECT} WHERE i.series_id=?1 AND i.item_type='Episode'
+                 ORDER BY COALESCE(i.season_number, 1) ASC, COALESCE(i.episode_number, 0) ASC, i.id"
+            );
+            episodes = self.query_items(&episodes_sql, params![sid])?;
         }
 
         let next_episode = if item.item_type == "Series" {
@@ -670,59 +830,53 @@ impl Db {
         }))
     }
 
+    /// Episodes of one season in playback order. Episodes without a season number count as
+    /// season 1, matching the season tabs in the app.
+    pub fn list_season_episodes(
+        &self,
+        series_id: &str,
+        season_number: i32,
+    ) -> Result<Vec<MediaItem>> {
+        let sql = format!(
+            "{ITEM_SELECT}
+             WHERE i.series_id=?1 AND i.item_type='Episode' AND COALESCE(i.season_number, 1)=?2
+             ORDER BY COALESCE(i.episode_number, 0) ASC, i.id"
+        );
+        self.query_items(&sql, params![series_id, season_number])
+    }
+
     fn find_similar(&self, item: &MediaItem, limit: usize) -> Result<Vec<MediaItem>> {
         let Some(genre) = item.genres.first() else {
             return Ok(Vec::new());
         };
         let pattern = format!("%{genre}%");
-        let mut stmt = self.conn.prepare(
-            "SELECT payload_json FROM items
-             WHERE id != ?1 AND item_type IN ('Movie','Series') AND genres_text LIKE ?2
-             ORDER BY COALESCE(production_year, 0) DESC
-             LIMIT ?3",
-        )?;
-        let rows: Vec<String> = stmt
-            .query_map(params![item.id, pattern, limit as i64], |r| r.get(0))?
-            .filter_map(Result::ok)
-            .collect();
-        Ok(rows
-            .into_iter()
-            .filter_map(|s| self.hydrate_item(s))
-            .collect())
+        let sql = format!(
+            "{ITEM_SELECT}
+             WHERE i.id != ?1 AND i.item_type IN ('Movie','Series') AND i.genres_text LIKE ?2
+             ORDER BY COALESCE(i.production_year, 0) DESC, i.id
+             LIMIT ?3"
+        );
+        self.query_items(&sql, params![item.id, pattern, limit as i64])
     }
 
     pub fn items_by_person(&self, name: &str) -> Result<Vec<MediaItem>> {
         let pattern = format!("%{}%", name.trim());
-        let mut stmt = self.conn.prepare(
-            "SELECT payload_json FROM items
-             WHERE item_type IN ('Movie','Series') AND people_text LIKE ?1
-             ORDER BY COALESCE(production_year, 0) DESC, name ASC",
-        )?;
-        let rows: Vec<String> = stmt
-            .query_map(params![pattern], |r| r.get(0))?
-            .filter_map(Result::ok)
-            .collect();
-        Ok(rows
-            .into_iter()
-            .filter_map(|s| self.hydrate_item(s))
-            .collect())
+        let sql = format!(
+            "{ITEM_SELECT}
+             WHERE i.item_type IN ('Movie','Series') AND i.people_text LIKE ?1
+             ORDER BY COALESCE(i.production_year, 0) DESC, i.name ASC, i.id"
+        );
+        self.query_items(&sql, params![pattern])
     }
 
     pub fn items_by_studio(&self, studio: &str) -> Result<Vec<MediaItem>> {
         let pattern = format!("%{}%", studio.trim());
-        let mut stmt = self.conn.prepare(
-            "SELECT payload_json FROM items
-             WHERE item_type IN ('Movie','Series') AND studios_text LIKE ?1
-             ORDER BY COALESCE(production_year, 0) DESC, name ASC",
-        )?;
-        let rows: Vec<String> = stmt
-            .query_map(params![pattern], |r| r.get(0))?
-            .filter_map(Result::ok)
-            .collect();
-        Ok(rows
-            .into_iter()
-            .filter_map(|s| self.hydrate_item(s))
-            .collect())
+        let sql = format!(
+            "{ITEM_SELECT}
+             WHERE i.item_type IN ('Movie','Series') AND i.studios_text LIKE ?1
+             ORDER BY COALESCE(i.production_year, 0) DESC, i.name ASC, i.id"
+        );
+        self.query_items(&sql, params![pattern])
     }
 
     pub fn room_night_filter(
@@ -733,44 +887,40 @@ impl Db {
         movies_only: bool,
     ) -> Result<Vec<MediaItem>> {
         let type_clause = if movies_only {
-            "item_type = 'Movie'"
+            "i.item_type = 'Movie'"
         } else {
-            "item_type IN ('Movie','Series')"
+            "i.item_type IN ('Movie','Series')"
         };
         let sql = format!(
-            "SELECT payload_json FROM items WHERE {type_clause} ORDER BY COALESCE(production_year, 0) DESC, name ASC"
+            "{ITEM_SELECT}
+             WHERE {type_clause} AND i.played = 0
+               AND (?1 IS NULL OR i.runtime_secs <= 0 OR i.runtime_secs <= ?1)
+             ORDER BY COALESCE(i.production_year, 0) DESC, i.name ASC, i.id"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows: Vec<String> = stmt
-            .query_map([], |r| r.get(0))?
-            .filter_map(Result::ok)
-            .collect();
         let excluded: std::collections::HashSet<&str> =
             exclude_played_ids.iter().map(String::as_str).collect();
 
-        Ok(rows
-            .into_iter()
-            .filter_map(|s| self.hydrate_item(s))
-            .filter(|it| {
-                if it.played || excluded.contains(it.id.as_str()) {
-                    return false;
-                }
-                if let Some(max_m) = max_runtime_mins
-                    && it.runtime_secs > 0.0
-                    && it.runtime_secs > max_m * 60.0
-                {
-                    return false;
-                }
-                if exclude_anime
-                    && it.genres.iter().any(|g| {
-                        g.eq_ignore_ascii_case("anime") || g.eq_ignore_ascii_case("animation")
-                    })
-                {
-                    return false;
-                }
-                true
-            })
-            .collect())
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params![max_runtime_mins.map(|m| m * 60.0)])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            // Checked before the payload is parsed.
+            if excluded.contains(row.get_ref(0)?.as_str()?) {
+                continue;
+            }
+            let Some(item) = decode_item(row)? else {
+                continue;
+            };
+            // `genres_text` is space-joined, so whole genre names need the parsed list.
+            let is_anime = item
+                .genres
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case("anime") || g.eq_ignore_ascii_case("animation"));
+            if !(exclude_anime && is_anime) {
+                items.push(item);
+            }
+        }
+        Ok(items)
     }
 
     // ---- Track Decisions & Preferences ----
@@ -780,7 +930,8 @@ impl Db {
         item_id: &str,
         series_id: Option<&str>,
     ) -> Result<Option<TrackDecision>> {
-        // Check item-level override first, then series-level decision.
+        // Explicit choices outrank inferences, even if an episode was cached first.
+        let mut inference = None;
         for scope in [
             Some(format!("item:{item_id}")),
             series_id.map(|s| format!("series:{s}")),
@@ -810,10 +961,13 @@ impl Db {
                 )
                 .optional()?
             {
-                return Ok(Some(d));
+                if d.source == "user_override" {
+                    return Ok(Some(d));
+                }
+                inference.get_or_insert(d);
             }
         }
-        Ok(None)
+        Ok(inference)
     }
 
     pub fn save_track_decision(&self, d: &TrackDecision, series_wide: bool) -> Result<()> {
@@ -832,6 +986,8 @@ impl Db {
                 reason, source, confidence, stream_signature, updated_at
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
              ON CONFLICT(scope_key) DO UPDATE SET
+                item_id=excluded.item_id,
+                series_id=excluded.series_id,
                 audio_index=excluded.audio_index,
                 subtitle_index=excluded.subtitle_index,
                 secondary_subtitle_index=excluded.secondary_subtitle_index,
@@ -839,7 +995,8 @@ impl Db {
                 source=excluded.source,
                 confidence=excluded.confidence,
                 stream_signature=excluded.stream_signature,
-                updated_at=excluded.updated_at",
+                updated_at=excluded.updated_at
+             WHERE excluded.source='user_override' OR track_decisions.source!='user_override'",
             params![
                 scope,
                 d.item_id,
@@ -1009,7 +1166,7 @@ impl Db {
                 job.bytes_downloaded as i64,
                 job.total_bytes as i64,
                 job.local_path,
-                job.error,
+                job.error.as_deref().map(sanitize_url_secrets),
                 job.updated_at
             ],
         )?;
@@ -1148,5 +1305,434 @@ mod tests {
         let inherited = db.get_track_decision("e2", Some("s1")).unwrap().unwrap();
         assert_eq!(inherited.audio_index, Some(2));
         assert_eq!(inherited.subtitle_index, Some(5));
+        let mut later = dec;
+        later.item_id = "e2".into();
+        later.audio_index = Some(3);
+        db.save_track_decision(&later, true).unwrap();
+        later.source = "decider".into();
+        later.audio_index = Some(4);
+        db.save_track_decision(&later, false).unwrap();
+        db.save_track_decision(&later, true).unwrap();
+        let saved = db.get_track_decision("e2", Some("s1")).unwrap().unwrap();
+        assert_eq!(saved.item_id, "e2");
+        assert_eq!(saved.audio_index, Some(3));
+    }
+
+    fn item(id: &str, item_type: &str) -> MediaItem {
+        MediaItem {
+            id: id.into(),
+            name: id.into(),
+            item_type: item_type.into(),
+            ..Default::default()
+        }
+    }
+
+    fn episode(id: &str, season: Option<i32>, number: i32) -> MediaItem {
+        MediaItem {
+            series_id: Some("s1".into()),
+            season_number: season,
+            episode_number: Some(number),
+            ..item(id, "Episode")
+        }
+    }
+
+    fn job(id: &str, status: &str) -> DownloadJob {
+        DownloadJob {
+            item_id: id.into(),
+            title: id.into(),
+            subtitle: String::new(),
+            status: status.into(),
+            bytes_downloaded: 0,
+            total_bytes: 0,
+            local_path: Some(format!("/offline/{id}.mkv")),
+            error: None,
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    fn ids(items: &[MediaItem]) -> Vec<&str> {
+        items.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    fn stored_payload(db: &Db, id: &str) -> String {
+        db.conn
+            .query_row("SELECT payload_json FROM items WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    /// Any write to the search index changes its backing segments.
+    fn fts_segments(db: &Db) -> Vec<(i64, Vec<u8>)> {
+        let mut stmt = db
+            .conn
+            .prepare("SELECT id, block FROM items_fts_data ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("runefind-db-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn offline_state_comes_only_from_downloads() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut stale = item("m1", "Movie");
+        stale.offline_status = Some("completed".into());
+        stale.offline_path = Some("/gone.mkv".into());
+        db.upsert_items_batch(&[stale.clone()]).unwrap();
+        assert!(!stored_payload(&db, "m1").contains("/gone.mkv"));
+
+        // A payload written by an older build still carries the overlay.
+        db.conn
+            .execute(
+                "UPDATE items SET payload_json=?1",
+                [serde_json::to_string(&stale).unwrap()],
+            )
+            .unwrap();
+        let got = db.get_item("m1").unwrap().unwrap();
+        assert_eq!((got.offline_status, got.offline_path), (None, None));
+
+        db.upsert_download(&job("m1", "downloading")).unwrap();
+        let got = db.get_item("m1").unwrap().unwrap();
+        assert_eq!(got.offline_status.as_deref(), Some("downloading"));
+        assert_eq!(got.offline_path, None);
+
+        db.upsert_download(&job("m1", "completed")).unwrap();
+        let got = db.recently_added(5).unwrap().remove(0);
+        assert_eq!(got.offline_path.as_deref(), Some("/offline/m1.mkv"));
+
+        db.update_local_progress("m1", 42.0, None).unwrap();
+        db.delete_download("m1").unwrap();
+        assert!(!stored_payload(&db, "m1").contains("completed"));
+        let got = db.get_item("m1").unwrap().unwrap();
+        assert_eq!(got.position_secs, 42.0);
+        assert_eq!((got.offline_status, got.offline_path), (None, None));
+    }
+
+    #[test]
+    fn every_list_read_joins_downloads() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut movie = item("m1", "Movie");
+        movie.library_id = Some("lib".into());
+        movie.genres = vec!["Drama".into()];
+        movie.studios = vec!["Ghibli".into()];
+        movie.people = vec![PersonCredit {
+            name: "Miyazaki".into(),
+            ..Default::default()
+        }];
+        let mut other = item("m2", "Movie");
+        other.genres = movie.genres.clone();
+        let mut watching = episode("e1", Some(1), 1);
+        watching.position_secs = 60.0;
+        let mut done = episode("f1", Some(1), 1);
+        done.series_id = Some("s2".into());
+        done.played = true;
+        let mut next = episode("f2", Some(1), 2);
+        next.series_id = Some("s2".into());
+        db.upsert_items_batch(&[movie, other, watching, done, next, item("s1", "Series")])
+            .unwrap();
+        for id in ["m1", "e1", "f2"] {
+            db.upsert_download(&job(id, "completed")).unwrap();
+        }
+
+        let detail = db.item_detail("s1").unwrap().unwrap();
+        let reads = [
+            ("m1", db.library_items("lib", false, "name", None).unwrap()),
+            ("m1", db.search("m1", 5).unwrap()),
+            ("m1", db.items_by_person("Miyazaki").unwrap()),
+            ("m1", db.items_by_studio("Ghibli").unwrap()),
+            ("m1", db.item_detail("m2").unwrap().unwrap().similar),
+            ("m1", db.recently_added(5).unwrap()),
+            ("m1", db.room_night_filter(None, false, &[], true).unwrap()),
+            ("e1", db.continue_watching(5).unwrap()),
+            ("f2", db.next_up(5).unwrap()),
+            ("e1", detail.episodes),
+            ("e1", db.list_season_episodes("s1", 1).unwrap()),
+        ];
+        for (n, (id, items)) in reads.iter().enumerate() {
+            let hit = items.iter().find(|i| i.id == *id).expect("item listed");
+            assert!(hit.offline_path.is_some(), "read {n} lost offline state");
+        }
+    }
+
+    #[test]
+    fn upsert_touches_search_index_only_for_indexed_changes() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut movie = item("m1", "Movie");
+        movie.name = "Perfect Blue".into();
+        db.upsert_items_batch(&[movie.clone(), item("m2", "Movie")])
+            .unwrap();
+        let before = fts_segments(&db);
+
+        movie.position_secs = 99.0;
+        movie.community_rating = Some(8.5);
+        movie.original_title = Some(String::new());
+        db.upsert_items_batch(&[movie.clone()]).unwrap();
+        assert_eq!(fts_segments(&db), before);
+        let got = db.get_item("m1").unwrap().unwrap();
+        assert_eq!((got.position_secs, got.community_rating), (99.0, Some(8.5)));
+
+        movie.name = "Paprika".into();
+        db.upsert_items_batch(&[movie.clone()]).unwrap();
+        assert!(db.search("perfect", 5).unwrap().is_empty());
+        assert_eq!(ids(&db.search("paprika", 5).unwrap()), ["m1"]);
+
+        movie.people = vec![PersonCredit {
+            name: "Satoshi Kon".into(),
+            ..Default::default()
+        }];
+        movie.overview = Some("dreams".into());
+        db.upsert_items_batch(&[movie]).unwrap();
+        assert_eq!(ids(&db.search("satoshi dreams", 5).unwrap()), ["m1"]);
+        assert_eq!(ids(&db.search("m2", 5).unwrap()), ["m2"]);
+    }
+
+    #[test]
+    fn open_repairs_misaligned_search_index() {
+        let dir = temp_dir();
+        let path = dir.join("db.sqlite");
+        {
+            let mut db = Db::open(&path).unwrap();
+            db.upsert_items_batch(&[item("alpha", "Movie"), item("beta", "Movie")])
+                .unwrap();
+            db.conn
+                .execute_batch(
+                    "DELETE FROM items_fts;
+                     INSERT INTO items_fts(id, name) VALUES ('beta','beta'), ('alpha','alpha'), ('ghost','ghost');",
+                )
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(ids(&db.search("alpha", 5).unwrap()), ["alpha"]);
+        assert_eq!(ids(&db.search("beta", 5).unwrap()), ["beta"]);
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM items_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn download_errors_are_scrubbed_on_write_and_open() {
+        let dir = temp_dir();
+        let path = dir.join("db.sqlite");
+        let leak = "500 for url (http://h/Videos/1/stream?static=true&api_key=s3cretsentinel)";
+        {
+            let mut db = Db::open(&path).unwrap();
+            db.upsert_items_batch(&[item("legacy", "Movie")]).unwrap();
+            db.conn
+                .execute("DELETE FROM meta WHERE key='delivery_url_removed'", [])
+                .unwrap();
+            db.conn.execute("UPDATE items SET payload_json=json_set(payload_json, '$.streams', json_array(json_object('delivery_url', ?1, 'future', 42)))", [leak]).unwrap();
+            let mut failed = job("new", "failed");
+            failed.error = Some(leak.into());
+            db.upsert_download(&failed).unwrap();
+            let stored = db.get_download("new").unwrap().unwrap().error.unwrap();
+            assert!(stored.contains("500 for url") && !stored.contains("s3cretsentinel"));
+
+            db.upsert_download(&job("old", "failed")).unwrap();
+            db.conn
+                .execute("UPDATE downloads SET error=?1 WHERE item_id='old'", [leak])
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let payload = stored_payload(&db, "legacy");
+        assert!(!payload.contains("delivery_url"));
+        assert!(payload.contains("\"future\":42"));
+        for job in db.list_downloads().unwrap() {
+            assert!(!job.error.unwrap().contains("s3cretsentinel"));
+        }
+        // Checked with the connection open, so the WAL is covered too.
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            assert!(!bytes.windows(14).any(|w| w == b"s3cretsentinel"));
+        }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn season_episodes_are_scoped_and_ordered() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut foreign = episode("x1", Some(1), 1);
+        foreign.series_id = Some("s2".into());
+        db.upsert_items_batch(&[
+            episode("e3", None, 3),
+            episode("e10", Some(1), 10),
+            episode("e2", Some(1), 2),
+            episode("sp", Some(0), 1),
+            episode("t1", Some(2), 1),
+            foreign,
+        ])
+        .unwrap();
+        let season = |n| db.list_season_episodes("s1", n).unwrap();
+        assert_eq!(ids(&season(1)), ["e2", "e3", "e10"]);
+        assert_eq!(ids(&season(0)), ["sp"]);
+        assert_eq!(ids(&season(2)), ["t1"]);
+        assert!(season(3).is_empty());
+    }
+
+    #[test]
+    fn next_up_orders_series_and_never_skips_in_progress() {
+        let mut db = Db::open_in_memory().unwrap();
+        let ep = |series: &str, n: i32, played: bool, pos: f64, at: Option<&str>| {
+            let mut e = episode(&format!("{series}e{n}"), Some(1), n);
+            e.series_id = Some(series.into());
+            e.played = played;
+            e.position_secs = pos;
+            e.last_played_date = at.map(Into::into);
+            e
+        };
+        db.upsert_items_batch(&[
+            ep("a", 1, true, 0.0, Some("2026-01-01")),
+            ep("a", 2, false, 0.0, None),
+            ep("b", 1, true, 0.0, Some("2026-02-01")),
+            ep("b", 2, false, 0.0, None),
+            ep("b", 3, false, 0.0, None),
+            ep("c", 1, false, 300.0, Some("2026-03-01")),
+            ep("c", 2, false, 0.0, None),
+            ep("d", 1, false, 0.0, None),
+            ep("z", 1, true, 0.0, Some("2026-04-01")),
+        ])
+        .unwrap();
+        assert_eq!(ids(&db.next_up(10).unwrap()), ["be2", "ae2"]);
+        assert_eq!(ids(&db.next_up(1).unwrap()), ["be2"]);
+    }
+
+    #[test]
+    fn room_night_applies_every_filter() {
+        let mut db = Db::open_in_memory().unwrap();
+        let movie = |id: &str, mins: f64, genre: &str| {
+            let mut m = item(id, "Movie");
+            m.runtime_secs = mins * 60.0;
+            m.genres = vec![genre.into()];
+            m
+        };
+        let mut played = movie("played", 80.0, "Drama");
+        played.played = true;
+        db.upsert_items_batch(&[
+            movie("exact", 90.0, "Drama"),
+            movie("long", 91.0, "Drama"),
+            movie("unknown", 0.0, "Drama"),
+            movie("anime", 80.0, "aNiMe"),
+            movie("cartoon", 80.0, "Animation"),
+            movie("docu", 80.0, "Animation History"),
+            movie("seen", 80.0, "Drama"),
+            played,
+            item("series", "Series"),
+        ])
+        .unwrap();
+        let seen = ["seen".to_string()];
+        let strict = db.room_night_filter(Some(90.0), true, &seen, true).unwrap();
+        assert_eq!(ids(&strict), ["docu", "exact", "unknown"]);
+        let open = db.room_night_filter(None, false, &[], false).unwrap();
+        assert_eq!(open.len(), 8);
+    }
+
+    #[test]
+    fn batch_overlay_keeps_pending_progress_when_an_older_push_finishes() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut batch = [
+            item("old", "Movie"),
+            item("pending", "Movie"),
+            item("changed", "Movie"),
+        ];
+        let mut local = batch.clone();
+        local[0].position_secs = 40.0;
+        local[1].position_secs = 40.0;
+        db.upsert_items_batch(&local).unwrap();
+        db.queue_pending_progress("pending", 40.0, None).unwrap();
+        db.acknowledge_progress("pending", 30.0, None).unwrap();
+        let since = chrono::Utc::now();
+        db.update_local_progress("changed", 85.0, None).unwrap();
+        batch[0].position_secs = 120.0;
+        db.merge_watch_state(&mut batch, since).unwrap();
+        assert_eq!(batch.map(|it| it.position_secs), [120.0, 40.0, 85.0]);
+        db.acknowledge_progress("pending", 40.0, None).unwrap();
+        assert!(db.take_pending_progress().unwrap().is_empty());
+    }
+
+    #[test]
+    fn exact_episode_title_beats_overview_and_prefix_matches() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut movie = item("overview", "Movie");
+        movie.overview = Some("An angel lands.".into());
+        db.upsert_items_batch(&[
+            movie,
+            item("Angel-A", "Movie"),
+            item("Angel", "Episode"),
+            item("The Angel", "Series"),
+        ])
+        .unwrap();
+        assert_eq!(
+            ids(&db.search(" ANGEL ", 4).unwrap()),
+            ["Angel", "Angel-A", "The Angel", "overview"]
+        );
+        assert_eq!(ids(&db.search("angel-a", 1).unwrap()), ["Angel-A"]);
+    }
+
+    #[test]
+    fn corrupt_payload_does_not_hide_other_items() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.upsert_items_batch(&[item("bad", "Movie"), item("good", "Movie")])
+            .unwrap();
+        db.conn
+            .execute("UPDATE items SET payload_json='{' WHERE id='bad'", [])
+            .unwrap();
+        assert_eq!(ids(&db.recently_added(5).unwrap()), ["good"]);
+        assert!(db.get_item("bad").unwrap().is_none());
+    }
+
+    /// `cargo test --release -p runefind --lib db::tests::bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing depends on the machine"]
+    fn bench_sync_of_1167_items() {
+        let dir = temp_dir();
+        let mut db = Db::open(&dir.join("db.sqlite")).unwrap();
+        let mut items: Vec<MediaItem> = (0..1167)
+            .map(|n| {
+                let mut e = episode(&format!("item{n:028}"), Some(n / 24 % 8), n % 24);
+                e.name = format!("Episode {n} of the long journey");
+                e.series_id = Some(format!("series{}", n / 48));
+                e.series_name = Some(format!("Series number {}", n / 48));
+                e.overview = Some(format!("Word{n} drifts through a quiet harbour. ").repeat(12));
+                e.genres = vec!["Drama".into(), "Adventure".into()];
+                e.studios = vec![format!("Studio {}", n % 40)];
+                e.people = (0..20)
+                    .map(|p| PersonCredit {
+                        id: format!("p{p}"),
+                        name: format!("Person{} Surname{p}", (n * 7 + p) % 900),
+                        role: Some("Role".into()),
+                        kind: "Actor".into(),
+                    })
+                    .collect();
+                e.streams = vec![Default::default(); 8];
+                e
+            })
+            .collect();
+        let mut run = |label: &str, items: &[MediaItem]| {
+            let start = std::time::Instant::now();
+            db.upsert_items_batch(items).unwrap();
+            let took = start.elapsed();
+            println!("{label}: {took:?}");
+            assert!(took.as_millis() < 300, "{label} took {took:?}");
+        };
+        run("initial insert", &items);
+        run("unchanged resync", &items);
+        items.iter_mut().for_each(|i| i.position_secs += 30.0);
+        run("progress-only resync", &items);
+        items.iter_mut().for_each(|i| i.name.push_str(" redux"));
+        run("every title changed", &items);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

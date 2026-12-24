@@ -1,13 +1,16 @@
 pub mod api;
 pub mod db;
 pub mod proxy;
+pub mod subtitle;
 pub mod sync;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, Weak};
 
-use anyhow::Result;
-use tokio::sync::{RwLock, broadcast};
+use anyhow::{Context, Result};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, Semaphore, broadcast};
 
 use runefin_core::JellyfinClient;
 use runefin_core::config::{Config, cache_dir, data_dir};
@@ -19,6 +22,14 @@ pub struct AppState {
     pub jellyfin: RwLock<Option<JellyfinClient>>,
     pub user_id: RwLock<Option<String>>,
     pub events: broadcast::Sender<DaemonEvent>,
+    pub ui_clients: AtomicUsize,
+    pub downloads_in_flight: Mutex<HashSet<String>>,
+    pub download_slots: Semaphore,
+    pub prewarm_lock: AsyncMutex<()>,
+    pub sync_lock: AsyncMutex<()>,
+    pub artwork_locks: Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>,
+    subtitle_http: reqwest::Client,
+    subtitle_flights: Mutex<HashMap<String, Weak<subtitle::Flight>>>,
     pub playback: RwLock<PlaybackSnapshot>,
     pub audio_devices: RwLock<Vec<AudioDeviceInfo>>,
     pub artwork_dir: PathBuf,
@@ -28,9 +39,41 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Keep this file open for the daemon's lifetime, including startup recovery.
+    /// An alternate TCP port and runtime directory must not create a second writer.
+    pub fn lock_data_dir() -> Result<std::fs::File> {
+        let data = data_dir();
+        std::fs::create_dir_all(&data)?;
+        let owner = std::fs::File::open(data)?;
+        owner.try_lock().context("lock runefind data directory")?;
+        Ok(owner)
+    }
+
     pub fn new(config: Config) -> Result<Arc<Self>> {
         let data = data_dir();
-        let cache = cache_dir();
+        std::fs::create_dir_all(&data)?;
+        let db = db::Db::open(&data.join("runefind.db"))?;
+        let jf = config
+            .resolve_jellyfin_api_key()
+            .ok()
+            .and_then(|key| JellyfinClient::new(&config.jellyfin_url, key).ok());
+        let state = Self::build(config, db, data, cache_dir(), jf)?;
+        proxy::recover(&state)?;
+        Ok(state)
+    }
+
+    /// No credential lookup or access to the user's database or caches.
+    pub fn isolated(config: Config, db: db::Db, dir: PathBuf) -> Arc<Self> {
+        Self::build(config, db, dir.clone(), dir, None).expect("isolated daemon state")
+    }
+
+    fn build(
+        config: Config,
+        db: db::Db,
+        data: PathBuf,
+        cache: PathBuf,
+        jf: Option<JellyfinClient>,
+    ) -> Result<Arc<Self>> {
         let artwork_dir = cache.join("artwork");
         let prewarm_dir = cache.join("prewarm");
         let offline_dir = data.join("offline");
@@ -40,14 +83,7 @@ impl AppState {
         std::fs::create_dir_all(&offline_dir)?;
         std::fs::create_dir_all(&clips_dir)?;
 
-        let db_path = data.join("runefind.db");
-        let db = db::Db::open(&db_path)?;
         let (events, _) = broadcast::channel(256);
-
-        let jf = config
-            .resolve_jellyfin_api_key()
-            .ok()
-            .and_then(|key| JellyfinClient::new(&config.jellyfin_url, key).ok());
 
         Ok(Arc::new(Self {
             config: RwLock::new(config),
@@ -55,6 +91,17 @@ impl AppState {
             jellyfin: RwLock::new(jf),
             user_id: RwLock::new(None),
             events,
+            ui_clients: AtomicUsize::new(0),
+            downloads_in_flight: Mutex::default(),
+            download_slots: Semaphore::new(2),
+            prewarm_lock: AsyncMutex::default(),
+            sync_lock: AsyncMutex::default(),
+            artwork_locks: Mutex::default(),
+            subtitle_flights: Mutex::default(),
+            subtitle_http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(15))
+                .build()?,
             playback: RwLock::new(PlaybackSnapshot {
                 speed: 1.0,
                 volume: 100.0,
