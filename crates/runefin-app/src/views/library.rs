@@ -245,10 +245,7 @@ pub fn view_collection(s: &App, p: Paint, kind: &str, name: &str, items: &[Media
             Button::new("Back")
                 .key("coll-back")
                 .size(ButtonSize::Small)
-                .on_press(|app: &mut App| {
-                    let prev = app.prev_route.clone();
-                    app.navigate(prev);
-                })
+                .on_press(|app: &mut App| app.go_back())
                 .build(p),
         )
         .child(

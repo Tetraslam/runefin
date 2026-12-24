@@ -272,7 +272,7 @@ fn ecosystem_sec(s: &App, p: Paint) -> El {
                                 .key("set-mal-fetch")
                                 .size(ButtonSize::Small)
                                 .on_press(|app: &mut App| {
-                                    app.send(DaemonReq::MalSync { apply: false })
+                                    app.send(DaemonReq::MalSync { apply: false, dry_run: false })
                                 })
                                 .build(p),
                         )
@@ -281,7 +281,7 @@ fn ecosystem_sec(s: &App, p: Paint) -> El {
                                 .key("set-mal-apply")
                                 .size(ButtonSize::Small)
                                 .on_press(|app: &mut App| {
-                                    app.send(DaemonReq::MalSync { apply: true })
+                                    app.send(DaemonReq::MalSync { apply: true, dry_run: true })
                                 })
                                 .build(p),
                         ),

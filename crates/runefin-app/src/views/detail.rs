@@ -135,7 +135,7 @@ pub fn view(s: &App, p: Paint) -> El {
                 .center_y()
                 .child(
                     ghost_action("det-back", "Back", None, p)
-                        .on_press(|app: &mut App| app.navigate(app.prev_route.clone())),
+                        .on_press(|app: &mut App| app.go_back()),
                 )
                 .child(
                     text(item.genres[..item.genres.len().min(3)].join(" · "))

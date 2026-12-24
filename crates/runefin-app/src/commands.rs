@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use rune::Tx;
 use rune_ui::{DirectionTheme, PaletteItem, icons};
 
+use runefin_core::models::MediaItem;
+
 use crate::client::DaemonReq;
 use crate::state::{AdminTab, App, Dialog, Route};
 use crate::theme::{RunefinTheme, clean_display_title};
@@ -11,48 +13,61 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    // 1. Live FTS5 local search hits first when user is typing in Ctrl+K!
-    for it in s.search_local.iter().take(12) {
-        if seen.insert(it.id.clone()) {
-            let clean = clean_display_title(&it.name);
-            let label = if let Some(ref sn) = it.series_name {
-                format!("{sn} — {clean}")
-            } else if let Some(yr) = it.production_year {
-                format!("{clean} ({yr})")
-            } else {
-                clean
-            };
-            out.push(
+    // The daemon already ranked these against directors, studios and overviews the palette can't
+    // see. Its own fuzzy filter would drop them, so each carries the typed query as an exact alias.
+    let query = s.palette.query().text.trim().to_string();
+    let live = query.chars().count() >= 2;
+    let ranked = |item: PaletteItem| item.aliases(&[query.as_str()]);
+
+    // 1. Local FTS5 hits: Enter opens. The same titles follow as explicit Play rows.
+    if live {
+        let mut hits = Vec::new();
+        for it in &s.search_local {
+            if seen.insert(it.id.clone()) {
+                hits.push((it, clean_display_title(&it.name)));
+            }
+        }
+        for (it, title) in &hits {
+            let mut item =
+                PaletteItem::new(format!("open:{}", it.id), title, "Matches").icon(&icons::FILE);
+            let detail = hit_detail(it);
+            if !detail.is_empty() {
+                item = item.subtitle(detail);
+            }
+            out.push(ranked(item));
+        }
+        for (it, title) in hits
+            .iter()
+            .filter(|(it, _)| it.item_type != "Season")
+            .take(6)
+        {
+            out.push(ranked(
                 PaletteItem::new(
                     format!("play:{}", it.id),
-                    format!("Play · {label}"),
+                    format!("Play · {title}"),
                     "Matches",
                 )
                 .icon(&icons::MONITOR),
-            );
-            out.push(
-                PaletteItem::new(
-                    format!("open:{}", it.id),
-                    format!("Open · {label}"),
-                    "Matches",
-                )
-                .icon(&icons::FILE),
-            );
+            ));
         }
-    }
 
-    // 2. Live Seerr missing-media results (one keypress to request to Sonarr/Radarr!)
-    for sr in s.search_seerr.iter().take(6) {
-        let yr = sr.year.as_deref().unwrap_or("?");
-        let status = sr.status.as_deref().unwrap_or("Request");
-        out.push(
-            PaletteItem::new(
-                format!("seerr:{}:{}", sr.media_type, sr.id),
-                format!("Seerr · {} ({yr}) [{status}]", sr.title),
-                "Request via Seerr",
-            )
-            .icon(&icons::PLUS),
-        );
+        // 2. Seerr titles missing from the archive. Only a title nobody has asked for can be
+        // requested; the rest just say where they stand.
+        for sr in s.search_seerr.iter().take(6) {
+            let year = sr.year.as_deref().unwrap_or("?");
+            let (prefix, state) = match sr.status.as_deref() {
+                Some(status) if !requestable(status) => ("seerr-status", status),
+                _ => ("seerr", "Request"),
+            };
+            out.push(ranked(
+                PaletteItem::new(
+                    format!("{prefix}:{}:{}", sr.media_type, sr.id),
+                    format!("Seerr · {} ({year}) [{state}]", sr.title),
+                    "Request via Seerr",
+                )
+                .icon(&icons::PLUS),
+            ));
+        }
     }
 
     // 3. Navigation
@@ -142,20 +157,45 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
             "Appearance",
         )
         .icon(&icons::PALETTE),
-        PaletteItem::new("act:theme-lens", "Theme · Lens (KyoAni)", "Appearance")
-            .icon(&icons::PALETTE),
-        PaletteItem::new("act:theme-museum", "Theme · Museum Archive", "Appearance")
-            .icon(&icons::PALETTE),
-        PaletteItem::new(
-            "act:theme-grandeur",
-            "Theme · Editorial Grandeur",
-            "Appearance",
-        )
-        .icon(&icons::PALETTE),
         PaletteItem::new("act:shortcuts", "Show keyboard shortcuts", "Help").icon(&icons::KEYBOARD),
     ]);
+    out.extend(DirectionTheme::ALL.into_iter().map(|theme| {
+        PaletteItem::new(
+            format!("theme:{}", theme.id()),
+            format!("Theme · {}", theme.label()),
+            "Appearance",
+        )
+        .icon(&icons::PALETTE)
+    }));
 
     out
+}
+
+fn hit_detail(it: &MediaItem) -> String {
+    let mut parts = Vec::new();
+    if let Some(series) = &it.series_name {
+        parts.push(series.clone());
+    }
+    if let Some(code) = it.episode_code() {
+        parts.push(code);
+    }
+    if let Some(year) = it.production_year {
+        parts.push(year.to_string());
+    }
+    if let Some(director) = it
+        .people
+        .iter()
+        .find(|p| p.kind.eq_ignore_ascii_case("director"))
+    {
+        parts.push(director.name.clone());
+    }
+    parts.join(" · ")
+}
+
+fn requestable(status: &str) -> bool {
+    !["available", "pending", "processing"]
+        .iter()
+        .any(|held| status.to_ascii_lowercase().contains(held))
 }
 
 pub fn run(app: &mut App, id: &str, tx: &mut Tx) {
@@ -165,6 +205,11 @@ pub fn run(app: &mut App, id: &str, tx: &mut Tx) {
         app.play_item(item_id.to_string(), None);
     } else if let Some(item_id) = id.strip_prefix("open:") {
         app.navigate(Route::Detail(item_id.to_string()));
+    } else if id.starts_with("seerr-status:") {
+        app.toast("already requested or in your archive", None, tx);
+    } else if let Some(theme) = id.strip_prefix("theme:").and_then(DirectionTheme::from_id) {
+        app.theme = RunefinTheme::Direction(theme);
+        tx.instant();
     } else if let Some(rest) = id.strip_prefix("seerr:")
         && let Some((media_type, tid_str)) = rest.split_once(':')
         && let Ok(tmdb_id) = tid_str.parse::<i64>()
@@ -185,7 +230,10 @@ pub fn run(app: &mut App, id: &str, tx: &mut Tx) {
             "act:scan" => app.send(DaemonReq::AdminScan),
             "act:audio" => app.dialog = Some(Dialog::AudioOutput),
             "act:tracks" => app.dialog = Some(Dialog::TrackPicker),
-            "act:mal" => app.send(DaemonReq::MalSync { apply: false }),
+            "act:mal" => app.send(DaemonReq::MalSync {
+                apply: false,
+                dry_run: true,
+            }),
             "act:theme-dark" => {
                 app.dark = !app.dark;
                 app.config.dark_mode = app.dark;
@@ -194,18 +242,6 @@ pub fn run(app: &mut App, id: &str, tx: &mut Tx) {
             }
             "act:theme-screening" => {
                 app.theme = RunefinTheme::ScreeningRoom;
-                tx.instant();
-            }
-            "act:theme-lens" => {
-                app.theme = RunefinTheme::Direction(DirectionTheme::Lens);
-                tx.instant();
-            }
-            "act:theme-museum" => {
-                app.theme = RunefinTheme::Direction(DirectionTheme::MuseumArchive);
-                tx.instant();
-            }
-            "act:theme-grandeur" => {
-                app.theme = RunefinTheme::Direction(DirectionTheme::EditorialGrandeur);
                 tx.instant();
             }
             "act:shortcuts" => app.dialog = Some(Dialog::Shortcuts),

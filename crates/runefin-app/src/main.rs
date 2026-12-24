@@ -1,8 +1,9 @@
+pub mod ambient;
 mod client;
 mod commands;
 mod overlays;
 mod state;
-mod theme;
+pub mod theme;
 mod views;
 
 use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx, Waker, col, el, row, spacer, text};
@@ -11,6 +12,7 @@ use rune_ui::{
     nav_group, surface,
 };
 
+use runefin_core::models::MediaItem;
 use runefin_player::PlayerCmd;
 
 use crate::client::DaemonReq;
@@ -27,313 +29,589 @@ fn is_primary_key(ev: &KeyEvent, target: char) -> bool {
             && matches!(&ev.key, Key::Text(c) if c.len() == 1 && c.eq_ignore_ascii_case(&target.to_string())))
 }
 
-fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let bare = !ev.mods.shift && !ev.mods.alt;
+const ADMIN_TABS: [AdminTab; 5] = [
+    AdminTab::DailyOps,
+    AdminTab::Users,
+    AdminTab::Tasks,
+    AdminTab::KeysPlugins,
+    AdminTab::Logs,
+];
 
-    // Ctrl+K / Cmd+K toggles Command Palette from anywhere.
+/// The printable character of a key with caps lock folded away. A held Shift keeps its case, so
+/// Shift+J is not J while Shift+/ is still `?`.
+fn letter(ev: &KeyEvent) -> Option<char> {
+    let Key::Text(t) = &ev.key else { return None };
+    let mut chars = t.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    Some(if ev.mods.shift {
+        c
+    } else {
+        c.to_ascii_lowercase()
+    })
+}
+
+/// Held keys repeat only where repeating is the point. Everything else fires once per press.
+fn may_repeat(s: &App, ev: &KeyEvent) -> bool {
+    match &ev.key {
+        Key::Left | Key::Right | Key::Up | Key::Down => true,
+        _ => match letter(ev) {
+            Some('h' | 'j' | 'k' | 'l') => true,
+            Some(',' | '.' | 'z' | 'x') => s.route == Route::Player,
+            _ => false,
+        },
+    }
+}
+
+/// Runs before a focused control sees the key, for keys a focused control must not steal.
+fn on_key_preview(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
+    if s.palette.is_open() || s.dialog.is_some() || tx.text_focused() || !plain {
+        return false;
+    }
+    // Space is always play/pause in the cinema, even with a HUD button focused.
+    if s.route == Route::Player && letter(ev) == Some(' ') {
+        return on_key(s, ev, tx);
+    }
+    if s.route == Route::Home
+        && s.home_shelf == state::HOME_QUEUE
+        && (ev.key == Key::Enter || letter(ev) == Some(' '))
+        && tx.focused().is_some_and(|key| key.starts_with("home-q-"))
+    {
+        return on_key(s, ev, tx);
+    }
+    // A focused filmography card opens on Enter; Space keeps meaning play.
+    if letter(ev) == Some(' ') && focused_card(s, tx).is_some() {
+        return on_key(s, ev, tx);
+    }
+    // A second chord key belongs to the chord, not to sidebar typeahead or a focused control.
+    if s.chord.active {
+        return on_key(s, ev, tx);
+    }
+    false
+}
+
+fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    s.expire_chord();
+    let bare = !ev.mods.shift && !ev.mods.alt;
+    let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
+
+    // Ctrl+K / Cmd+K toggles Command Palette from anywhere but a sheet.
     if is_primary_key(ev, 'k') && bare {
-        if s.dialog.is_none() {
+        s.chord.cancel();
+        if s.dialog.is_none() && !tx.key_repeat() {
             s.palette.toggle();
-            if !s.palette.is_open() {
-                tx.blur();
-            }
             tx.instant();
         }
         return true;
     }
 
-    // Let open Command Palette or Modal handle its own keys (Escape, typing, arrows, Enter).
-    if s.palette.is_open() || s.dialog.is_some() {
+    if s.palette.is_open() {
+        return false;
+    }
+    if s.dialog.is_some() {
+        // The sheet owns its keys. Subtitle delay still works from the track picker.
+        if s.dialog == Some(Dialog::TrackPicker) && plain && !tx.text_focused() {
+            match letter(ev) {
+                Some('z') => return nudge_sub_delay(s, -0.1, tx),
+                Some('x') => return nudge_sub_delay(s, 0.1, tx),
+                _ => {}
+            }
+        }
+        return false;
+    }
+
+    // Typing: the field keeps every key it understands. Only Escape is ours, to leave the field.
+    if tx.text_focused() {
+        s.chord.cancel();
+        if ev.key == Key::Escape {
+            if s.search_bar.is_active() && matches!(s.route, Route::Library(_)) {
+                clear_library_filter(s, tx);
+            } else {
+                tx.blur();
+            }
+            return true;
+        }
         return false;
     }
 
     // Ctrl+B / Ctrl+\ toggles sidebar.
     if (is_primary_key(ev, 'b') || is_primary_key(ev, '\\')) && bare && s.route != Route::Player {
-        s.sidebar.toggle();
+        s.chord.cancel();
+        if !tx.key_repeat() {
+            s.sidebar.toggle();
+        }
         return true;
     }
 
-    // Two-key `g` navigation chords.
+    let back = plain && matches!(ev.key, Key::Escape | Key::Backspace);
+
+    // Two-key `g` navigation chords. An arrow, Tab or Enter drops the chord and acts normally.
     if s.chord.active {
-        if ev.key == Key::Escape {
+        if back {
             s.chord.cancel();
             return true;
         }
+        if tx.key_repeat() {
+            return true;
+        }
         if let Some(ch) = s.chord.consume(ev) {
-            match ch.to_ascii_lowercase() {
-                'h' => s.navigate(Route::Home),
-                'm' => {
-                    if let Some(id) = find_library_id(s, "movies") {
-                        s.navigate(Route::Library(id));
-                    }
-                }
-                's' => {
-                    if let Some(id) = find_library_id(s, "shows") {
-                        s.navigate(Route::Library(id));
-                    }
-                }
-                'y' => {
-                    if let Some(id) = find_library_id(s, "youtube") {
-                        s.navigate(Route::Library(id));
-                    }
-                }
-                'q' => s.navigate(Route::Queue),
-                'd' => s.navigate(Route::Downloads),
-                'p' => s.navigate(Route::SyncPlay),
-                'a' => s.navigate(Route::Admin(AdminTab::DailyOps)),
-                ',' => s.navigate(Route::Settings),
-                _ => {}
-            }
+            go_to(s, ch.to_ascii_lowercase(), tx);
             return true;
         }
     }
 
-    // Layered Escape: inline player popover -> search bar -> focus blur -> Detail/Collection back -> Player to PiP.
-    if ev.key == Key::Escape {
-        if s.player_popover != PlayerPopover::None {
-            s.player_popover = PlayerPopover::None;
-            return true;
-        }
-        if s.search_bar.is_active() {
-            s.search_bar.clear_and_close(tx);
-            tx.blur();
-            return true;
-        }
-        if tx.focused().is_some() {
-            tx.blur();
-            return true;
-        }
-        if matches!(
-            s.route,
-            Route::Detail(_) | Route::Person(_) | Route::Studio(_)
-        ) {
-            let prev = s.prev_route.clone();
-            s.navigate(prev);
-            return true;
-        }
-        if s.route == Route::Player {
-            let prev = s.prev_route.clone();
-            s.navigate(prev);
-            return true;
-        }
-        return false;
+    if back {
+        return !tx.key_repeat() && step_back(s, tx);
     }
-
-    // Respect focused text inputs.
-    let typing =
-        s.search_bar.is_active() || (matches!(s.route, Route::SyncPlay) && tx.focused().is_some());
-    if typing {
-        return false;
-    }
-
-    let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
-
-    // ---- Fullscreen Cinema Player Keys ----
-    if s.route == Route::Player {
-        match &ev.key {
-            Key::Text(c) if c == " " && plain => {
-                s.touch_hud();
-                if let Some(ref pl) = s.player {
-                    pl.send(PlayerCmd::TogglePause);
-                }
-                return true;
-            }
-            Key::Left => {
-                s.touch_hud();
-                let delta = if ev.mods.shift { -60.0 } else { -10.0 };
-                if let Some(ref pl) = s.player {
-                    pl.send(PlayerCmd::SeekRelative(delta));
-                }
-                return true;
-            }
-            Key::Right => {
-                s.touch_hud();
-                let delta = if ev.mods.shift { 60.0 } else { 10.0 };
-                if let Some(ref pl) = s.player {
-                    pl.send(PlayerCmd::SeekRelative(delta));
-                }
-                return true;
-            }
-            Key::Text(c) if c.eq_ignore_ascii_case("a") && plain => {
-                s.trigger_line_rewind();
-                return true;
-            }
-            Key::Text(c) if c.eq_ignore_ascii_case("s") && plain => {
-                s.skip_active_segment(tx);
-                return true;
-            }
-            Key::Text(c) if c == "," && plain => {
-                s.touch_hud();
-                if let Some(ref pl) = s.player {
-                    pl.send(PlayerCmd::FrameBackStep);
-                }
-                return true;
-            }
-            Key::Text(c) if c == "." && plain => {
-                s.touch_hud();
-                if let Some(ref pl) = s.player {
-                    pl.send(PlayerCmd::FrameStep);
-                }
-                return true;
-            }
-            Key::Text(c) if c == "[" && plain => {
-                s.playback.clip_mark_in = Some(s.playback.position_secs);
-                s.touch_hud();
-                s.toast("clip in-point marked ([)", None, tx);
-                return true;
-            }
-            Key::Text(c) if c == "]" && plain => {
-                s.playback.clip_mark_out = Some(s.playback.position_secs);
-                s.touch_hud();
-                s.trigger_clip_export(true, tx);
-                return true;
-            }
-            Key::Text(c) if c.eq_ignore_ascii_case("z") && plain => {
-                let next = s.playback.sub_delay_secs - 0.1;
-                if let Some(ref pl) = s.player {
-                    pl.send(PlayerCmd::SetSubDelay(next));
-                }
-                if let Some(ref id) = s.playback.item_id {
-                    s.send(DaemonReq::SaveSubDelay {
-                        item_id: id.clone(),
-                        delay_secs: next,
-                    });
-                }
-                s.toast(format!("subtitle delay {next:+.1}s"), None, tx);
-                return true;
-            }
-            Key::Text(c) if c.eq_ignore_ascii_case("x") && plain => {
-                let next = s.playback.sub_delay_secs + 0.1;
-                if let Some(ref pl) = s.player {
-                    pl.send(PlayerCmd::SetSubDelay(next));
-                }
-                if let Some(ref id) = s.playback.item_id {
-                    s.send(DaemonReq::SaveSubDelay {
-                        item_id: id.clone(),
-                        delay_secs: next,
-                    });
-                }
-                s.toast(format!("subtitle delay {next:+.1}s"), None, tx);
-                return true;
-            }
-            Key::Text(c) if c.eq_ignore_ascii_case("u") && plain => {
-                s.touch_hud();
-                s.player_popover = if s.player_popover == PlayerPopover::Tracks {
-                    PlayerPopover::None
-                } else {
-                    PlayerPopover::Tracks
-                };
-                return true;
-            }
-            Key::Text(c) if c.eq_ignore_ascii_case("o") && plain => {
-                s.touch_hud();
-                s.player_popover = if s.player_popover == PlayerPopover::AudioOutput {
-                    PlayerPopover::None
-                } else {
-                    PlayerPopover::AudioOutput
-                };
-                return true;
-            }
-            Key::Text(c) if c.eq_ignore_ascii_case("c") && plain => {
-                s.touch_hud();
-                s.player_popover = if s.player_popover == PlayerPopover::Chapters {
-                    PlayerPopover::None
-                } else {
-                    PlayerPopover::Chapters
-                };
-                return true;
-            }
-            Key::Text(c) if c.eq_ignore_ascii_case("p") && plain => {
-                let prev = s.prev_route.clone();
-                s.navigate(prev);
-                return true;
-            }
-            _ => {}
-        }
-    }
-
     if !plain {
         return false;
     }
-
-    // ---- Spatial Browsing & Global Shortcuts ----
-    match &ev.key {
-        Key::Down => return s.move_selection(0, 1),
-        Key::Up => return s.move_selection(0, -1),
-        Key::Right => return s.move_selection(1, 0),
-        Key::Left => return s.move_selection(-1, 0),
-        Key::Enter => return s.open_selected(),
-        Key::Text(c) => match c.as_str() {
-            "j" => return s.move_selection(0, 1),
-            "k" => return s.move_selection(0, -1),
-            "l" => return s.move_selection(1, 0),
-            "h" => return s.move_selection(-1, 0),
-            " " => {
-                if s.playback.active {
-                    if let Some(ref pl) = s.player {
-                        pl.send(PlayerCmd::TogglePause);
-                    }
-                    return true;
-                }
-                return s.play_selected();
-            }
-            "v" if matches!(s.route, Route::Library(_)) => {
-                s.peek_open = !s.peek_open;
-                if s.peek_open {
-                    s.sync_peek_for_selected_library_item();
-                }
-                return true;
-            }
-            "d" => {
-                if let Some(id) = s.selected_item_id() {
-                    s.send(DaemonReq::DownloadAdd(id));
-                    return true;
-                }
-            }
-            "q" => {
-                if let Some(id) = s.selected_item_id() {
-                    s.send(DaemonReq::QueueAdd(id));
-                    return true;
-                }
-            }
-            "p" if s.playback.active => {
-                s.navigate(Route::Player);
-                return true;
-            }
-            "g" => {
-                s.chord.arm();
-                return true;
-            }
-            "/" => {
-                if matches!(s.route, Route::Library(_)) {
-                    s.search_bar.open_and_focus("lib-filter-input", tx);
-                } else {
-                    s.palette.open();
-                    tx.instant();
-                }
-                return true;
-            }
-            "t" => {
-                s.dark = !s.dark;
-                s.config.dark_mode = s.dark;
-                s.send(DaemonReq::SaveConfig(s.config.clone()));
-                tx.instant();
-                return true;
-            }
-            "?" => {
-                s.dialog = Some(Dialog::Shortcuts);
-                return true;
-            }
-            "," => {
-                s.navigate(Route::Settings);
-                return true;
-            }
-            _ => {}
-        },
-        _ => {}
+    if tx.key_repeat() && !may_repeat(s, ev) {
+        // Swallow repeats of our own actions; leave keys we never handle alone.
+        return matches!(ev.key, Key::Enter | Key::Text(_));
+    }
+    if s.route == Route::Player {
+        return player_key(s, ev, tx);
     }
 
-    false
+    match &ev.key {
+        Key::Down => return move_cursor(s, 0, 1, tx),
+        Key::Up => return move_cursor(s, 0, -1, tx),
+        Key::Right => return move_cursor(s, 1, 0, tx),
+        Key::Left => return move_cursor(s, -1, 0, tx),
+        Key::Enter => return activate(s, tx),
+        _ => {}
+    }
+    match letter(ev) {
+        Some('j') => move_cursor(s, 0, 1, tx),
+        Some('k') => move_cursor(s, 0, -1, tx),
+        Some('l') => move_cursor(s, 1, 0, tx),
+        Some('h') => move_cursor(s, -1, 0, tx),
+        Some(' ') => play_or_pause(s, tx),
+        Some('v') if matches!(s.route, Route::Library(_)) => {
+            s.toggle_peek();
+            true
+        }
+        Some('d') if s.route != Route::Downloads => match target_id(s, tx) {
+            Some(id) => {
+                s.send(DaemonReq::DownloadAdd(id));
+                true
+            }
+            None => false,
+        },
+        Some('q') if s.route != Route::Queue => match target_id(s, tx) {
+            Some(id) => {
+                s.send(DaemonReq::QueueAdd(id));
+                true
+            }
+            None => false,
+        },
+        Some('[') => step_tab(s, -1),
+        Some(']') => step_tab(s, 1),
+        Some('p') if s.playback.active => {
+            s.navigate(Route::Player);
+            true
+        }
+        Some('g') => {
+            s.arm_chord(tx);
+            true
+        }
+        Some('/') if matches!(s.route, Route::Library(_)) => {
+            s.search_bar.open_and_focus("lib-filter-input", tx);
+            true
+        }
+        Some(',') => {
+            s.navigate(Route::Settings);
+            true
+        }
+        Some(c) => shared_key(s, c, tx),
+        None => false,
+    }
+}
+
+/// Keys that mean the same thing while browsing and in the cinema.
+fn shared_key(s: &mut App, c: char, tx: &mut Tx) -> bool {
+    match c {
+        '/' => {
+            s.palette.open();
+            tx.instant();
+        }
+        '?' => s.dialog = Some(Dialog::Shortcuts),
+        't' => {
+            s.dark = !s.dark;
+            s.config.dark_mode = s.dark;
+            s.send(DaemonReq::SaveConfig(s.config.clone()));
+            tx.instant();
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn go_to(s: &mut App, suffix: char, tx: &mut Tx) {
+    let library = |s: &mut App, name: &str, label: &str, tx: &mut Tx| match find_library_id(s, name)
+    {
+        Some(id) => s.navigate(Route::Library(id)),
+        None => s.toast(format!("no {label} library"), None, tx),
+    };
+    match suffix {
+        'h' => s.navigate(Route::Home),
+        'm' => library(s, "movies", "movies", tx),
+        's' => library(s, "shows", "shows", tx),
+        'y' => library(s, "youtube", "youtube", tx),
+        'q' => s.navigate(Route::Queue),
+        'd' => s.navigate(Route::Downloads),
+        'p' => s.navigate(Route::SyncPlay),
+        'a' => s.navigate(Route::Admin(AdminTab::DailyOps)),
+        ',' => s.navigate(Route::Settings),
+        _ => {}
+    }
+}
+
+/// Escape and Backspace: each press undoes exactly one layer.
+fn step_back(s: &mut App, tx: &mut Tx) -> bool {
+    if s.player_popover != PlayerPopover::None {
+        s.player_popover = PlayerPopover::None;
+        s.touch_hud();
+        tx.blur();
+        return true;
+    }
+    if s.route == Route::Player && s.dismiss_up_next() {
+        return true;
+    }
+    if s.peek_focus && matches!(s.route, Route::Library(_)) {
+        s.peek_focus = false;
+        return true;
+    }
+    if s.search_bar.is_active() && matches!(s.route, Route::Library(_)) {
+        clear_library_filter(s, tx);
+        return true;
+    }
+    if s.route == Route::Home {
+        return false;
+    }
+    s.go_back();
+    true
+}
+
+fn clear_library_filter(s: &mut App, tx: &mut Tx) {
+    let had_query = !s.search_bar.query().is_empty();
+    s.search_bar.clear_and_close(tx);
+    if let Route::Library(id) = &s.route
+        && had_query
+    {
+        let library_id = id.clone();
+        s.lib_selected = 0;
+        s.send(DaemonReq::FetchLibrary {
+            library_id,
+            unwatched: s.library_unwatched,
+            sort: s.library_sort.clone(),
+            filter: String::new(),
+        });
+    }
+}
+
+// ---- Cinema ----
+
+fn player_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let popover = s.player_popover != PlayerPopover::None;
+    let c = letter(ev);
+
+    // An open popover takes the arrows, so choosing a track never seeks behind it.
+    if popover {
+        let step = match (&ev.key, c) {
+            (Key::Down | Key::Right, _) | (_, Some('j' | 'l')) => 1,
+            (Key::Up | Key::Left, _) | (_, Some('k' | 'h')) => -1,
+            _ => 0,
+        };
+        if step != 0 {
+            s.touch_hud();
+            step_focus(tx, "player-popover-anchor", step);
+            return true;
+        }
+    }
+
+    let seek = if ev.mods.shift { 60.0 } else { 10.0 };
+    match &ev.key {
+        Key::Left => return send_player(s, PlayerCmd::SeekRelative(-seek)),
+        Key::Right => return send_player(s, PlayerCmd::SeekRelative(seek)),
+        Key::Up => return nudge_volume(s, 5.0),
+        Key::Down => return nudge_volume(s, -5.0),
+        Key::Enter => {
+            s.touch_hud();
+            if s.play_up_next() {
+                return true;
+            }
+            if s.active_segment_at(s.playback.position_secs).is_some() {
+                s.skip_active_segment(tx);
+            } else {
+                tx.focus_when_shown("hud-play-toggle", true);
+            }
+            return true;
+        }
+        _ => {}
+    }
+    match c {
+        Some(' ') => {
+            // The preview hook also routes Space here, ahead of the repeat filter's callers.
+            if tx.key_repeat() {
+                return true;
+            }
+            send_player(s, PlayerCmd::TogglePause)
+        }
+        Some('h') => send_player(s, PlayerCmd::SeekRelative(-10.0)),
+        Some('l') => send_player(s, PlayerCmd::SeekRelative(10.0)),
+        Some('k') => nudge_volume(s, 5.0),
+        Some('j') => nudge_volume(s, -5.0),
+        Some('m') => send_player(s, PlayerCmd::ToggleMute),
+        Some('a') => {
+            s.trigger_line_rewind();
+            true
+        }
+        Some('s') => {
+            s.touch_hud();
+            if s.active_segment_at(s.playback.position_secs).is_some() {
+                s.skip_active_segment(tx);
+            } else {
+                s.toast("nothing to skip here", None, tx);
+            }
+            true
+        }
+        Some(',') => send_player(s, PlayerCmd::FrameBackStep),
+        Some('.') => send_player(s, PlayerCmd::FrameStep),
+        Some('[') => {
+            s.playback.clip_mark_in = Some(s.playback.position_secs);
+            s.playback.clip_mark_out = None;
+            s.touch_hud();
+            s.toast("clip in-point marked ([)", None, tx);
+            true
+        }
+        Some(']') => {
+            s.touch_hud();
+            let at = s.playback.position_secs;
+            // Keep a bad out-point from sticking; `trigger_clip_export` says what is wrong.
+            s.playback.clip_mark_out = s
+                .playback
+                .clip_mark_in
+                .filter(|start| at > start + 0.2)
+                .map(|_| at);
+            s.trigger_clip_export(true, tx);
+            true
+        }
+        Some('z') => nudge_sub_delay(s, -0.1, tx),
+        Some('x') => nudge_sub_delay(s, 0.1, tx),
+        Some('u') => toggle_popover(s, PlayerPopover::Tracks, tx),
+        Some('o') => toggle_popover(s, PlayerPopover::AudioOutput, tx),
+        Some('r') => toggle_popover(s, PlayerPopover::Speed, tx),
+        Some('c') => toggle_popover(s, PlayerPopover::Chapters, tx),
+        Some('i') => {
+            s.stats_for_nerds = !s.stats_for_nerds;
+            s.touch_hud();
+            true
+        }
+        Some('n') => {
+            // The queue comes first, then the series.
+            if !s.queue.is_empty() || !s.play_up_next() {
+                s.send(DaemonReq::QueuePopAndPlay);
+            }
+            true
+        }
+        Some('p') => {
+            s.go_back();
+            true
+        }
+        Some(c) => shared_key(s, c, tx),
+        None => false,
+    }
+}
+
+fn send_player(s: &mut App, cmd: PlayerCmd) -> bool {
+    s.touch_hud();
+    if let Some(ref pl) = s.player {
+        pl.send(cmd);
+    }
+    true
+}
+
+fn nudge_volume(s: &mut App, by: f64) -> bool {
+    // Held keys arrive faster than telemetry, so step from our own value.
+    let next = (s.playback.volume + by).clamp(0.0, 150.0);
+    s.playback.volume = next;
+    send_player(s, PlayerCmd::SetVolume(next))
+}
+
+fn nudge_sub_delay(s: &mut App, by: f64, tx: &mut Tx) -> bool {
+    let Some(item_id) = s.playback.item_id.clone() else {
+        return true;
+    };
+    let next = ((s.playback.sub_delay_secs + by) * 10.0).round() / 10.0;
+    s.playback.sub_delay_secs = next;
+    send_player(s, PlayerCmd::SetSubDelay(next));
+    s.send(DaemonReq::SaveSubDelay {
+        item_id,
+        delay_secs: next,
+    });
+    s.toast(format!("subtitle delay {next:+.1}s"), None, tx);
+    true
+}
+
+fn toggle_popover(s: &mut App, which: PlayerPopover, tx: &mut Tx) -> bool {
+    s.touch_hud();
+    s.player_popover = if s.player_popover == which {
+        PlayerPopover::None
+    } else {
+        which
+    };
+    // Focus left on the old popover's row would swallow the next Enter.
+    tx.blur();
+    true
+}
+
+// ---- Browsing ----
+
+fn step_focus(tx: &mut Tx, scope: &str, step: isize) {
+    if step > 0 {
+        tx.focus_next_in(scope, true);
+    } else {
+        tx.focus_previous_in(scope, true);
+    }
+}
+
+fn move_cursor(s: &mut App, dx: isize, dy: isize, tx: &mut Tx) -> bool {
+    match &s.route {
+        // These are forms: the cursor is keyboard focus itself.
+        Route::SyncPlay | Route::Admin(_) | Route::Settings => {
+            step_focus(tx, "route-content", dx + dy);
+            true
+        }
+        Route::Person(_) | Route::Studio(_) => move_collection(s, dx, dy, tx),
+        route => {
+            if matches!(route, Route::Detail(_)) && !detail_ready(s) {
+                return false;
+            }
+            // One visible cursor: a control left focused by Tab would otherwise take Enter.
+            if tx.focused().is_some() {
+                tx.blur();
+            }
+            s.move_selection(dx, dy)
+        }
+    }
+}
+
+/// The card key prefix and titles of a Person or Studio page.
+fn collection(s: &App) -> Option<(&'static str, &[MediaItem])> {
+    let (kind, name, page) = match &s.route {
+        Route::Person(name) => ("person-card-", name, &s.person),
+        Route::Studio(name) => ("studio-card-", name, &s.studio),
+        _ => return None,
+    };
+    let page = page
+        .as_ref()
+        .filter(|p| p.name.eq_ignore_ascii_case(name))?;
+    Some((kind, &page.items))
+}
+
+/// The collection card holding keyboard focus, which is these pages' only cursor.
+fn focused_card(s: &App, tx: &Tx) -> Option<usize> {
+    let (prefix, items) = collection(s)?;
+    let id = tx.focused()?.strip_prefix(prefix)?;
+    items.iter().position(|it| it.id == id)
+}
+
+fn move_collection(s: &App, dx: isize, dy: isize, tx: &mut Tx) -> bool {
+    let Some((prefix, items)) = collection(s).filter(|(_, items)| !items.is_empty()) else {
+        return false;
+    };
+    let next = match focused_card(s, tx) {
+        None => 0,
+        Some(at) => grid_step(at, items.len(), s.compute_lib_cols(false), dx, dy),
+    };
+    let key = format!("{prefix}{}", items[next].id);
+    tx.focus(key.clone(), true);
+    tx.scroll_into_view(key);
+    true
+}
+
+/// One step through a grid: rows never spill into each other, and a short last row takes the
+/// nearest card.
+fn grid_step(at: usize, len: usize, cols: usize, dx: isize, dy: isize) -> usize {
+    let row = at / cols;
+    if dx != 0 {
+        let row_end = (row * cols + cols).min(len) - 1;
+        return at.saturating_add_signed(dx).clamp(row * cols, row_end);
+    }
+    let to = row.saturating_add_signed(dy).min((len - 1) / cols);
+    if to == row {
+        at
+    } else {
+        (to * cols + at % cols).min(len - 1)
+    }
+}
+
+/// Whether the loaded Detail payload belongs to the page on screen.
+fn detail_ready(s: &App) -> bool {
+    matches!((&s.route, &s.detail), (Route::Detail(id), Some(d)) if d.item.id == *id)
+}
+
+/// `[` and `]`: seasons on Detail, tabs on Admin.
+fn step_tab(s: &mut App, by: isize) -> bool {
+    match s.route {
+        Route::Detail(_) if detail_ready(s) => {
+            s.set_season(by);
+            true
+        }
+        Route::Admin(tab) => {
+            let at = ADMIN_TABS.iter().position(|t| *t == tab).unwrap_or(0) as isize;
+            let next = (at + by).rem_euclid(ADMIN_TABS.len() as isize) as usize;
+            s.navigate(Route::Admin(ADMIN_TABS[next]));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The title under the cursor, as an ID that can be played, queued or downloaded.
+fn target_id(s: &App, tx: &Tx) -> Option<String> {
+    match &s.route {
+        Route::Detail(_) if !detail_ready(s) => None,
+        Route::Person(_) | Route::Studio(_) => {
+            let at = focused_card(s, tx)?;
+            Some(collection(s)?.1[at].id.clone())
+        }
+        _ => s.selected_item_id(),
+    }
+}
+
+fn play_or_pause(s: &mut App, tx: &mut Tx) -> bool {
+    let target = target_id(s, tx);
+    // In a library Space plays the selection even while something else sits in PiP.
+    let replaces = (matches!(s.route, Route::Library(_))
+        || s.route == Route::Home && s.home_shelf != 0)
+        && target.is_some()
+        && target != s.playback.item_id;
+    if s.playback.active && !replaces {
+        if let Some(ref pl) = s.player {
+            pl.send(PlayerCmd::TogglePause);
+        }
+        return true;
+    }
+    let Some(id) = target else { return false };
+    s.play_item(id, None);
+    true
+}
+
+fn activate(s: &mut App, tx: &mut Tx) -> bool {
+    if matches!(s.route, Route::Detail(_)) && !detail_ready(s) {
+        return false;
+    }
+    let done = s.open_selected();
+    if s.dialog.is_some() {
+        tx.instant();
+    }
+    done
 }
 
 fn find_library_id(s: &App, name_hint: &str) -> Option<String> {
@@ -341,6 +619,7 @@ fn find_library_id(s: &App, name_hint: &str) -> Option<String> {
         if l.name.eq_ignore_ascii_case(name_hint)
             || l.collection_type.eq_ignore_ascii_case(name_hint)
             || (name_hint == "youtube" && l.is_youtube)
+            || (name_hint == "shows" && l.collection_type.eq_ignore_ascii_case("tvshows"))
         {
             Some(l.id.clone())
         } else {
@@ -509,7 +788,16 @@ fn footer_hints(s: &App, p: Paint) -> El {
     match &s.route {
         Route::Library(_) => {
             r = r
-                .child(hint_pair("Enter", "open", p))
+                .child(hint_pair(
+                    "Enter",
+                    match s.peek_action_btn {
+                        0 if s.peek_focus => "play",
+                        2 if s.peek_focus => "queue",
+                        3 if s.peek_focus => "download",
+                        _ => "open",
+                    },
+                    p,
+                ))
                 .child(hint_pair("Space", "play", p))
                 .child(hint_pair(
                     "V",
@@ -521,16 +809,57 @@ fn footer_hints(s: &App, p: Paint) -> El {
                 .child(hint_pair("/", "filter", p));
         }
         Route::Detail(_) => {
+            let episodes = !s.visible_detail_episodes().is_empty();
+            let label = match s.detail_action_btn {
+                _ if !s.detail_actions_focus => "play",
+                1 => "queue",
+                2 => "download",
+                3 => "toggle watched",
+                4 => "identify",
+                _ => "play",
+            };
+            r = r.child(hint_pair("Enter", label, p));
+            if episodes {
+                r = r.child(hint_pair("[ ]", "season", p));
+            }
             r = r
-                .child(hint_pair("Enter", "play", p))
                 .child(hint_pair("D", "download", p))
                 .child(hint_pair("Q", "queue", p))
                 .child(hint_pair("Esc", "back", p));
         }
-        _ => {
+        Route::SyncPlay | Route::Admin(_) | Route::Settings => {
+            r = r.child(hint_pair("Enter", "activate", p));
+            if matches!(s.route, Route::Admin(_)) {
+                r = r.child(hint_pair("[ ]", "tab", p));
+            }
             r = r
-                .child(hint_pair("Enter", "open", p))
-                .child(hint_pair("Space", "play", p))
+                .child(hint_pair("Esc", "back", p))
+                .child(hint_pair("G", "go to", p));
+        }
+        Route::Queue | Route::Downloads => {
+            r = r
+                .child(hint_pair("Enter", "play", p))
+                .child(hint_pair("Esc", "back", p))
+                .child(hint_pair("G", "go to", p));
+        }
+        route => {
+            let enter = match (route, s.home_shelf, s.home_hero_btn) {
+                (Route::Home, 0, 0) => "play",
+                (Route::Home, 0, 2) => "queue",
+                (Route::Home, 0, 3) => "download",
+                _ => "open",
+            };
+            r = r
+                .child(hint_pair("Enter", enter, p))
+                .child(hint_pair(
+                    "Space",
+                    if s.playback.active {
+                        "pause / resume"
+                    } else {
+                        "play"
+                    },
+                    p,
+                ))
                 .child(hint_pair("G", "go to", p))
                 .child(hint_pair("Ctrl K", "search & commands", p));
         }
@@ -539,13 +868,46 @@ fn footer_hints(s: &App, p: Paint) -> El {
     r.child(spacer()).child(hint_pair("?", "all keys", p))
 }
 
+// The HUD uses pointer rows rather than kit buttons. Give those same handlers
+// keyboard activation, without making the backdrop or popover shell tab stops.
+fn player_controls(node: &mut El, p: Paint) {
+    if node
+        .key_ref()
+        .is_some_and(|k| k.starts_with("hud-") || k.starts_with("pop-"))
+        && node.handlers.on_press.is_some()
+        && !matches!(
+            node.key_ref(),
+            Some(
+                "hud-top"
+                    | "hud-bottom"
+                    | "pop-tracks"
+                    | "pop-audio"
+                    | "pop-speed"
+                    | "pop-chapters"
+            )
+        )
+        && !node.key_ref().is_some_and(|k| k.ends_with("-close"))
+    {
+        *node = std::mem::replace(node, el())
+            .role("button")
+            .focusable(true)
+            .focus_ring(2.0, 2.0, p.spec.accent);
+    }
+    for child in &mut node.children {
+        player_controls(child, p);
+    }
+}
+
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     cx.keyboard_focus_only();
+    cx.press_on_return();
     let p = theme::paint_for(cx, s.theme, s.dark, s.density);
     let mut layer = Vec::new();
 
     let window = if s.route == Route::Player {
-        views::player::view_fullscreen(s, p)
+        let mut player = views::player::view_fullscreen(s, p);
+        player_controls(&mut player, p);
+        player
     } else {
         let content = match &s.route {
             Route::Home => views::home::view(s, p),
@@ -570,7 +932,13 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         let body = col()
             .w_full()
             .h_full()
-            .child(el().grow(1.0).min_h(0.0).w_full().child(content))
+            .child(
+                el().key("route-content")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .w_full()
+                    .child(content),
+            )
             .child(p.divider())
             .child(footer_hints(s, p));
 
@@ -629,7 +997,6 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             commands::run,
         )
         .placeholder("Search movies, shows, directors, Seerr, or run any command…")
-        .focus_return("nav-cmd")
         .mount(p, &mut layer);
     }
 
@@ -638,6 +1005,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     el().key("runefin-window-root")
         .w_full()
         .h_full()
+        .on_key_preview(on_key_preview)
         .on_layout(|app: &mut App, [_, _, w, h]| {
             app.win_w = w;
             app.win_h = h;
@@ -671,11 +1039,20 @@ fn main() {
 #[cfg(test)]
 mod key_tests {
     use super::*;
+    use crate::client::DaemonBridge;
     use rune::Mods;
+    use runefin_core::models::{HomePayload, ItemDetailPayload, LibraryView, PersonPayload};
+    use std::sync::mpsc::{self, Receiver};
 
-    fn text_key(ch: &str) -> KeyEvent {
+    struct Rig {
+        app: App,
+        tx: Tx,
+        sent: Receiver<DaemonReq>,
+    }
+
+    fn key(key: Key) -> KeyEvent {
         KeyEvent {
-            key: Key::Text(ch.into()),
+            key,
             mods: Mods::default(),
         }
     }
@@ -691,53 +1068,832 @@ mod key_tests {
         }
     }
 
+    fn item(id: &str, name: &str, kind: &str) -> MediaItem {
+        MediaItem {
+            id: id.into(),
+            name: name.into(),
+            item_type: kind.into(),
+            ..MediaItem::default()
+        }
+    }
+
+    fn movies(n: usize) -> Vec<MediaItem> {
+        (0..n)
+            .map(|i| item(&format!("m{i}"), &format!("Movie {i}"), "Movie"))
+            .collect()
+    }
+
+    fn library(id: &str, name: &str, kind: &str) -> LibraryView {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "collection_type": kind,
+            "item_count": 3, "is_youtube": false
+        }))
+        .expect("library fixture")
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let mut app = App::new();
+            let (req, sent) = mpsc::channel();
+            app.bridge = Some(DaemonBridge {
+                tx: req,
+                rx: mpsc::channel().1,
+                base_url: String::new(),
+            });
+            app.route = Route::Home;
+            app.win_w = 1360.0;
+            app.win_h = 860.0;
+            app.home = Some(HomePayload {
+                hero: Some(item("kfh", "Kung Fu Hustle", "Movie")),
+                continue_watching: movies(3),
+                next_up: Vec::new(),
+                recently_added: movies(5),
+                queue: Vec::new(),
+                libraries: vec![
+                    library("lib-movies", "Movies", "movies"),
+                    library("lib-shows", "TV", "tvshows"),
+                ],
+                last_sync_epoch_ms: 0,
+                offline_mode: false,
+            });
+            Self {
+                app,
+                tx: Tx::default(),
+                sent,
+            }
+        }
+
+        fn press(&mut self, ev: KeyEvent) -> bool {
+            on_key(&mut self.app, &ev, &mut self.tx)
+        }
+
+        /// Presses each character in turn; every one must be handled.
+        fn keys(&mut self, chars: &str) -> &mut Self {
+            for c in chars.chars() {
+                assert!(
+                    self.press(key(Key::Text(c.to_string()))),
+                    "{c:?} was not handled on {:?}",
+                    self.app.route
+                );
+            }
+            self
+        }
+
+        fn enter(&mut self) -> &mut Self {
+            assert!(self.press(key(Key::Enter)), "Enter was not handled");
+            self
+        }
+
+        fn esc(&mut self) -> &mut Self {
+            assert!(self.press(key(Key::Escape)), "Escape was not handled");
+            self
+        }
+
+        /// Requests sent since the last call, without background prefetching.
+        fn requests(&self) -> Vec<DaemonReq> {
+            self.sent
+                .try_iter()
+                .filter(|r| !matches!(r, DaemonReq::Prewarm(_) | DaemonReq::FetchArtwork { .. }))
+                .collect()
+        }
+
+        fn played(&self) -> Vec<String> {
+            self.requests()
+                .into_iter()
+                .filter_map(|r| match r {
+                    DaemonReq::DecideTracksAndPlay { item_id, .. } => Some(item_id),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn in_library(n: usize) -> Self {
+            let mut rig = Self::new();
+            rig.app.navigate(Route::Library("lib-movies".into()));
+            rig.app.library_items.insert("lib-movies".into(), movies(n));
+            rig.requests();
+            rig
+        }
+
+        fn on_series() -> Self {
+            let mut rig = Self::new();
+            rig.app.navigate(Route::Detail("show".into()));
+            let episode = |season: i32, n: i32| MediaItem {
+                season_number: Some(season),
+                episode_number: Some(n),
+                ..item(&format!("s{season}e{n}"), "Episode", "Episode")
+            };
+            rig.app.detail = Some(ItemDetailPayload {
+                item: item("show", "Frieren", "Series"),
+                seasons: Vec::new(),
+                episodes: vec![episode(1, 1), episode(1, 2), episode(2, 1)],
+                next_episode: Some(episode(1, 2)),
+                track_decision: None,
+                similar: Vec::new(),
+            });
+            rig.requests();
+            rig
+        }
+
+        fn in_player() -> Self {
+            let mut rig = Self::new();
+            rig.app.navigate(Route::Player);
+            rig.app.playback.active = true;
+            rig.app.playback.item_id = Some("kfh".into());
+            rig.app.active_item = Some(item("kfh", "Kung Fu Hustle", "Movie"));
+            rig.requests();
+            rig
+        }
+    }
+
+    // ---- Home ----
+
     #[test]
-    fn global_and_chord_and_player_shortcuts_all_dispatch() {
-        let mut app = App::new();
-        let mut tx = Tx::default();
+    fn hero_l_then_enter_opens_kung_fu_hustle_details() {
+        let mut rig = Rig::new();
+        rig.keys("l");
+        assert_eq!(rig.app.home_hero_btn, 1);
+        rig.enter();
+        assert_eq!(rig.app.route, Route::Detail("kfh".into()));
+        assert!(rig.played().is_empty(), "Details must not start playback");
+    }
 
-        // Ctrl+K (`Key::Command('k')`) opens & closes Command Palette
-        assert!(on_key(&mut app, &cmd_key('k'), &mut tx));
-        assert!(app.palette.is_open());
-        assert!(on_key(&mut app, &cmd_key('k'), &mut tx));
-        assert!(!app.palette.is_open());
+    #[test]
+    fn hero_enter_plays_on_the_first_button() {
+        let mut rig = Rig::new();
+        rig.enter();
+        assert_eq!(rig.played(), ["kfh"]);
+    }
 
-        // `g` then `a` navigates to Admin · Daily Ops
-        assert!(on_key(&mut app, &text_key("g"), &mut tx));
-        assert!(app.chord.active);
-        assert!(on_key(&mut app, &text_key("a"), &mut tx));
-        assert!(!app.chord.active);
-        assert_eq!(app.route, Route::Admin(AdminTab::DailyOps));
+    #[test]
+    fn hero_queue_and_download_buttons_send_one_request_each() {
+        let mut rig = Rig::new();
+        rig.keys("ll").enter();
+        assert!(matches!(&rig.requests()[..], [DaemonReq::QueueAdd(id)] if id == "kfh"));
+        rig.keys("l").enter();
+        assert!(matches!(&rig.requests()[..], [DaemonReq::DownloadAdd(id)] if id == "kfh"));
+    }
 
-        // `,` navigates to Settings
-        assert!(on_key(&mut app, &text_key(","), &mut tx));
-        assert_eq!(app.route, Route::Settings);
+    #[test]
+    fn hero_arrows_match_letters_and_stop_at_the_ends() {
+        let mut rig = Rig::new();
+        assert!(rig.press(key(Key::Left)));
+        assert_eq!(rig.app.home_hero_btn, 0);
+        for _ in 0..5 {
+            assert!(rig.press(key(Key::Right)));
+        }
+        assert_eq!(rig.app.home_hero_btn, 3);
+    }
 
-        // `?` opens Shortcuts modal
-        assert!(on_key(&mut app, &text_key("?"), &mut tx));
-        assert_eq!(app.dialog, Some(Dialog::Shortcuts));
-        app.dialog = None;
+    #[test]
+    fn hero_details_of_an_episode_opens_its_series() {
+        let mut rig = Rig::new();
+        rig.app.home.as_mut().unwrap().hero = Some(MediaItem {
+            series_id: Some("show".into()),
+            ..item("s1e1", "Pilot", "Episode")
+        });
+        rig.keys("l").enter();
+        assert_eq!(rig.app.route, Route::Detail("show".into()));
+    }
 
-        // `t` toggles dark/light
-        let was_dark = app.dark;
-        assert!(on_key(&mut app, &text_key("t"), &mut tx));
-        assert_eq!(app.dark, !was_dark);
+    #[test]
+    fn shelf_l_then_h_scrolls_back_to_zero() {
+        let mut rig = Rig::new();
+        rig.keys("jl");
+        assert_eq!((rig.app.home_shelf, rig.app.home_col), (1, 1));
+        rig.app.scroll_target_pending = None;
+        rig.keys("h");
+        assert_eq!(rig.app.home_col, 0);
+        let (scroller, x, _) = rig
+            .app
+            .scroll_target_pending
+            .clone()
+            .expect("scroll target");
+        assert_eq!(scroller, "shelf-scroll-continue-watching");
+        assert_eq!(x, 0.0);
+    }
 
-        // `v` toggles Peek pane in Library
-        app.route = Route::Library("lib-movies".into());
-        let was_peek = app.peek_open;
-        assert!(on_key(&mut app, &text_key("v"), &mut tx));
-        assert_eq!(app.peek_open, !was_peek);
+    #[test]
+    fn shelves_skip_empty_rows_and_k_returns_to_the_hero() {
+        let mut rig = Rig::new();
+        rig.keys("jj");
+        assert_eq!(rig.app.home_shelf, 3, "next up is empty");
+        rig.keys("kk");
+        assert_eq!(rig.app.home_shelf, 0);
+    }
 
-        // Player inline popovers (`u`, `o`, `c`) & Escape dismiss
-        app.route = Route::Player;
-        assert!(on_key(&mut app, &text_key("u"), &mut tx));
-        assert_eq!(app.player_popover, PlayerPopover::Tracks);
-        let esc = KeyEvent {
-            key: Key::Escape,
-            mods: Mods::default(),
+    #[test]
+    fn home_queue_uses_only_the_six_visible_entries() {
+        let mut rig = Rig::new();
+        rig.app.home.as_mut().unwrap().queue = (0..8)
+            .map(|id| runefin_core::models::QueueEntry {
+                id,
+                position: id,
+                item_id: format!("q{id}"),
+                title: format!("movie {id}"),
+                subtitle: String::new(),
+                item_type: "Movie".into(),
+                runtime_secs: 1.0,
+                added_at: String::new(),
+            })
+            .collect();
+        rig.keys("jjlllllll ");
+        assert_eq!(rig.played(), ["q5"]);
+        rig.keys("j");
+        assert_eq!(rig.app.home_shelf, 3);
+        rig.keys("k").enter();
+        assert_eq!(rig.app.route, Route::Detail("q4".into()));
+    }
+
+    #[test]
+    fn shelf_enter_opens_and_space_plays() {
+        let mut rig = Rig::new();
+        rig.keys("jl ");
+        assert_eq!(rig.played(), ["m1"]);
+        rig.enter();
+        assert_eq!(rig.app.route, Route::Detail("m1".into()));
+    }
+
+    // ---- Library ----
+
+    #[test]
+    fn grid_moves_by_one_and_by_row_and_updates_peek_at_once() {
+        let mut rig = Rig::in_library(40);
+        let cols = rig.app.compute_lib_cols(false);
+        rig.keys("lj");
+        assert_eq!(rig.app.lib_selected, cols + 1);
+        assert_eq!(rig.app.peek_item_id, Some(format!("m{}", cols + 1)));
+        rig.keys("kh");
+        assert_eq!(rig.app.lib_selected, 0);
+        rig.keys("h");
+        assert_eq!(rig.app.lib_selected, 0);
+    }
+
+    #[test]
+    fn grid_right_edge_enters_peek_and_h_returns() {
+        let mut rig = Rig::in_library(40);
+        let cols = rig.app.compute_lib_cols(false);
+        rig.keys(&"l".repeat(cols));
+        assert!(rig.app.peek_focus);
+        assert_eq!(rig.app.lib_selected, cols - 1, "no spill to the next row");
+        rig.keys("h");
+        assert!(!rig.app.peek_focus);
+        assert_eq!(rig.app.lib_selected, cols - 1);
+    }
+
+    #[test]
+    fn v_toggles_peek() {
+        let mut rig = Rig::in_library(4);
+        let was = rig.app.peek_open;
+        rig.keys("v");
+        assert_eq!(rig.app.peek_open, !was);
+        rig.keys("v");
+        assert_eq!(rig.app.peek_open, was);
+    }
+
+    #[test]
+    fn library_enter_opens_and_back_returns() {
+        let mut rig = Rig::in_library(4);
+        rig.keys("l").enter();
+        assert_eq!(rig.app.route, Route::Detail("m1".into()));
+        rig.esc();
+        assert_eq!(rig.app.route, Route::Library("lib-movies".into()));
+    }
+
+    #[test]
+    fn library_space_plays_the_selection_over_pip() {
+        let mut rig = Rig::in_library(4);
+        rig.app.playback.active = true;
+        rig.app.playback.item_id = Some("other".into());
+        rig.keys("l ");
+        assert_eq!(rig.played(), ["m1"]);
+        // Space on the title already playing pauses it instead of restarting it.
+        rig.app.playback.item_id = Some("m1".into());
+        rig.keys(" ");
+        assert!(rig.played().is_empty());
+    }
+
+    #[test]
+    fn library_q_and_d_act_on_the_selection() {
+        let mut rig = Rig::in_library(4);
+        rig.keys("l");
+        rig.requests();
+        rig.keys("qd");
+        assert!(matches!(
+            &rig.requests()[..],
+            [DaemonReq::QueueAdd(a), DaemonReq::DownloadAdd(b)] if a == "m1" && b == "m1"
+        ));
+    }
+
+    #[test]
+    fn committed_filter_leaves_keys_live_and_escape_refetches_once() {
+        let mut rig = Rig::in_library(4);
+        rig.app.search_bar.edit = rune::TextEdit::new("dune");
+        rig.keys("l");
+        assert_eq!(rig.app.lib_selected, 1);
+        rig.requests();
+        rig.esc();
+        assert!(!rig.app.search_bar.is_active());
+        assert_eq!(rig.app.route, Route::Library("lib-movies".into()));
+        let sent = rig.requests();
+        let fetches: Vec<_> = sent
+            .iter()
+            .filter(|r| matches!(r, DaemonReq::FetchLibrary { filter, .. } if filter.is_empty()))
+            .collect();
+        assert_eq!(fetches.len(), 1, "{sent:?}");
+    }
+
+    // ---- Detail ----
+
+    #[test]
+    fn detail_actions_run_the_highlighted_button() {
+        let mut rig = Rig::on_series();
+        rig.enter();
+        assert_eq!(rig.played(), ["s1e2"], "Play resolves the next episode");
+        rig.keys("l").enter();
+        assert!(matches!(&rig.requests()[..], [DaemonReq::QueueAdd(id)] if id == "s1e2"));
+        rig.keys("ll").enter();
+        assert!(matches!(
+            &rig.requests()[..],
+            [DaemonReq::SetPlayed { item_id, played: true }] if item_id == "show"
+        ));
+        rig.keys("lll").enter();
+        assert!(matches!(rig.app.dialog, Some(Dialog::Identify { .. })));
+    }
+
+    #[test]
+    fn detail_j_enters_episodes_and_k_returns_to_the_actions() {
+        let mut rig = Rig::on_series();
+        rig.app.detail_season = 0;
+        rig.app.detail_ep_selected = 0;
+        rig.keys("j").enter();
+        assert_eq!(rig.played(), ["s1e1"]);
+        rig.keys("j").enter();
+        assert_eq!(rig.played(), ["s1e2"]);
+        rig.keys("kk");
+        assert!(rig.app.detail_actions_focus);
+        let (scroller, _, y) = rig
+            .app
+            .scroll_target_pending
+            .clone()
+            .expect("scroll target");
+        assert_eq!((scroller.as_str(), y), ("detail-scroll", 0.0));
+    }
+
+    #[test]
+    fn brackets_change_season_and_clamp() {
+        let mut rig = Rig::on_series();
+        rig.app.detail_season = 0;
+        rig.keys("]]");
+        assert_eq!((rig.app.detail_season, rig.app.detail_ep_selected), (1, 0));
+        rig.enter();
+        assert_eq!(rig.played(), ["s2e1"]);
+        rig.keys("[[");
+        assert_eq!(rig.app.detail_season, 0);
+    }
+
+    #[test]
+    fn stale_detail_payload_takes_no_actions() {
+        let mut rig = Rig::on_series();
+        rig.app.route = Route::Detail("another".into());
+        for ev in [key(Key::Enter), key(Key::Text("q".into()))] {
+            assert!(!rig.press(ev));
+        }
+        assert!(rig.requests().is_empty());
+    }
+
+    #[test]
+    fn detail_person_detail_stack_unwinds_one_page_per_escape() {
+        let mut rig = Rig::in_library(4);
+        let pages = [
+            Route::Detail("m1".into()),
+            Route::Person("Stephen Chow".into()),
+            Route::Detail("m2".into()),
+        ];
+        for page in &pages {
+            rig.app.navigate(page.clone());
+        }
+        rig.esc();
+        assert_eq!(rig.app.route, pages[1]);
+        rig.esc();
+        assert_eq!(rig.app.route, pages[0]);
+        assert!(rig.press(key(Key::Backspace)));
+        assert_eq!(rig.app.route, Route::Library("lib-movies".into()));
+    }
+
+    // ---- Global ----
+
+    #[test]
+    fn every_chord_suffix_reaches_its_route() {
+        for (suffix, route) in [
+            ("m", Route::Library("lib-movies".into())),
+            ("s", Route::Library("lib-shows".into())),
+            ("q", Route::Queue),
+            ("d", Route::Downloads),
+            ("p", Route::SyncPlay),
+            ("a", Route::Admin(AdminTab::DailyOps)),
+            (",", Route::Settings),
+        ] {
+            let mut rig = Rig::new();
+            rig.keys("g").keys(suffix);
+            assert_eq!(rig.app.route, route);
+            assert!(!rig.app.chord.active);
+            rig.keys("gh");
+            assert_eq!(rig.app.route, Route::Home);
+        }
+    }
+
+    #[test]
+    fn chord_cancels_without_leaking_its_suffix() {
+        let mut rig = Rig::new();
+        rig.keys("g").esc();
+        assert!(!rig.app.chord.active);
+        let dark = rig.app.dark;
+        rig.keys("gt");
+        assert_eq!(
+            rig.app.dark, dark,
+            "unknown suffix must not run its own action"
+        );
+        rig.keys("g");
+        assert!(rig.press(key(Key::Down)));
+        assert_eq!(rig.app.home_shelf, 1, "an arrow drops the chord and moves");
+        rig.keys("g");
+        rig.press(cmd_key('k'));
+        rig.press(cmd_key('k'));
+        assert!(!rig.app.chord.active);
+    }
+
+    #[test]
+    fn command_palette_toggles_but_never_stacks_on_a_sheet() {
+        let mut rig = Rig::new();
+        assert!(rig.press(cmd_key('k')));
+        assert!(rig.app.palette.is_open());
+        assert!(rig.press(cmd_key('k')));
+        assert!(!rig.app.palette.is_open());
+        rig.keys("?");
+        assert_eq!(rig.app.dialog, Some(Dialog::Shortcuts));
+        assert!(rig.press(cmd_key('k')));
+        assert!(!rig.app.palette.is_open());
+        assert!(!rig.press(key(Key::Escape)), "the sheet closes itself");
+    }
+
+    #[test]
+    fn caps_lock_works_and_shift_does_not() {
+        let mut rig = Rig::new();
+        assert!(rig.press(key(Key::Text("J".into()))));
+        assert_eq!(rig.app.home_shelf, 1);
+        let mut ev = key(Key::Text("J".into()));
+        ev.mods.shift = true;
+        assert!(!rig.press(ev));
+        let mut ev = key(Key::Text("j".into()));
+        ev.mods.alt = true;
+        assert!(!rig.press(ev));
+        assert_eq!(rig.app.home_shelf, 1);
+    }
+
+    #[test]
+    fn admin_brackets_wrap_without_growing_history() {
+        let mut rig = Rig::new();
+        rig.keys("ga[");
+        assert_eq!(rig.app.route, Route::Admin(AdminTab::Logs));
+        rig.keys("]]");
+        assert_eq!(rig.app.route, Route::Admin(AdminTab::Users));
+        rig.esc();
+        assert_eq!(rig.app.route, Route::Home);
+    }
+
+    // ---- Cinema ----
+
+    #[test]
+    fn popovers_toggle_replace_and_close_before_pip() {
+        let mut rig = Rig::in_player();
+        for (k, popover) in [
+            ("u", PlayerPopover::Tracks),
+            ("o", PlayerPopover::AudioOutput),
+            ("r", PlayerPopover::Speed),
+            ("c", PlayerPopover::Chapters),
+        ] {
+            rig.keys(k);
+            assert_eq!(rig.app.player_popover, popover);
+        }
+        rig.keys("c");
+        assert_eq!(rig.app.player_popover, PlayerPopover::None);
+        rig.keys("u").esc();
+        assert_eq!(rig.app.player_popover, PlayerPopover::None);
+        assert_eq!(rig.app.route, Route::Player);
+        rig.esc();
+        assert_eq!(rig.app.route, Route::Home);
+        assert!(rig.app.pip_mode);
+    }
+
+    #[test]
+    fn p_goes_to_pip_and_back() {
+        let mut rig = Rig::in_player();
+        rig.keys("p");
+        assert_eq!(rig.app.route, Route::Home);
+        rig.keys("p");
+        assert_eq!(rig.app.route, Route::Player);
+    }
+
+    #[test]
+    fn volume_steps_by_five_and_clamps() {
+        let mut rig = Rig::in_player();
+        rig.app.playback.volume = 145.0;
+        assert!(rig.press(key(Key::Up)));
+        assert!(rig.press(key(Key::Up)));
+        assert_eq!(rig.app.playback.volume, 150.0);
+        rig.app.playback.volume = 3.0;
+        assert!(rig.press(key(Key::Down)));
+        assert_eq!(rig.app.playback.volume, 0.0);
+    }
+
+    #[test]
+    fn arrows_inside_a_popover_leave_volume_alone() {
+        let mut rig = Rig::in_player();
+        rig.keys("u");
+        let before = rig.app.playback.volume;
+        assert!(rig.press(key(Key::Down)));
+        assert_eq!(rig.app.playback.volume, before);
+    }
+
+    #[test]
+    fn subtitle_delay_steps_round_and_save_once() {
+        let mut rig = Rig::in_player();
+        rig.keys("xxx");
+        assert_eq!(rig.app.playback.sub_delay_secs, 0.3);
+        assert_eq!(rig.requests().len(), 3);
+        rig.keys("z");
+        assert!(matches!(
+            &rig.requests()[..],
+            [DaemonReq::SaveSubDelay { delay_secs, .. }] if *delay_secs == 0.2
+        ));
+    }
+
+    #[test]
+    fn clip_needs_a_start_and_a_later_end() {
+        let mut rig = Rig::in_player();
+        let clips = |rig: &Rig| {
+            rig.requests()
+                .into_iter()
+                .filter_map(|r| match r {
+                    DaemonReq::ExportClip(c) => Some((c.start_secs, c.end_secs, c.upload_zipline)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         };
-        assert!(on_key(&mut app, &esc, &mut tx));
-        assert_eq!(app.player_popover, PlayerPopover::None);
+        rig.keys("]");
+        assert!(clips(&rig).is_empty());
+        rig.app.playback.position_secs = 10.0;
+        rig.keys("[]");
+        assert!(clips(&rig).is_empty());
+        rig.app.playback.position_secs = 14.0;
+        rig.keys("]");
+        assert_eq!(clips(&rig), [(10.0, 14.0, true)]);
+    }
+
+    #[test]
+    fn i_toggles_stats_and_browse_keys_stay_out_of_the_cinema() {
+        let mut rig = Rig::in_player();
+        rig.keys("i");
+        assert!(rig.app.stats_for_nerds);
+        for k in ["d", "q", "g", "v"] {
+            assert!(!rig.press(key(Key::Text(k.into()))), "{k} leaked");
+        }
+        rig.keys(",");
+        assert_eq!(rig.app.route, Route::Player, "comma steps a frame here");
+        assert!(rig.requests().is_empty());
+    }
+
+    #[test]
+    fn line_rewind_does_not_show_the_line_being_left() {
+        let mut rig = Rig::in_player();
+        rig.app.playback.active_sub_text = "the line being left".into();
+        rig.keys("a");
+        let (shown, _) = rig.app.rewind_cue_banner.clone().expect("banner");
+        assert_ne!(shown, "the line being left");
+    }
+
+    // ---- Through Rune: focus, blur and rendering ----
+
+    type Rt = rune::Runtime<App>;
+
+    fn window(app: App) -> Rt {
+        let size = (1360.0, 860.0);
+        let mut app = Some(app);
+        let cell = std::cell::RefCell::new(app.take());
+        let spec = AppSpec {
+            fonts: fonts::FONTS,
+            families: fonts::FAMILIES,
+            on_key: Some(on_key),
+            ..AppSpec::new("runefin-test", size, App::new, view)
+        };
+        let mut rt = rune::App::new(spec).headless_runtime(size, rune::Env::new(true, 1.0));
+        rt.state = cell.borrow_mut().take().unwrap();
+        rt.update(|_, _| {});
+        settle(&mut rt);
+        rt
+    }
+
+    fn settle(rt: &mut Rt) {
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn tap(rt: &mut Rt, k: Key) {
+        rt.key(key(k));
+        settle(rt);
+    }
+
+    #[test]
+    fn rendered_home_l_enter_opens_details() {
+        let mut rt = window(Rig::new().app);
+        tap(&mut rt, Key::Text("l".into()));
+        tap(&mut rt, Key::Enter);
+        assert_eq!(rt.state.route, Route::Detail("kfh".into()));
+    }
+
+    #[test]
+    fn rendered_cursor_beats_a_control_left_focused() {
+        let mut rt = window(Rig::new().app);
+        rt.update(|_, tx| tx.focus("nav-queue", true));
+        settle(&mut rt);
+        assert!(rt.has_focus());
+        tap(&mut rt, Key::Text("l".into()));
+        assert!(!rt.has_focus());
+        tap(&mut rt, Key::Enter);
+        assert_eq!(rt.state.route, Route::Detail("kfh".into()));
+    }
+
+    #[test]
+    fn rendered_library_filter_keeps_typing_and_escape_leaves_it() {
+        let rig = Rig::in_library(12);
+        let mut rt = window(rig.app);
+        tap(&mut rt, Key::Text("/".into()));
+        for c in ["g", "t", "q", " ", "j"] {
+            tap(&mut rt, Key::Text(c.into()));
+        }
+        assert_eq!(rt.state.search_bar.edit.text, "gtq j");
+        assert_eq!(rt.state.lib_selected, 0);
+        assert!(!rt.state.chord.active);
+        tap(&mut rt, Key::Enter);
+        assert_eq!(rt.state.search_bar.query(), "gtq j");
+        tap(&mut rt, Key::Text("l".into()));
+        assert_eq!(rt.state.lib_selected, 1, "keys work with a filter applied");
+        tap(&mut rt, Key::Escape);
+        assert!(!rt.state.search_bar.is_active());
+    }
+
+    #[test]
+    fn rendered_palette_escape_does_not_leave_space_on_a_button() {
+        let rig = Rig::new();
+        let mut rt = window(rig.app);
+        rt.key(cmd_key('k'));
+        settle(&mut rt);
+        assert!(rt.state.palette.is_open());
+        tap(&mut rt, Key::Escape);
+        assert!(!rt.state.palette.is_open());
+        tap(&mut rt, Key::Text(" ".into()));
+        assert!(!rt.state.palette.is_open());
+        assert!(
+            rig.sent.try_iter().any(
+                |r| matches!(r, DaemonReq::DecideTracksAndPlay { item_id, .. } if item_id == "kfh")
+            ),
+            "Space plays the hero"
+        );
+    }
+
+    #[test]
+    fn rendered_settings_j_walks_controls() {
+        let mut rig = Rig::new();
+        rig.app.navigate(Route::Settings);
+        let mut rt = window(rig.app);
+        tap(&mut rt, Key::Text("j".into()));
+        assert!(rt.has_focus());
+        assert_eq!(rt.state.route, Route::Settings);
+    }
+
+    #[test]
+    fn rendered_player_space_ignores_the_focused_stop_button() {
+        let rig = Rig::in_player();
+        let mut rt = window(rig.app);
+        rt.update(|_, tx| tx.focus("hud-stop", true));
+        settle(&mut rt);
+        assert!(rt.has_focus());
+        tap(&mut rt, Key::Text(" ".into()));
+        assert_eq!(rt.state.route, Route::Player);
+        assert!(rt.state.active_item.is_some());
+    }
+
+    #[test]
+    fn rendered_filmography_walks_plays_and_opens() {
+        let mut rig = Rig::new();
+        rig.app.navigate(Route::Person("Stephen Chow".into()));
+        rig.app.person = Some(PersonPayload {
+            name: "Stephen Chow".into(),
+            items: movies(12),
+        });
+        let cols = rig.app.compute_lib_cols(false);
+        rig.requests();
+        let Rig { app, sent, .. } = rig;
+        let mut rt = window(app);
+        for k in ["j", "l", "j"] {
+            tap(&mut rt, Key::Text(k.into()));
+        }
+        let at = format!("m{}", cols + 1);
+        tap(&mut rt, Key::Text(" ".into()));
+        assert!(
+            sent.try_iter().any(
+                |r| matches!(r, DaemonReq::DecideTracksAndPlay { item_id, .. } if item_id == at)
+            ),
+            "Space plays the focused card"
+        );
+        assert!(matches!(rt.state.route, Route::Person(_)));
+        tap(&mut rt, Key::Enter);
+        assert_eq!(rt.state.route, Route::Detail(at));
+    }
+
+    #[test]
+    fn rendered_popover_arrows_focus_a_row() {
+        let mut rt = window(Rig::in_player().app);
+        tap(&mut rt, Key::Text("r".into()));
+        assert_eq!(rt.state.player_popover, PlayerPopover::Speed);
+        tap(&mut rt, Key::Down);
+        assert!(rt.has_focus(), "a speed row takes the cursor");
+        tap(&mut rt, Key::Escape);
+        assert_eq!(rt.state.player_popover, PlayerPopover::None);
+        assert_eq!(rt.state.route, Route::Player);
+        assert!(!rt.has_focus());
+    }
+
+    #[test]
+    fn grid_steps_stay_in_bounds() {
+        for len in [1, 4, 5, 6, 11] {
+            for at in 0..len {
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let next = grid_step(at, len, 5, dx, dy);
+                    assert!(next < len);
+                    assert!(dx == 0 || next / 5 == at / 5, "spilled to another row");
+                }
+            }
+        }
+        assert_eq!(grid_step(4, 7, 5, 0, 1), 6, "short row takes its last card");
+    }
+
+    // ---- Palette ----
+
+    #[test]
+    fn metadata_hits_survive_the_palette_ranker_in_daemon_order() {
+        let mut rig = Rig::new();
+        rig.app.palette.open();
+        rig.app.palette.set_query("denis villeneuve");
+        rig.app.search_local = vec![item("a", "Arrival", "Movie"), item("b", "Sicario", "Movie")];
+        let items = commands::items(&rig.app);
+        let ids: Vec<_> = rig
+            .app
+            .palette
+            .hits(&items)
+            .iter()
+            .map(|h| items[h.item].id.clone())
+            .collect();
+        assert_eq!(ids[..2], ["open:a", "open:b"]);
+        assert!(ids.contains(&"play:a".to_string()));
+        commands::run(&mut rig.app, &ids[0], &mut rig.tx);
+        assert_eq!(rig.app.route, Route::Detail("a".into()));
+    }
+
+    #[test]
+    fn seerr_only_requests_titles_nobody_has_asked_for() {
+        let mut rig = Rig::new();
+        rig.app.palette.open();
+        rig.app.palette.set_query("dune");
+        let seerr = |id: i64, status: Option<&str>| runefin_core::models::SeerrSearchResult {
+            id,
+            media_type: "movie".into(),
+            title: "Something else".into(),
+            year: None,
+            overview: None,
+            poster_path: None,
+            status: status.map(Into::into),
+        };
+        rig.app.search_seerr = vec![
+            seerr(1, None),
+            seerr(2, Some("Pending")),
+            seerr(3, Some("Partially Available")),
+        ];
+        let items = commands::items(&rig.app);
+        let hits = rig.app.palette.hits(&items);
+        for id in [
+            "seerr:movie:1",
+            "seerr-status:movie:2",
+            "seerr-status:movie:3",
+        ] {
+            assert!(hits.iter().any(|h| items[h.item].id == id), "{id} missing");
+            commands::run(&mut rig.app, id, &mut rig.tx);
+        }
+        assert!(matches!(
+            &rig.requests()[..],
+            [DaemonReq::SeerrRequest { tmdb_id: 1, .. }]
+        ));
     }
 }

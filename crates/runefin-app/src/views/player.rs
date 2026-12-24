@@ -236,12 +236,8 @@ fn build_top_hud(s: &App, p: Paint) -> El {
                 .gap(16.0)
                 .center_y()
                 .child(
-                    glass_cta("hud-back-pip", "← Library", Some("Esc")).on_press(
-                        |app: &mut App| {
-                            let prev = app.prev_route.clone();
-                            app.navigate(prev);
-                        },
-                    ),
+                    glass_cta("hud-back-pip", "← Library", Some("Esc"))
+                        .on_press(|app: &mut App| app.go_back()),
                 )
                 .child(title_col)
                 .child(telemetry_pill)
