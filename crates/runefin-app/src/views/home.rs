@@ -1,11 +1,12 @@
-use rune::{Color, El, ScrollSpec, SurfaceFit, col, el, row, spacer, text};
+use rune::{El, ScrollSpec, col, el, row, spacer, text};
 use rune_ui::{Button, ButtonSize, ButtonTone, EmptyState, Paint, icons};
 
 use runefin_core::models::{MediaItem, format_runtime_short};
 
+use super::{backdrop, catalog_register, facts, media_card, secondary};
 use crate::client::DaemonReq;
 use crate::state::{App, Route};
-use crate::views::{catalog_register, media_card};
+use crate::theme::{clean_display_title, num, primary_cta, sans, serif};
 
 pub fn view(s: &App, p: Paint) -> El {
     let Some(ref home) = s.home else {
@@ -53,11 +54,15 @@ pub fn view(s: &App, p: Paint) -> El {
         for entry in home.queue.iter().take(6) {
             let id = entry.item_id.clone();
             q_row = q_row.child(
-                Button::new(format!("{} · {}", entry.title, entry.subtitle))
-                    .key(format!("home-q-{}", entry.id))
-                    .size(ButtonSize::Small)
-                    .on_press(move |app: &mut App| app.play_item(id.clone(), None))
-                    .build(p),
+                Button::new(format!(
+                    "{} · {}",
+                    clean_display_title(&entry.title),
+                    entry.subtitle
+                ))
+                .key(format!("home-q-{}", entry.id))
+                .size(ButtonSize::Small)
+                .on_press(move |app: &mut App| app.play_item(id.clone(), None))
+                .build(p),
             );
         }
         content = content.child(
@@ -65,7 +70,7 @@ pub fn view(s: &App, p: Paint) -> El {
                 .w_full()
                 .gap(10.0)
                 .child(row().px(28.0).child(p.section_label("tonight's queue")))
-                .child(q_row),
+                .child(el().w_full().scroll_x().scroll_x_wheel(true).child(q_row)),
         );
     }
 
@@ -89,192 +94,156 @@ pub fn view(s: &App, p: Paint) -> El {
 }
 
 fn hero_band(s: &App, p: Paint, item: &MediaItem) -> El {
-    let hero_h = 340.0;
-    let art_id = item.poster_item_id();
-
-    let mut backdrop = el()
-        .key(format!("hero-bg-{}", item.id))
-        .w_full()
-        .h(hero_h)
-        .fill(p.spec.bg_card);
-
-    if let Some(img) = s.get_artwork(art_id, "Backdrop", 1280) {
-        backdrop = backdrop.child(
-            el().w_full()
-                .h_full()
-                .pixels_fit(img.pixels(), SurfaceFit::Fill),
-        );
-    }
-
-    let scrim = el()
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h(hero_h)
-        .fill(Color::srgba_u8(
-            11,
-            11,
-            12,
-            if p.dark() { 168 } else { 145 },
-        ));
-
-    let heading = if item.item_type == "Episode" {
-        item.series_name
-            .clone()
-            .unwrap_or_else(|| item.name.clone())
+    let resume = item.position_secs > 10. && !item.played;
+    let episode = item.item_type == "Episode";
+    let heading = if episode {
+        item.series_name.as_deref().unwrap_or(&item.name)
     } else {
-        item.name.clone()
+        &item.name
     };
-
-    let eyebrow = if item.item_type == "Episode" {
-        let code = item.episode_code().unwrap_or_default();
-        if item.position_secs > 10.0 {
-            format!(
-                "continue watching · {code} {} · {} left",
-                item.name,
-                format_runtime_short(item.remaining_secs())
-            )
+    let mut line = vec![
+        if resume {
+            "continue watching"
+        } else if episode {
+            "next up"
         } else {
-            format!("next up · {code} {}", item.name)
+            "featured in archive"
         }
-    } else if item.position_secs > 10.0 {
-        format!(
-            "continue watching · {} left",
+        .to_string(),
+    ];
+    if episode {
+        if let Some(code) = item.episode_code() {
+            line.push(code);
+        }
+        if item.series_name.is_some() {
+            line.push(clean_display_title(&item.name));
+        }
+    }
+    if resume && item.remaining_secs() > 0. {
+        line.push(format!(
+            "{} left",
             format_runtime_short(item.remaining_secs())
-        )
-    } else {
-        "featured in archive".into()
-    };
-
+        ));
+    }
     let play_id = item.id.clone();
-    let detail_id = item.series_id.clone().unwrap_or_else(|| item.id.clone());
-    let dl_id = item.id.clone();
     let q_id = item.id.clone();
-
-    let play_label = if item.position_secs > 10.0 {
-        "Resume"
-    } else {
-        "Play"
-    };
-
-    let mut reg_fields: Vec<(&str, String)> = Vec::new();
-    if let Some(y) = item.production_year {
-        reg_fields.push(("year", y.to_string()));
+    let dl_id = item.id.clone();
+    let detail_id = item.series_id.clone().unwrap_or_else(|| item.id.clone());
+    let mut play = primary_cta(
+        "hero-play",
+        if resume { "Resume" } else { "Play" },
+        Some("Enter"),
+        p,
+    )
+    .on_press(move |app: &mut App| app.play_item(play_id.clone(), None));
+    if s.home_shelf == 0 {
+        play = play
+            .border(2., p.spec.accent)
+            .shadow(0., 18., p.spec.accent.alpha(0.28));
     }
-    if item.runtime_secs > 60.0 {
-        reg_fields.push(("runtime", format_runtime_short(item.runtime_secs)));
-    }
-    if let Some(vb) = item.video_badge() {
-        reg_fields.push(("master", vb));
-    }
-    if let Some(st) = item.studios.first() {
-        reg_fields.push(("studio", st.clone()));
-    }
-
-    let overlay = col()
-        .absolute(0.0, 0.0)
+    let actions = row()
         .w_full()
-        .h(hero_h)
-        .px(32.0)
-        .py(26.0)
-        .gap(12.0)
-        .child(spacer())
-        .child(text(eyebrow).font(p.meta()).color(p.spec.accent))
+        .wrap()
+        .gap(9.)
+        .pt(7.)
+        .child(play)
         .child(
-            text(heading)
-                .font(p.headline())
-                .color(Color::srgb(0xf4f0e8))
-                .max_lines(2),
+            secondary("hero-details", "Details", None, p)
+                .on_press(move |app: &mut App| app.navigate(Route::Detail(detail_id.clone()))),
         )
         .child(
-            item.overview
-                .as_deref()
-                .filter(|o| !o.is_empty())
-                .map(|o| {
-                    text(o.to_string())
-                        .font(p.description())
-                        .color(Color::srgba_u8(232, 227, 218, 220))
-                        .max_lines(2)
-                        .max_w(680.0)
-                })
-                .unwrap_or_else(|| el().h(0.0)),
+            secondary("hero-queue", "Queue", Some("Q"), p)
+                .on_press(move |app: &mut App| app.send(DaemonReq::QueueAdd(q_id.clone()))),
         )
         .child(
-            row()
-                .gap(10.0)
-                .pt(4.0)
-                .center_y()
-                .child(
-                    Button::new(play_label)
-                        .key("hero-play")
-                        .tone(ButtonTone::Primary)
-                        .on_press(move |app: &mut App| app.play_item(play_id.clone(), None))
-                        .build(p),
-                )
-                .child(
-                    Button::new("Details")
-                        .key("hero-details")
-                        .on_press(move |app: &mut App| {
-                            app.navigate(Route::Detail(detail_id.clone()))
-                        })
-                        .build(p),
-                )
-                .child(
-                    Button::new("Queue")
-                        .key("hero-queue")
-                        .on_press(move |app: &mut App| app.send(DaemonReq::QueueAdd(q_id.clone())))
-                        .build(p),
-                )
-                .child(
-                    Button::new("Download")
-                        .key("hero-dl")
-                        .on_press(move |app: &mut App| {
-                            app.send(DaemonReq::DownloadAdd(dl_id.clone()))
-                        })
-                        .build(p),
-                ),
+            secondary("hero-dl", "Download", Some("D"), p)
+                .on_press(move |app: &mut App| app.send(DaemonReq::DownloadAdd(dl_id.clone()))),
         );
-
-    let mut wrap = col().w_full().gap(0.0).child(
-        el().w_full()
-            .h(hero_h)
-            .child(backdrop)
-            .child(scrim)
-            .child(overlay),
-    );
-
-    if !reg_fields.is_empty() {
-        wrap = wrap.child(
-            col()
-                .px(28.0)
-                .pt(14.0)
-                .child(catalog_register(p, &reg_fields)),
+    let mut overlay = col()
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .px(32.)
+        .pb(26.)
+        .gap(10.)
+        .child(spacer())
+        .child(
+            text(line.join(" · "))
+                .font(num(13., 600., 17.))
+                .color(p.spec.accent)
+                .truncate(),
+        )
+        .child(
+            text(clean_display_title(heading))
+                .font(serif(36., 600., 42.))
+                .color(p.text())
+                .wrap()
+                .max_lines(2)
+                .max_w(740.),
+        );
+    if let Some(overview) = item.overview.as_ref().filter(|o| !o.is_empty()) {
+        overlay = overlay.child(
+            text(overview.clone())
+                .font(sans(14., 430., 21.))
+                .color(p.text().alpha(0.84))
+                .max_w(620.)
+                .wrap()
+                .max_lines(2),
         );
     }
-    wrap
+    let mut band = col().w_full().child(
+        backdrop(s, p, item, 400., false)
+            .key("hero-band")
+            .child(overlay.child(actions)),
+    );
+    let mut fields = facts(item, true);
+    if let Some(studio) = item.studios.first() {
+        fields.push(("studio", studio.clone()));
+    }
+    if !fields.is_empty() {
+        band = band.child(col().w_full().px(28.).child(catalog_register(p, &fields)));
+    }
+    band
 }
 
 fn shelf(s: &App, p: Paint, key: &str, title: &str, items: &[MediaItem], wide: bool) -> El {
-    let mut strip = row().gap(16.0).px(28.0).pb(6.0);
-    for it in items.iter().take(16) {
-        strip = strip.child(media_card(s, p, it, key, wide));
+    let index = match key {
+        "continue-watching" => 1,
+        "next-up" => 2,
+        _ => 3,
+    };
+    let mut strip = row().gap(16.).px(28.).py(10.);
+    for (i, it) in items.iter().enumerate() {
+        strip = strip.child(media_card(
+            s,
+            p,
+            it,
+            key,
+            wide,
+            s.home_shelf == index && s.home_col == i,
+        ));
     }
-
     col()
         .key(format!("shelf-{key}"))
         .w_full()
-        .gap(12.0)
         .child(
             row()
                 .w_full()
-                .px(28.0)
+                .px(28.)
+                .gap(12.)
                 .center_y()
-                .child(p.section_label(title))
-                .child(spacer())
+                .child(text(title).font(sans(16., 600., 22.)).color(p.text()))
                 .child(
-                    text(format!("{} items", items.len()))
-                        .font(p.meta())
-                        .color(p.faint()),
+                    text(items.len().to_string())
+                        .font(num(12., 500., 16.))
+                        .color(p.muted()),
                 ),
         )
-        .child(el().w_full().scroll_x().scroll_x_wheel(true).child(strip))
+        .child(
+            el().key(format!("shelf-scroll-{key}"))
+                .w_full()
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .child(strip),
+        )
 }

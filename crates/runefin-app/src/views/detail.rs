@@ -1,16 +1,20 @@
-use rune::{Color, Cursor, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, text};
-use rune_ui::{
-    Button, ButtonSize, ButtonTone, EmptyState, ListRow, Paint, TabBar, TabItem, Tone, icons,
+use super::{
+    backdrop, catalog_register, credits, facts, media_card, plate, secondary, still, time_label,
 };
-
+use crate::theme::{clean_display_title, ghost_action, num, primary_cta, sans, serif};
+use rune::{Color, Cursor, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, row, text};
+use rune_ui::{EmptyState, Paint, TabBar, TabItem, icons};
 use runefin_core::models::{MediaItem, format_runtime_short};
 
 use crate::client::DaemonReq;
 use crate::state::{App, Dialog, Route};
-use crate::views::{catalog_register, media_card};
 
 pub fn view(s: &App, p: Paint) -> El {
-    let Some(ref det) = s.detail else {
+    let Some(det) = s
+        .detail
+        .as_ref()
+        .filter(|d| matches!(&s.route,Route::Detail(id) if id==&d.item.id))
+    else {
         return col()
             .w_full()
             .h_full()
@@ -19,41 +23,27 @@ pub fn view(s: &App, p: Paint) -> El {
     };
 
     let item = &det.item;
-    let backdrop_h = 270.0;
+    let mut poster = plate(p, 160., 240., false);
     let art_id = item.poster_item_id();
-
-    let mut backdrop = el()
-        .key(format!("det-bg-{}", item.id))
-        .w_full()
-        .h(backdrop_h)
-        .fill(p.spec.bg_card);
-    if let Some(img) = s.get_artwork(art_id, "Backdrop", 1280) {
-        backdrop = backdrop.child(
-            el().w_full()
-                .h_full()
-                .pixels_fit(img.pixels(), SurfaceFit::Fill),
-        );
-    }
-
-    let scrim = el()
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h(backdrop_h)
-        .fill(Color::srgba_u8(11, 11, 12, 178));
-
-    let mut poster = p
-        .corner(el().w(150.0).h(225.0), p.m.radii.md)
-        .fill(p.spec.bg_panel)
-        .border(p.hair.max(1.0), p.spec.border_strong)
-        .clip_rounded(p.round(p.m.radii.md));
-    if let Some(img) = s.get_artwork(art_id, "Primary", 400) {
+    if let Some(img) = s
+        .get_artwork(art_id, "Primary", 400)
+        .or_else(|| s.get_artwork(art_id, "Primary", 320))
+    {
         poster = poster.child(
-            el().w_full()
-                .h_full()
-                .pixels_fit(img.pixels(), SurfaceFit::Fill),
+            el().w_full().h_full().clip_rounded(8.).child(
+                el().w_full()
+                    .h_full()
+                    .pixels_fit(img.pixels(), SurfaceFit::Fill),
+            ),
         );
     }
-
+    poster = poster.child(
+        el().absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .radius(8.)
+            .border(1., Color::WHITE.alpha(0.16)),
+    );
     let play_target_id = if item.item_type == "Series" {
         det.next_episode
             .as_ref()
@@ -71,7 +61,7 @@ pub fn view(s: &App, p: Paint) -> El {
         } else {
             "Play".into()
         }
-    } else if item.position_secs > 10.0 {
+    } else if item.position_secs > 10.0 && !item.played {
         format!(
             "Resume ({} left)",
             format_runtime_short(item.remaining_secs())
@@ -89,188 +79,119 @@ pub fn view(s: &App, p: Paint) -> El {
     let fix_type = item.item_type.clone();
     let fix_name = item.name.clone();
 
-    let header_overlay = row()
-        .absolute(0.0, 0.0)
+    let actions = row()
         .w_full()
-        .h(backdrop_h)
-        .px(32.0)
-        .py(22.0)
-        .gap(24.0)
+        .wrap()
+        .gap(8.)
+        .pt(4.)
+        .child(
+            primary_cta("det-play", play_label, None, p)
+                .on_press(move |app: &mut App| app.play_item(play_id.clone(), None)),
+        )
+        .child(
+            secondary("det-queue", "Queue", None, p)
+                .on_press(move |app: &mut App| app.send(DaemonReq::QueueAdd(q_id.clone()))),
+        )
+        .child(
+            secondary("det-dl", "Download", None, p)
+                .on_press(move |app: &mut App| app.send(DaemonReq::DownloadAdd(dl_id.clone()))),
+        )
+        .child(
+            secondary(
+                "det-played",
+                if item.played {
+                    "Watched ✓"
+                } else {
+                    "Mark watched"
+                },
+                None,
+                p,
+            )
+            .on_press(move |app: &mut App| {
+                app.send(DaemonReq::SetPlayed {
+                    item_id: played_id.clone(),
+                    played: next_played,
+                })
+            }),
+        )
+        .child(
+            secondary("det-identify", "Identify", None, p).on_press(move |app: &mut App| {
+                app.admin_forms.identify_query = TextEdit::new(&fix_name);
+                app.admin_forms.identify_results.clear();
+                app.dialog = Some(Dialog::Identify {
+                    item_id: fix_id.clone(),
+                    item_type: fix_type.clone(),
+                });
+            }),
+        );
+    let mut copy = col()
+        .grow(1.)
+        .min_w(0.)
+        .gap(10.)
+        .child(
+            row()
+                .w_full()
+                .gap(8.)
+                .center_y()
+                .child(
+                    ghost_action("det-back", "Back", None, p)
+                        .on_press(|app: &mut App| app.navigate(app.prev_route.clone())),
+                )
+                .child(
+                    text(item.genres[..item.genres.len().min(3)].join(" · "))
+                        .font(sans(12., 550., 16.))
+                        .color(p.spec.accent)
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(clean_display_title(&item.name))
+                .font(serif(32., 600., 38.))
+                .color(p.text())
+                .wrap()
+                .max_lines(2),
+        );
+    if let Some(overview) = &item.overview {
+        copy = copy.child(
+            text(overview.clone())
+                .max_w(710.)
+                .font(sans(14., 420., 20.))
+                .color(p.text().alpha(0.86))
+                .wrap()
+                .max_lines(if s.win_w < 1120. { 2 } else { 3 }),
+        );
+    }
+    let overlay = row()
+        .absolute(0., 0.)
+        .w_full()
+        .h_full()
+        .px(28.)
+        .gap(26.)
         .center_y()
         .child(poster)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(10.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            Button::new("Back")
-                                .key("det-back")
-                                .size(ButtonSize::Small)
-                                .on_press(|app: &mut App| {
-                                    let prev = app.prev_route.clone();
-                                    app.navigate(prev);
-                                })
-                                .build(p),
-                        )
-                        .child(
-                            text(
-                                item.genres
-                                    .iter()
-                                    .take(3)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .join(" · "),
-                            )
-                            .font(p.meta())
-                            .color(p.spec.accent),
-                        ),
-                )
-                .child(
-                    text(item.name.clone())
-                        .font(p.headline())
-                        .color(Color::srgb(0xf4f0e8))
-                        .max_lines(2),
-                )
-                .child(
-                    item.overview
-                        .as_deref()
-                        .map(|o| {
-                            text(o.to_string())
-                                .font(p.description())
-                                .color(Color::srgba_u8(228, 223, 214, 225))
-                                .max_lines(3)
-                                .max_w(720.0)
-                        })
-                        .unwrap_or_else(|| el().h(0.0)),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .pt(4.0)
-                        .child(
-                            Button::new(play_label)
-                                .key("det-play")
-                                .tone(ButtonTone::Primary)
-                                .on_press(move |app: &mut App| app.play_item(play_id.clone(), None))
-                                .build(p),
-                        )
-                        .child(
-                            Button::new("Queue")
-                                .key("det-queue")
-                                .on_press(move |app: &mut App| {
-                                    app.send(DaemonReq::QueueAdd(q_id.clone()))
-                                })
-                                .build(p),
-                        )
-                        .child(
-                            Button::new("Download")
-                                .key("det-dl")
-                                .on_press(move |app: &mut App| {
-                                    app.send(DaemonReq::DownloadAdd(dl_id.clone()))
-                                })
-                                .build(p),
-                        )
-                        .child(
-                            Button::new(if item.played {
-                                "Watched ✓"
-                            } else {
-                                "Mark watched"
-                            })
-                            .key("det-played")
-                            .on_press(move |app: &mut App| {
-                                app.send(DaemonReq::SetPlayed {
-                                    item_id: played_id.clone(),
-                                    played: next_played,
-                                })
-                            })
-                            .build(p),
-                        )
-                        .child(
-                            Button::new("Identify / Fix Match")
-                                .key("det-identify")
-                                .on_press(move |app: &mut App| {
-                                    app.admin_forms.identify_query = TextEdit::new(&fix_name);
-                                    app.admin_forms.identify_results.clear();
-                                    app.dialog = Some(Dialog::Identify {
-                                        item_id: fix_id.clone(),
-                                        item_type: fix_type.clone(),
-                                    });
-                                })
-                                .build(p),
-                        ),
-                ),
-        );
-
-    let mut reg_fields: Vec<(&str, String)> = Vec::new();
-    if let Some(y) = item.production_year {
-        reg_fields.push(("year", y.to_string()));
-    }
-    if item.runtime_secs > 60.0 {
-        reg_fields.push(("runtime", format_runtime_short(item.runtime_secs)));
-    }
-    if let Some(vb) = item.video_badge() {
-        reg_fields.push(("master", vb));
-    }
-    if let Some(ref td) = det.track_decision {
-        reg_fields.push(("track brain", td.reason.clone()));
-    }
-    if let Some(r) = item.community_rating {
-        reg_fields.push(("rating", format!("{r:.1}")));
-    }
-
-    let mut body = col().w_full().gap(24.0).pb(48.0).child(
-        el().w_full()
-            .h(backdrop_h)
-            .child(backdrop)
-            .child(scrim)
-            .child(header_overlay),
+        .child(copy.child(actions));
+    let mut body = col().w_full().gap(20.).pb(48.).child(
+        backdrop(s, p, item, 310., false)
+            .key(format!("det-bg-{}", item.id))
+            .child(overlay),
     );
-
-    if !reg_fields.is_empty() {
-        body = body.child(col().px(28.0).child(catalog_register(p, &reg_fields)));
+    let mut fields = facts(item, true);
+    if let Some(td) = &det.track_decision {
+        fields.push(("track brain", td.reason.clone()));
     }
-
-    if !item.studios.is_empty() || !item.people.is_empty() {
-        let mut chips = row().w_full().gap(8.0).wrap();
-        for st in item.studios.iter().take(4) {
-            let sname = st.clone();
-            chips = chips.child(
-                Button::new(format!("studio · {st}"))
-                    .key(format!("studio-chip-{st}"))
-                    .size(ButtonSize::Small)
-                    .on_press(move |app: &mut App| app.navigate(Route::Studio(sname.clone())))
-                    .build(p),
-            );
-        }
-        for person in item.people.iter().take(10) {
-            let pname = person.name.clone();
-            let role = if person.kind.is_empty() {
-                String::new()
-            } else {
-                format!("{} · ", person.kind.to_ascii_lowercase())
-            };
-            chips = chips.child(
-                Button::new(format!("{role}{}", person.name))
-                    .key(format!("person-chip-{}-{}", person.kind, person.name))
-                    .size(ButtonSize::Small)
-                    .on_press(move |app: &mut App| app.navigate(Route::Person(pname.clone())))
-                    .build(p),
-            );
-        }
+    if !fields.is_empty() {
+        body = body.child(col().w_full().px(28.).child(catalog_register(p, &fields)));
+    }
+    if let Some(chips) = credits(p, item, false) {
         body = body.child(
             col()
-                .px(28.0)
-                .gap(8.0)
-                .child(p.section_label("credits & studios (click to explore archive)"))
+                .w_full()
+                .px(28.)
+                .gap(8.)
+                .child(p.section_label("credits & studios"))
                 .child(chips),
         );
     }
-
     if !det.episodes.is_empty() {
         let mut season_nums: Vec<i32> = det
             .episodes
@@ -310,21 +231,30 @@ pub fn view(s: &App, p: Paint) -> El {
                     && let Some(pos) = sn_copy.iter().position(|x| *x == sn)
                 {
                     app.detail_season = pos;
+                    app.detail_ep_selected = 0;
+                    let art = app
+                        .visible_detail_episodes()
+                        .into_iter()
+                        .take(12)
+                        .map(|ep| {
+                            let (id, k, w) = super::card_art_spec(ep, true);
+                            (id.to_owned(), k, w)
+                        })
+                        .collect::<Vec<_>>();
+                    for (id, k, w) in art {
+                        app.request_artwork(&id, k, w);
+                    }
                 }
             })
             .build(p);
 
         let mut ep_col = col().w_full().gap(2.0);
-        for ep in det
-            .episodes
-            .iter()
-            .filter(|e| e.season_number.unwrap_or(1) == active_season_num)
-        {
-            ep_col = ep_col.child(episode_row(p, ep));
+        for (idx, ep) in s.visible_detail_episodes().into_iter().enumerate() {
+            ep_col = ep_col.child(episode_row(s, p, ep, idx));
         }
-
         body = body.child(
             col()
+                .w_full()
                 .px(28.0)
                 .gap(10.0)
                 .child(tabs)
@@ -334,12 +264,13 @@ pub fn view(s: &App, p: Paint) -> El {
     }
 
     if !det.similar.is_empty() {
-        let mut sim_row = row().gap(14.0);
+        let mut sim_row = row().gap(14.0).padding(8.);
         for sim in det.similar.iter().take(8) {
-            sim_row = sim_row.child(media_card(s, p, sim, "similar", false));
+            sim_row = sim_row.child(media_card(s, p, sim, "similar", false, false));
         }
         body = body.child(
             col()
+                .w_full()
                 .px(28.0)
                 .gap(10.0)
                 .child(p.section_label("related in your archive"))
@@ -348,71 +279,107 @@ pub fn view(s: &App, p: Paint) -> El {
     }
 
     col()
+        .key("detail-scroll")
         .w_full()
         .h_full()
         .scroll(ScrollSpec::default())
         .child(body)
 }
 
-fn episode_row(p: Paint, ep: &MediaItem) -> El {
+fn episode_row(s: &App, p: Paint, ep: &MediaItem, idx: usize) -> El {
+    let selected = s.detail_ep_selected == idx;
     let play_id = ep.id.clone();
-    let dl_id = ep.id.clone();
     let q_id = ep.id.clone();
-    let prewarm_id = ep.id.clone();
-
-    let num = ep
+    let dl_id = ep.id.clone();
+    let prewarm = ep.id.clone();
+    let number = ep
         .episode_number
         .map(|n| format!("{n:02}"))
-        .unwrap_or_else(|| "—".into());
-    let title = format!("{num}  {}", ep.name);
-    let runtime = if ep.runtime_secs > 60.0 {
-        format_runtime_short(ep.runtime_secs)
-    } else {
-        String::new()
-    };
-
-    let mut lr = ListRow::new(format!("ep-{}", ep.id), title)
-        .trailing(runtime)
-        .unread(!ep.played);
-    if let Some(ref vb) = ep.video_badge() {
-        lr = lr.secondary(vb.clone());
+        .unwrap_or_default();
+    let mut meta = row().w_full().center_y().gap(9.);
+    if let Some(time) = time_label(ep) {
+        meta = meta.child(text(time).font(num(12., 500., 16.)).color(
+            if ep.progress_fraction() > 0. && !ep.played {
+                p.spec.accent
+            } else {
+                p.muted()
+            },
+        ));
     }
-    if ep.offline_status.as_deref() == Some("completed") {
-        lr = lr.tag("offline", Tone::Success);
-    } else if ep.position_secs > 10.0 && !ep.played {
-        lr = lr.tag(
-            format!("{} left", format_runtime_short(ep.remaining_secs())),
-            Tone::Accent,
+    if let Some(master) = ep.video_badge() {
+        meta = meta.child(
+            text(master)
+                .font(num(11., 500., 15.))
+                .color(p.muted())
+                .px(5.)
+                .py(2.)
+                .radius(4.)
+                .fill(p.spec.ink.alpha(0.055))
+                .truncate(),
         );
     }
-
-    row()
-        .key(format!("ep-wrap-{}", ep.id))
-        .w_full()
-        .gap(8.0)
+    if ep.played {
+        meta = meta.child(text("watched").font(sans(11.5, 450., 15.)).color(p.faint()));
+    }
+    let play = row()
+        .grow(1.)
+        .min_w(0.)
+        .gap(14.)
         .center_y()
         .cursor(Cursor::Pointer)
-        .on_hover(move |app: &mut App| {
-            app.send(DaemonReq::Prewarm(prewarm_id.clone()));
+        .on_press(move |app: &mut App, _tx: &mut Tx| {
+            app.detail_ep_selected = idx;
+            app.play_item(play_id.clone(), None);
         })
         .child(
-            el().grow(1.0)
-                .min_w(0.0)
-                .on_press(move |app: &mut App, _tx: &mut Tx| app.play_item(play_id.clone(), None))
-                .child(lr.build(p)),
+            text(number)
+                .w(25.)
+                .font(num(13., 550., 17.))
+                .color(if selected { p.spec.accent } else { p.muted() }),
+        )
+        .child(still(
+            s,
+            p,
+            ep,
+            format!("ep-still-{}", ep.id),
+            (116., 65.),
+            true,
+            false,
+        ))
+        .child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(6.)
+                .child(
+                    text(clean_display_title(&ep.name))
+                        .font(sans(14., 550., 18.))
+                        .color(p.text())
+                        .truncate(),
+                )
+                .child(meta),
+        );
+    let mut line = row()
+        .key(format!("ep-wrap-{}", ep.id))
+        .w_full()
+        .gap(6.)
+        .center_y()
+        .padding(10.)
+        .radius(9.)
+        .hover_fill(p.spec.ink.alpha(0.06))
+        .on_hover(move |app: &mut App| app.send(DaemonReq::Prewarm(prewarm.clone())));
+    if selected {
+        line = line
+            .fill(p.spec.accent.alpha(0.09))
+            .border(1., p.spec.accent.alpha(0.54));
+    }
+    line.child(play)
+        .child(
+            ghost_action(format!("ep-q-{}", ep.id), "+Queue", None, p)
+                .on_press(move |app: &mut App| app.send(DaemonReq::QueueAdd(q_id.clone()))),
         )
         .child(
-            Button::new("+Queue")
-                .key(format!("ep-q-{}", ep.id))
-                .size(ButtonSize::Small)
-                .on_press(move |app: &mut App| app.send(DaemonReq::QueueAdd(q_id.clone())))
-                .build(p),
-        )
-        .child(
-            Button::new("Download")
-                .key(format!("ep-dl-{}", ep.id))
-                .size(ButtonSize::Small)
-                .on_press(move |app: &mut App| app.send(DaemonReq::DownloadAdd(dl_id.clone())))
-                .build(p),
+            ghost_action(format!("ep-dl-{}", ep.id), "Download", None, p)
+                .on_press(move |app: &mut App| app.send(DaemonReq::DownloadAdd(dl_id.clone()))),
         )
 }
