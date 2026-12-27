@@ -135,10 +135,20 @@ impl AppState {
     }
 
     pub async fn client_and_user(&self) -> Result<(JellyfinClient, String)> {
-        let jf =
-            self.jellyfin.read().await.clone().ok_or_else(|| {
-                anyhow::anyhow!("Jellyfin client not initialized (check API key)")
-            })?;
+        let jf = match self.jellyfin.read().await.clone() {
+            Some(c) => c,
+            None => {
+                // Retry key resolution lazily (e.g. if runefind started at boot before
+                // Wi-Fi/1Password was online and cached None at startup).
+                let cfg = self.config.read().await.clone();
+                let key = cfg.resolve_jellyfin_api_key().map_err(|_| {
+                    anyhow::anyhow!("Jellyfin client not initialized (check API key)")
+                })?;
+                let client = JellyfinClient::new(&cfg.jellyfin_url, key)?;
+                *self.jellyfin.write().await = Some(client.clone());
+                client
+            }
+        };
         if let Some(uid) = self.user_id.read().await.clone() {
             return Ok((jf, uid));
         }
