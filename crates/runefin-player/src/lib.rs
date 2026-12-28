@@ -365,7 +365,7 @@ fn run_engine(
 
     if let RenderBackend::Dmabuf { ref egl, .. } = backend {
         mpv_set_opt(mpv, "vaapi-device", &egl.render_node)?;
-        mpv_set_opt(mpv, "hwdec", "vaapi-copy,nvdec-copy,auto-copy")?;
+        mpv_set_opt(mpv, "hwdec", "vaapi,vaapi-copy,nvdec-copy,auto-copy")?;
     } else {
         mpv_set_opt(mpv, "hwdec", "no")?;
     }

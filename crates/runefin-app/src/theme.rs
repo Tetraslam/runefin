@@ -149,6 +149,7 @@ pub fn paint_for<S>(cx: &Cx<S>, theme: RunefinTheme, dark: bool, density: Densit
             let mut m = density.metrics();
             m.radii = spec.radii;
             Paint {
+                renderer: cx.renderer_kind(),
                 theme: DirectionTheme::EditorialGrandeur,
                 spec,
                 k: screening_room_kit(dark, density),
