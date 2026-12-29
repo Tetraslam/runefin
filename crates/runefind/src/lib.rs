@@ -1,6 +1,9 @@
 pub mod api;
 pub mod db;
 pub mod proxy;
+mod seerr_api;
+pub(crate) mod seerr_art;
+mod seerr_cache;
 pub mod subtitle;
 pub mod sync;
 
@@ -19,6 +22,8 @@ use runefin_core::models::{AudioDeviceInfo, DaemonEvent, PlaybackSnapshot};
 type DefaultsSlot = Arc<AsyncMutex<Option<(std::time::Instant, runefin_core::PlaybackInfo)>>>;
 
 pub struct AppState {
+    seerr: seerr_cache::Cache,
+    pub(crate) seerr_art: seerr_art::SeerrArt,
     pub config: RwLock<Config>,
     pub db: Arc<Mutex<db::Db>>,
     pub jellyfin: RwLock<Option<JellyfinClient>>,
@@ -93,8 +98,11 @@ impl AppState {
         std::fs::create_dir_all(&clips_dir)?;
 
         let (events, _) = broadcast::channel(256);
+        let seerr_art = seerr_art::SeerrArt::new(cache.join("seerr-art"))?;
 
         Ok(Arc::new(Self {
+            seerr: seerr_cache::Cache::default(),
+            seerr_art,
             config: RwLock::new(config),
             db: Arc::new(Mutex::new(db)),
             jellyfin: RwLock::new(jf),
@@ -134,26 +142,57 @@ impl AppState {
         let _ = self.events.send(ev);
     }
 
+    /// Caller holds the config write lock. No lookup from a retired account
+    /// may repopulate either handle after this point.
+    async fn reset_identity(&self) {
+        let mut client = self.jellyfin.write().await;
+        let mut user = self.user_id.write().await;
+        self.seerr.reset();
+        *client = None;
+        *user = None;
+        self.server_defaults.lock().unwrap().clear();
+    }
+
     pub async fn client_and_user(&self) -> Result<(JellyfinClient, String)> {
-        let jf = match self.jellyfin.read().await.clone() {
+        let config = self.config.read().await;
+        let generation = self.seerr.generation();
+        let cached = self.jellyfin.read().await.clone();
+        if let (Some(jf), Some(uid)) = (&cached, self.user_id.read().await.clone()) {
+            return Ok((jf.clone(), uid));
+        }
+        let cfg = config.clone();
+        drop(config);
+        self.resolve_identity(cfg, cached, generation).await
+    }
+
+    async fn resolve_identity(
+        &self,
+        cfg: Config,
+        cached: Option<JellyfinClient>,
+        generation: usize,
+    ) -> Result<(JellyfinClient, String)> {
+        let username = cfg.jellyfin_user.clone();
+        let jf = match cached {
             Some(c) => c,
             None => {
                 // Retry key resolution lazily (e.g. if runefind started at boot before
                 // Wi-Fi/1Password was online and cached None at startup).
-                let cfg = self.config.read().await.clone();
-                let key = cfg.resolve_jellyfin_api_key().map_err(|_| {
-                    anyhow::anyhow!("Jellyfin client not initialized (check API key)")
-                })?;
-                let client = JellyfinClient::new(&cfg.jellyfin_url, key)?;
-                *self.jellyfin.write().await = Some(client.clone());
-                client
+                tokio::task::spawn_blocking(move || {
+                    let key = cfg.resolve_jellyfin_api_key().map_err(|_| {
+                        anyhow::anyhow!("Jellyfin client not initialized (check API key)")
+                    })?;
+                    JellyfinClient::new(&cfg.jellyfin_url, key)
+                })
+                .await??
             }
         };
-        if let Some(uid) = self.user_id.read().await.clone() {
-            return Ok((jf, uid));
-        }
-        let username = self.config.read().await.jellyfin_user.clone();
         let uid = jf.resolve_user_id(&username).await?;
+        let _config = self.config.read().await;
+        anyhow::ensure!(self.seerr.generation() == generation, "account changed");
+        self.jellyfin
+            .write()
+            .await
+            .get_or_insert_with(|| jf.clone());
         *self.user_id.write().await = Some(uid.clone());
         Ok((jf, uid))
     }

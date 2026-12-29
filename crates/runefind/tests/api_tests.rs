@@ -2,6 +2,7 @@
 //! Jellyfin updates. Requests go straight to the router, and Jellyfin is a stub on a
 //! kernel-assigned loopback port. Nothing here touches the user's config, database or server.
 
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1340,4 +1341,1426 @@ async fn rejected_socket_is_not_hammered() {
     })
     .await;
     listener.abort();
+}
+
+// ---- Seerr route fixtures -------------------------------------------------
+
+const SEERR_KEY: &str = "seerr-sentinel-key-0123456789";
+const SEERR_UPSTREAM_SECRET: &str = "radarr-upstream-secret-key";
+
+#[derive(Clone)]
+struct SeerrReply {
+    status: u16,
+    content_type: Option<&'static str>,
+    body: Vec<u8>,
+    gate: Option<Arc<Notify>>,
+}
+
+impl SeerrReply {
+    fn json(body: Value) -> Self {
+        Self {
+            status: 200,
+            content_type: Some("application/json"),
+            body: body.to_string().into_bytes(),
+            gate: None,
+        }
+    }
+
+    fn status(status: u16, body: Value) -> Self {
+        Self {
+            status,
+            content_type: Some("application/json"),
+            body: body.to_string().into_bytes(),
+            gate: None,
+        }
+    }
+
+    fn empty(status: u16) -> Self {
+        Self {
+            status,
+            content_type: None,
+            body: Vec::new(),
+            gate: None,
+        }
+    }
+
+    fn text(status: u16, body: &str) -> Self {
+        Self {
+            status,
+            content_type: Some("text/plain"),
+            body: body.as_bytes().to_vec(),
+            gate: None,
+        }
+    }
+
+    fn gated(mut self, gate: Arc<Notify>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+}
+
+struct SeerrSeen {
+    method: String,
+    path: String,
+    query: String,
+    api_key: String,
+    body: String,
+}
+
+struct SeerrStub {
+    url: String,
+    seen: Arc<Mutex<Vec<SeerrSeen>>>,
+    routes: Arc<Mutex<HashMap<(String, String), SeerrReply>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SeerrStub {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn seerr_base_routes() -> Vec<(&'static str, SeerrReply)> {
+    vec![
+        (
+            "GET /api/v1/status",
+            SeerrReply::json(json!({ "version": "2.1.0", "commitTag": "v3.4.1" })),
+        ),
+        (
+            "GET /api/v1/user",
+            SeerrReply::json(json!({
+                "pageInfo": { "pages": 1, "page": 1, "results": 1, "totalResults": 1 },
+                "results": [{
+                    "id": 1,
+                    "username": "tetraslam",
+                    "displayName": "tetraslam",
+                    "jellyfinUserId": ME_DASHED,
+                }]
+            })),
+        ),
+        (
+            "GET /api/v1/service/radarr",
+            SeerrReply::json(json!([{
+                "id": 0,
+                "name": "Radarr",
+                "isDefault": true,
+                "is4k": false,
+                "activeProfileId": 8,
+                "activeDirectory": "/srv/media/library/movies",
+                "apiKey": SEERR_UPSTREAM_SECRET,
+            }])),
+        ),
+        (
+            "GET /api/v1/service/radarr/0",
+            SeerrReply::json(json!({
+                "server": {
+                    "id": 0,
+                    "name": "Radarr",
+                    "isDefault": true,
+                    "is4k": false,
+                    "activeProfileId": 8,
+                    "activeDirectory": "/srv/media/library/movies",
+                },
+                "profiles": [{ "id": 8, "name": "Standard" }, { "id": 9, "name": "Cinema" }],
+                "rootFolders": [{ "path": "/srv/media/library/movies" }],
+                "apiKey": SEERR_UPSTREAM_SECRET,
+            })),
+        ),
+        (
+            "GET /api/v1/service/sonarr",
+            SeerrReply::json(json!([{
+                "id": 0,
+                "name": "Sonarr",
+                "isDefault": true,
+                "is4k": false,
+                "activeProfileId": 8,
+                "activeDirectory": "/srv/media/library/shows",
+                "apiKey": SEERR_UPSTREAM_SECRET,
+            }])),
+        ),
+        (
+            "GET /api/v1/service/sonarr/0",
+            SeerrReply::json(json!({
+                "server": {
+                    "id": 0,
+                    "name": "Sonarr",
+                    "isDefault": true,
+                    "is4k": false,
+                    "activeProfileId": 8,
+                    "activeDirectory": "/srv/media/library/shows",
+                },
+                "profiles": [{ "id": 8, "name": "Standard" }, { "id": 9, "name": "Cinema" }],
+                "rootFolders": [{ "path": "/srv/media/library/shows" }],
+                "apiKey": SEERR_UPSTREAM_SECRET,
+            })),
+        ),
+    ]
+}
+
+impl SeerrStub {
+    async fn start(extra: Vec<(&str, SeerrReply)>) -> Self {
+        let routes = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut map = routes.lock().unwrap();
+            for (key, reply) in seerr_base_routes().into_iter().chain(extra) {
+                let (method, path) = key.split_once(' ').expect("method and path");
+                map.insert((method.to_owned(), path.to_owned()), reply);
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = {
+            let routes = routes.clone();
+            let seen = seen.clone();
+            Router::new().fallback(move |req: Request<Body>| {
+                let routes = routes.clone();
+                let seen = seen.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
+                    let api_key = parts
+                        .headers
+                        .get("x-api-key")
+                        .and_then(|h| h.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    seen.lock().unwrap().push(SeerrSeen {
+                        method: parts.method.to_string(),
+                        path: parts.uri.path().to_string(),
+                        query: parts.uri.query().unwrap_or_default().to_string(),
+                        api_key,
+                        body: String::from_utf8_lossy(&bytes).into_owned(),
+                    });
+                    let key = (parts.method.to_string(), parts.uri.path().to_string());
+                    let reply = routes.lock().unwrap().get(&key).cloned();
+                    match reply {
+                        Some(reply) => {
+                            if let Some(gate) = reply.gate {
+                                gate.notified().await;
+                            }
+                            let mut builder =
+                                axum::response::Response::builder().status(reply.status);
+                            if let Some(content_type) = reply.content_type {
+                                builder = builder.header(header::CONTENT_TYPE, content_type);
+                            }
+                            builder.body(Body::from(reply.body)).unwrap()
+                        }
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            })
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            url,
+            seen,
+            routes,
+            task,
+        }
+    }
+
+    fn set(&self, route: &str, reply: SeerrReply) {
+        let (method, path) = route.split_once(' ').expect("method and path");
+        self.routes
+            .lock()
+            .unwrap()
+            .insert((method.to_owned(), path.to_owned()), reply);
+    }
+
+    fn count(&self, route: &str) -> usize {
+        let (method, path) = route.split_once(' ').expect("method and path");
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .filter(|r| r.method == method && r.path == path)
+            .count()
+    }
+
+    fn seen(&self, route: &str) -> Vec<(String, String, String)> {
+        let (method, path) = route.split_once(' ').expect("method and path");
+        let seen = self.seen.lock().unwrap();
+        seen.iter()
+            .filter(|r| r.method == method && r.path == path)
+            .map(|r| (r.query.clone(), r.api_key.clone(), r.body.clone()))
+            .collect()
+    }
+
+    fn total(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+async fn seerr_state(stub: &SeerrStub) -> TestState {
+    let state = make_test_state();
+    *state.jellyfin.write().await =
+        Some(JellyfinClient::new(&stub.url, "jellyfin-fixture-key").unwrap());
+    *state.user_id.write().await = Some(ME.into());
+    {
+        let mut cfg = state.config.write().await;
+        cfg.ecosystem.seerr_url = Some(stub.url.clone());
+        cfg.ecosystem.seerr_api_key = Some(SEERR_KEY.into());
+    }
+    state
+}
+
+fn add_tmdb_local(state: &TestState, id: &str, kind: &str, tmdb: &str) {
+    let item = MediaItem {
+        id: id.into(),
+        name: format!("Local {tmdb}"),
+        item_type: kind.into(),
+        provider_ids: [("Tmdb".to_string(), tmdb.to_string())].into(),
+        ..Default::default()
+    };
+    state
+        .db
+        .lock()
+        .unwrap()
+        .upsert_items_batch(&[item])
+        .unwrap();
+}
+
+fn seerr_movie_detail(id: i64, media_status: Option<i32>, requests: Vec<Value>) -> Value {
+    json!({
+        "id": id,
+        "mediaType": "movie",
+        "title": "The Matrix",
+        "tagline": "Welcome to the Real World.",
+        "releaseDate": "1999-03-31",
+        "overview": "A computer hacker learns the truth.",
+        "posterPath": "/matrix.jpg",
+        "backdropPath": "/matrix_bg.jpg",
+        "voteAverage": 8.2,
+        "runtime": 136,
+        "status": "Released",
+        "genres": [{ "name": "Action" }, { "name": "Science Fiction" }],
+        "credits": {
+            "cast": [{ "name": "Keanu Reeves" }],
+            "crew": [{ "job": "Director", "name": "Lana Wachowski" }]
+        },
+        "mediaInfo": {
+            "id": 9000 + id,
+            "tmdbId": id,
+            "status": media_status,
+            "jellyfinMediaId": "wrong-upstream-jf-id",
+            "requests": requests,
+        }
+    })
+}
+
+fn seerr_tv_detail(id: i64, seasons: &[(i32, Option<i32>)], requests: Vec<Value>) -> Value {
+    let metadata: Vec<Value> = seasons
+        .iter()
+        .map(|(number, _)| {
+            json!({
+                "seasonNumber": number,
+                "name": if *number == 0 { "Specials".to_string() } else { format!("Season {number}") },
+                "episodeCount": 10,
+                "airDate": "2020-01-01"
+            })
+        })
+        .collect();
+    let states: Vec<Value> = seasons
+        .iter()
+        .filter_map(|(number, status)| {
+            status.map(|code| json!({ "seasonNumber": number, "status": code }))
+        })
+        .collect();
+    json!({
+        "id": id,
+        "mediaType": "tv",
+        "name": "Fixture Show",
+        "firstAirDate": "2019-04-06",
+        "posterPath": "/show.jpg",
+        "seasons": metadata,
+        "mediaInfo": {
+            "id": 7000 + id,
+            "tmdbId": id,
+            "status": 4,
+            "seasons": states,
+            "requests": requests
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seerr_request_row(
+    id: i64,
+    kind: &str,
+    tmdb_id: i64,
+    request_status: i32,
+    media_status: Option<i32>,
+    owner_id: Option<i64>,
+    owner_name: &str,
+    seasons: &[i32],
+) -> Value {
+    let mut media = json!({
+        "id": 9000 + id,
+        "mediaType": kind,
+        "tmdbId": tmdb_id,
+        "status": media_status,
+        "title": format!("Title {tmdb_id}"),
+        "releaseDate": "2024-01-01",
+        "posterPath": "/poster.jpg",
+    });
+    if kind == "tv" {
+        media["firstAirDate"] = json!("2024-01-01");
+        media["name"] = json!(format!("Title {tmdb_id}"));
+        media.as_object_mut().unwrap().remove("title");
+    }
+    json!({
+        "id": id,
+        "status": request_status,
+        "createdAt": "2026-12-01T12:00:00.000Z",
+        "requestedBy": { "id": owner_id, "displayName": owner_name },
+        "type": kind,
+        "seasons": seasons.iter().map(|s| json!({ "seasonNumber": s })).collect::<Vec<_>>(),
+        "media": media,
+    })
+}
+
+fn seerr_created_summary(
+    id: i64,
+    kind: &str,
+    tmdb_id: i64,
+    request_status: i32,
+    seasons: &[i32],
+) -> Value {
+    json!({
+        "id": id,
+        "status": request_status,
+        "createdAt": "2026-12-29T08:00:00.000Z",
+        "requestedBy": { "id": 1, "displayName": "tetraslam" },
+        "seasons": seasons.iter().map(|s| json!({ "seasonNumber": s })).collect::<Vec<_>>(),
+        "media": { "id": 9999, "tmdbId": tmdb_id, "status": 2, "mediaType": kind }
+    })
+}
+
+#[tokio::test]
+async fn seerr_status_reports_active_unlinked_and_disconnected_without_secrets() {
+    let stub = SeerrStub::start(vec![]).await;
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+    let (status, body) = json_resp(&app, get_req("/seerr/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["configured"], true);
+    assert_eq!(body["active"], true);
+    assert_eq!(body["version"], "2.1.0");
+    assert_eq!(body["source"], "config");
+    assert_eq!(body["seerr_user_id"], 1);
+    assert!(body["error"].is_null());
+    assert!(!body.to_string().contains(SEERR_KEY));
+    let user = stub.seen("GET /api/v1/user");
+    assert_eq!(user.len(), 1);
+    assert_eq!(user[0].1, SEERR_KEY);
+
+    // Unlinked: verified access but no Jellyfin account match.
+    stub.set(
+        "GET /api/v1/user",
+        SeerrReply::json(json!({
+            "pageInfo": { "pages": 1, "page": 1, "results": 1, "totalResults": 1 },
+            "results": [{
+                "id": 2,
+                "username": "someone",
+                "displayName": "someone",
+                "jellyfinUserId": "33333333-3333-4333-8333-333333333333",
+            }]
+        })),
+    );
+    let unlinked = seerr_state(&stub).await;
+    let app = api::router(unlinked.clone());
+    let (status, body) = json_resp(&app, get_req("/seerr/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["configured"], true);
+    assert!(body["seerr_user_id"].is_null());
+    assert!(body["error"].as_str().unwrap().contains("linked"));
+    assert!(!body.to_string().contains(SEERR_KEY));
+
+    // Disconnected: status endpoint fails; public status alone never claims access.
+    stub.set(
+        "GET /api/v1/status",
+        SeerrReply::status(500, json!({ "error": "boom" })),
+    );
+    let down = seerr_state(&stub).await;
+    let app = api::router(down.clone());
+    let (status, body) = json_resp(&app, get_req("/seerr/status")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["active"], false);
+    assert!(body["version"].is_null());
+    assert!(body["error"].as_str().unwrap().contains("500"));
+    assert!(!body.to_string().contains(SEERR_KEY));
+}
+
+#[tokio::test]
+async fn seerr_discover_search_detail_requests_and_profiles_enrich_from_local_catalog() {
+    let stub = SeerrStub::start(vec![
+        (
+            "GET /api/v1/discover/trending",
+            SeerrReply::json(json!({ "results": [
+                { "id": 603, "mediaType": "movie", "title": "The Matrix", "releaseDate": "1999-03-31", "posterPath": "/matrix.jpg", "mediaInfo": { "status": 5, "jellyfinMediaId": "wrong" } },
+                { "id": 10, "mediaType": "person", "name": "Keanu Reeves" }
+            ] })),
+        ),
+        (
+            "GET /api/v1/discover/movies",
+            SeerrReply::json(json!({ "results": [
+                { "id": 603, "mediaType": "movie", "title": "The Matrix", "releaseDate": "1999-03-31", "posterPath": "/matrix.jpg", "mediaInfo": { "status": 5 } }
+            ] })),
+        ),
+        (
+            "GET /api/v1/discover/tv",
+            SeerrReply::json(json!({ "results": [
+                { "id": 1399, "mediaType": "tv", "name": "Fixture Show", "firstAirDate": "2019-04-06", "posterPath": "/show.jpg", "mediaInfo": { "status": 2 } }
+            ] })),
+        ),
+        (
+            "GET /api/v1/discover/movies/upcoming",
+            SeerrReply::json(json!({ "results": [
+                { "id": 604, "mediaType": "movie", "title": "Upcoming", "releaseDate": "2027-01-01", "mediaInfo": {} }
+            ] })),
+        ),
+        (
+            "GET /api/v1/discover/tv/upcoming",
+            SeerrReply::json(json!({ "results": [
+                { "id": 1400, "mediaType": "tv", "name": "Future Show", "firstAirDate": "2027-02-02", "mediaInfo": {} }
+            ] })),
+        ),
+        (
+            "GET /api/v1/search",
+            SeerrReply::json(json!({ "results": [
+                { "id": 603, "mediaType": "movie", "title": "The Matrix", "releaseDate": "1999-03-31", "posterPath": "/matrix.jpg", "mediaInfo": { "status": 5, "jellyfinMediaId": "wrong" } },
+                { "id": 10, "mediaType": "person", "name": "Keanu Reeves" },
+                { "id": 1399, "mediaType": "tv", "name": "Fixture Show", "firstAirDate": "2019-04-06", "posterPath": "/show.jpg", "mediaInfo": { "status": 2 } }
+            ] })),
+        ),
+        (
+            "GET /api/v1/movie/603",
+            SeerrReply::json(seerr_movie_detail(
+                603,
+                None,
+                vec![json!({
+                    "id": 7,
+                    "status": 1,
+                    "createdAt": "2026-12-01T00:00:00.000Z",
+                    "requestedBy": { "id": 1, "displayName": "tetraslam" },
+                    "seasons": []
+                })],
+            )),
+        ),
+        (
+            "GET /api/v1/movie/603/similar",
+            SeerrReply::json(json!({ "results": [
+                { "id": 604, "mediaType": "movie", "title": "Similar", "posterPath": "/sim.jpg", "mediaInfo": { "status": 1 } }
+            ] })),
+        ),
+        (
+            "GET /api/v1/request",
+            SeerrReply::json(json!({ "results": [
+                seerr_request_row(102, "movie", 604, 2, Some(2), Some(1), "tetraslam", &[]),
+                seerr_request_row(101, "movie", 603, 1, Some(2), Some(1), "tetraslam", &[]),
+            ] })),
+        ),
+    ])
+    .await;
+    let state = seerr_state(&stub).await;
+    add_tmdb_local(&state, "local-603", "Movie", "603");
+    add_tmdb_local(&state, "local-604", "Movie", "604");
+    add_tmdb_local(&state, "local-show", "Series", "1399");
+    let app = api::router(state.clone());
+
+    // Discover: all five shelves, local enrichment, no people, no secret leakage.
+    let (status, discover) = json_resp(&app, get_req("/seerr/discover")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(discover["status"]["active"], true);
+    assert_eq!(discover["trending"][0]["id"], 603);
+    assert_eq!(discover["trending"][0]["jellyfin_media_id"], "local-603");
+    assert_eq!(discover["trending"][0]["is_in_library"], true);
+    assert_eq!(discover["trending"].as_array().unwrap().len(), 1);
+    assert_eq!(discover["movies"][0]["jellyfin_media_id"], "local-603");
+    assert_eq!(discover["tv"][0]["jellyfin_media_id"], "local-show");
+    assert_eq!(
+        discover["upcoming_movies"][0]["jellyfin_media_id"],
+        "local-604"
+    );
+    assert_eq!(discover["upcoming_tv"][0]["jellyfin_media_id"], Value::Null);
+    assert_eq!(discover["upcoming_tv"][0]["is_in_library"], false);
+    assert!(!discover.to_string().contains(SEERR_KEY));
+    let after_first = stub.total();
+    let (status, cached) = json_resp(&app, get_req("/seerr/discover")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cached, discover);
+    assert_eq!(stub.total(), after_first, "bundle cached");
+    add_tmdb_local(&state, "new-show", "Series", "1400");
+    let (_, after_sync) = json_resp(&app, get_req("/seerr/discover")).await;
+    assert_eq!(
+        after_sync["upcoming_tv"][0]["jellyfin_media_id"],
+        "new-show"
+    );
+    assert_eq!(after_sync["upcoming_tv"][0]["is_in_library"], true);
+    assert_eq!(stub.total(), after_first, "sync must not refetch shelves");
+    let (status, refreshed) = json_resp(&app, get_req("/seerr/discover?refresh=1")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(refreshed["trending"][0]["id"], 603);
+    assert_eq!(stub.count("GET /api/v1/discover/trending"), 2);
+    let (status, err) = json_resp(&app, get_req("/seerr/discover?refresh=maybe")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "invalid_input");
+
+    // Direct search and shared local-first search.
+    let (status, results) = json_resp(&app, get_req("/seerr/search?q=%20matrix%20")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(results.as_array().unwrap().len(), 2);
+    assert_eq!(results[0]["id"], 603);
+    assert_eq!(results[0]["jellyfin_media_id"], "local-603");
+    assert_eq!(results[1]["id"], 1399);
+    assert_eq!(results[1]["jellyfin_media_id"], "local-show");
+    let search_seen = stub.seen("GET /api/v1/search");
+    assert_eq!(search_seen.len(), 1);
+    assert!(search_seen[0].0.contains("query=matrix"));
+    assert!(search_seen[0].0.contains("page=1"));
+    let before = stub.count("GET /api/v1/search");
+    let (status, local) = json_resp(&app, get_req("/search?q=arriv&seerr=true")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(local["local"][0]["id"], "mov1");
+    assert_eq!(local["seerr"][0]["id"], 603);
+    assert!(local.get("seerr_error").is_none());
+    let after_remote = stub.count("GET /api/v1/search");
+    assert_eq!(after_remote, before + 1);
+    let (status, local_only) = json_resp(&app, get_req("/search?q=arriv&seerr=false")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(local_only["seerr"], json!([]));
+    assert_eq!(stub.count("GET /api/v1/search"), after_remote);
+    let (status, blank) = json_resp(&app, get_req("/search?q=%20%20&seerr=true")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(blank["seerr"], json!([]));
+    assert_eq!(stub.count("GET /api/v1/search"), after_remote);
+
+    for path in [
+        "/seerr/search?q=",
+        "/seerr/search?q=%20%20",
+        "/seerr/search?q=matrix&page=0",
+        "/seerr/search?q=matrix&page=501",
+        "/seerr/search?q=matrix&page=abc",
+    ] {
+        let (status, err) = json_resp(&app, get_req(path)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(err["code"], "invalid_input", "{path}");
+    }
+    let long_query = "x".repeat(257);
+    let (status, err) = json_resp(&app, get_req(&format!("/seerr/search?q={long_query}"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "invalid_input");
+    assert_eq!(stub.count("GET /api/v1/search"), after_remote);
+
+    // Detail + concurrent profiles, flat DTO plus profiles and similar enrichment.
+    let (status, detail) = json_resp(&app, get_req("/seerr/detail/movie/603")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["id"], 603);
+    assert_eq!(detail["title"], "The Matrix");
+    assert_eq!(detail["year"], "1999");
+    assert_eq!(detail["runtime_mins"], 136);
+    assert_eq!(detail["jellyfin_media_id"], "local-603");
+    assert_eq!(detail["genres"][0], "Action");
+    assert_eq!(detail["cast"][0], "Keanu Reeves");
+    assert_eq!(detail["directors"][0], "Lana Wachowski");
+    assert_eq!(detail["requests"][0]["id"], 7);
+    assert_eq!(detail["requests"][0]["request_status"], 1);
+    assert_eq!(detail["requests"][0]["can_remove"], true);
+    assert_eq!(detail["similar"][0]["id"], 604);
+    assert_eq!(detail["similar"][0]["jellyfin_media_id"], "local-604");
+    assert_eq!(detail["similar"][0]["is_in_library"], true);
+    assert_eq!(detail["profiles"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["profiles"][0]["server_id"], 0);
+    assert_eq!(detail["profiles"][0]["profile_id"], 8);
+    assert_eq!(detail["profiles"][0]["name"], "Standard");
+    assert_eq!(detail["profiles"][0]["is_default"], true);
+    assert_eq!(detail["profiles"][0]["is_4k"], false);
+    assert_eq!(detail["profiles"][1]["is_default"], false);
+    assert!(detail["profiles"][0].get("root_folder").is_none());
+    assert!(detail.get("profiles_error").is_none());
+    let detail_text = detail.to_string();
+    assert!(!detail_text.contains("/srv/media"));
+    assert!(!detail_text.contains(SEERR_UPSTREAM_SECRET));
+    assert!(!detail_text.contains(SEERR_KEY));
+
+    let before_invalid = stub.total();
+    for path in [
+        "/seerr/detail/person/603",
+        "/seerr/detail/movie/0",
+        "/seerr/detail/movie/-1",
+        "/seerr/detail/movie/abc",
+        "/seerr/detail/movie/1.5",
+    ] {
+        let (status, err) = json_resp(&app, get_req(path)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(err["code"], "invalid_input", "{path}");
+    }
+    assert_eq!(stub.total(), before_invalid);
+
+    // Profiles route, both kinds, with root_folder suppressed.
+    let (status, movie_profiles) = json_resp(&app, get_req("/seerr/profiles/movie")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(movie_profiles.as_array().unwrap().len(), 2);
+    assert!(movie_profiles[0].get("root_folder").is_none());
+    assert!(!movie_profiles.to_string().contains("/srv/media"));
+    assert!(!movie_profiles.to_string().contains(SEERR_UPSTREAM_SECRET));
+    let (status, tv_profiles) = json_resp(&app, get_req("/seerr/profiles/tv")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tv_profiles.as_array().unwrap().len(), 2);
+    let before_invalid = stub.total();
+    for path in [
+        "/seerr/profiles/person",
+        "/seerr/profiles/Movie",
+        "/seerr/profiles/movies",
+    ] {
+        let (status, err) = json_resp(&app, get_req(path)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(err["code"], "invalid_input");
+    }
+    assert_eq!(stub.total(), before_invalid);
+
+    // Requests: newest-first rows, request IDs separate from TMDB IDs, local enrichment.
+    let (status, rows) = json_resp(&app, get_req("/seerr/requests?filter=all&take=50")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["id"], 102);
+    assert_eq!(rows[0]["tmdb_id"], 604);
+    assert_eq!(rows[0]["requested_by_id"], 1);
+    assert_eq!(rows[0]["requested_by"], "tetraslam");
+    assert_eq!(rows[0]["can_remove"], true);
+    assert_eq!(rows[0]["jellyfin_media_id"], "local-604");
+    assert!(rows[0]["download_progress"].is_null());
+    assert_eq!(rows[1]["id"], 101);
+    assert_eq!(rows[1]["jellyfin_media_id"], "local-603");
+    let req_seen = stub.seen("GET /api/v1/request");
+    assert_eq!(req_seen.len(), 1);
+    assert!(req_seen[0].0.contains("take=50"));
+    assert!(req_seen[0].0.contains("sort=added"));
+    assert!(req_seen[0].0.contains("filter=all"));
+
+    let (status, _) = json_resp(&app, get_req("/seerr/requests?filter=pending&take=2")).await;
+    assert_eq!(status, StatusCode::OK);
+    let req_seen = stub.seen("GET /api/v1/request");
+    assert_eq!(req_seen.len(), 2);
+    assert!(req_seen[1].0.contains("take=2"));
+    assert!(req_seen[1].0.contains("filter=pending"));
+    for path in [
+        "/seerr/requests?filter=bogus",
+        "/seerr/requests?take=0",
+        "/seerr/requests?take=101",
+        "/seerr/requests?take=abc",
+    ] {
+        let (status, err) = json_resp(&app, get_req(path)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(err["code"], "invalid_input");
+    }
+    assert_eq!(stub.seen("GET /api/v1/request").len(), 2);
+}
+
+#[tokio::test]
+async fn seerr_detail_keeps_profiles_retryable_and_warns_safely() {
+    let stub = SeerrStub::start(vec![
+        (
+            "GET /api/v1/movie/603",
+            SeerrReply::json(seerr_movie_detail(603, None, vec![])),
+        ),
+        (
+            "GET /api/v1/movie/603/similar",
+            SeerrReply::json(json!({ "results": [] })),
+        ),
+        (
+            "GET /api/v1/service/radarr",
+            SeerrReply::status(500, json!({ "error": "boom" })),
+        ),
+    ])
+    .await;
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+    let (status, detail) = json_resp(&app, get_req("/seerr/detail/movie/603")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["title"], "The Matrix");
+    assert_eq!(detail["profiles"], json!([]));
+    let warning = detail["profiles_error"].as_str().unwrap();
+    assert!(warning.contains("500"));
+    assert!(!warning.contains(SEERR_UPSTREAM_SECRET));
+    assert!(!detail.to_string().contains(SEERR_KEY));
+
+    // Success is cached; the failed profile fetch was not. Fixing the service retries it.
+    stub.set(
+        "GET /api/v1/service/radarr",
+        SeerrReply::json(json!([{
+            "id": 0,
+            "isDefault": true,
+            "is4k": false,
+            "activeProfileId": 8,
+            "activeDirectory": "/srv/media/library/movies",
+        }])),
+    );
+    let (status, retried) = json_resp(&app, get_req("/seerr/detail/movie/603")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retried["profiles"].as_array().unwrap().len(), 2);
+    assert!(retried.get("profiles_error").is_none());
+    assert_eq!(stub.count("GET /api/v1/movie/603"), 1, "detail cached");
+    assert_eq!(stub.count("GET /api/v1/service/radarr"), 2);
+}
+
+#[tokio::test]
+async fn seerr_search_failures_are_explicit_directly_and_reported_in_local_search() {
+    let stub = SeerrStub::start(vec![(
+        "GET /api/v1/search",
+        SeerrReply::status(500, json!({ "error": format!("boom {SEERR_KEY}") })),
+    )])
+    .await;
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+
+    let (status, err) = json_resp(&app, get_req("/seerr/search?q=matrix")).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(err["code"], "upstream_error");
+    assert_eq!(err["error"], "Seerr returned HTTP 500");
+    assert!(!err.to_string().contains(SEERR_KEY));
+    assert!(!err.to_string().contains("boom"));
+
+    let (status, body) = json_resp(&app, get_req("/search?q=arriv&seerr=true")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["local"][0]["id"], "mov1");
+    assert_eq!(body["seerr"], json!([]));
+    assert_eq!(body["seerr_error"], "Seerr returned HTTP 500");
+    assert!(!body.to_string().contains(SEERR_KEY));
+    let searches = stub.count("GET /api/v1/search");
+    let (status, body) = json_resp(&app, get_req("/search?q=arriv&seerr=false")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["seerr"], json!([]));
+    assert!(body.get("seerr_error").is_none());
+    assert_eq!(stub.count("GET /api/v1/search"), searches);
+
+    // Malformed upstream success is an explicit upstream failure, not empty success.
+    stub.set("GET /api/v1/search", SeerrReply::text(200, "not json"));
+    let fresh = seerr_state(&stub).await;
+    let app = api::router(fresh.clone());
+    let (status, err) = json_resp(&app, get_req("/seerr/search?q=matrix")).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(err["code"], "upstream_error");
+    assert_eq!(err["error"], "Invalid Seerr response");
+}
+
+#[tokio::test]
+async fn seerr_post_request_validates_fields_serializes_duplicates_and_emits_once() {
+    let summary = seerr_created_summary(101, "movie", 603, 1, &[]);
+    let stub = SeerrStub::start(vec![
+        (
+            "GET /api/v1/movie/603",
+            SeerrReply::json(seerr_movie_detail(603, None, vec![])),
+        ),
+        (
+            "POST /api/v1/request",
+            SeerrReply::status(201, summary.clone()),
+        ),
+    ])
+    .await;
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+
+    // Warm the detail cache so the mutation invalidation is observable.
+    let (status, _) = json_resp(&app, get_req("/seerr/detail/movie/603")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stub.count("GET /api/v1/movie/603"), 1);
+
+    let events = state.events.subscribe();
+    let (status, created) = json_resp(
+        &app,
+        post_req(
+            "/seerr/request",
+            json!({ "media_type": "movie", "tmdb_id": 603, "root_folder": null }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["id"], 101);
+    assert_eq!(created["request_status"], 1);
+    assert_eq!(created["requested_by"], "tetraslam");
+    assert!(created["can_remove"].as_bool().unwrap());
+    let posts = stub.seen("POST /api/v1/request");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&posts[0].2).unwrap(),
+        json!({ "mediaType": "movie", "mediaId": 603, "userId": 1 })
+    );
+    assert_eq!(posts[0].1, SEERR_KEY);
+    assert!(!created.to_string().contains(SEERR_KEY));
+
+    let mut events = events;
+    let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.kind, "seerr.updated");
+    assert_eq!(
+        ev.payload,
+        json!({ "action": "created", "request_id": 101 })
+    );
+    assert!(!ev.payload.to_string().contains(SEERR_KEY));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+
+    // Mutation invalidated detail, so the next read goes upstream again.
+    let (status, _) = json_resp(&app, get_req("/seerr/detail/movie/603")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stub.count("GET /api/v1/movie/603"), 3);
+
+    let before = stub.count("POST /api/v1/request");
+    for body in [
+        json!({ "media_type": "movie", "tmdb_id": 603, "user_id": 2 }),
+        json!({ "media_type": "movie", "tmdb_id": 603, "root_folder": "/movies" }),
+        json!({ "media_type": "movie", "tmdb_id": 603, "seasons": [1] }),
+        json!({ "media_type": "person", "tmdb_id": 603 }),
+        json!({ "media_type": "Movie", "tmdb_id": 603 }),
+        json!({ "media_type": "movie", "tmdb_id": 0 }),
+        json!({ "media_type": "movie", "tmdb_id": 603, "server_id": -1 }),
+        json!({ "media_type": "movie", "tmdb_id": 603, "profile_id": 0 }),
+        json!({ "media_type": "movie", "tmdb_id": 603, "seasons": [] }),
+        json!({ "media_type": "tv", "tmdb_id": 1399, "seasons": [] }),
+        json!({ "media_type": "tv", "tmdb_id": 1399, "seasons": [1, 1] }),
+        json!({ "media_type": "tv", "tmdb_id": 1399, "seasons": [0] }),
+        json!({ "tmdb_id": 603 }),
+    ] {
+        let (status, err) = json_resp(&app, post_req("/seerr/request", body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(err["code"], "invalid_input", "{body}");
+        assert!(!err.to_string().contains(SEERR_KEY));
+    }
+    let (status, _) = json_resp(&app, post_req("/seerr/request", json!({ "bad": true }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(stub.count("POST /api/v1/request"), before);
+}
+
+#[tokio::test]
+async fn seerr_tv_request_sorts_explicit_seasons_and_rejects_stale_choices() {
+    let detail = seerr_tv_detail(
+        1399,
+        &[
+            (0, Some(5)),
+            (1, Some(5)),
+            (2, Some(2)),
+            (3, Some(1)),
+            (4, Some(4)),
+            (5, None),
+        ],
+        vec![json!({
+            "id": 60,
+            "status": 2,
+            "createdAt": "2026-12-01T00:00:00.000Z",
+            "requestedBy": { "id": 1, "displayName": "tetraslam" },
+            "seasons": [{ "seasonNumber": 5 }]
+        })],
+    );
+    let stub = SeerrStub::start(vec![
+        ("GET /api/v1/tv/1399", SeerrReply::json(detail)),
+        (
+            "POST /api/v1/request",
+            SeerrReply::status(201, seerr_created_summary(200, "tv", 1399, 1, &[3, 4])),
+        ),
+    ])
+    .await;
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+
+    let (status, created) = json_resp(
+        &app,
+        post_req(
+            "/seerr/request",
+            json!({ "media_type": "tv", "tmdb_id": 1399, "seasons": [4, 3] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["id"], 200);
+    assert_eq!(created["seasons"], json!([3, 4]));
+    let posts = stub.seen("POST /api/v1/request");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&posts[0].2).unwrap(),
+        json!({ "mediaType": "tv", "mediaId": 1399, "userId": 1, "seasons": [3, 4] })
+    );
+
+    for (body, expected) in [
+        (
+            json!({ "media_type": "tv", "tmdb_id": 1399, "seasons": [1] }),
+            409,
+        ),
+        (
+            json!({ "media_type": "tv", "tmdb_id": 1399, "seasons": [2] }),
+            409,
+        ),
+        (
+            json!({ "media_type": "tv", "tmdb_id": 1399, "seasons": [5] }),
+            409,
+        ),
+        (
+            json!({ "media_type": "tv", "tmdb_id": 1399, "seasons": [6] }),
+            400,
+        ),
+    ] {
+        let (status, err) = json_resp(&app, post_req("/seerr/request", body.clone())).await;
+        assert_eq!(status.as_u16(), expected, "{body}: {err}");
+    }
+    assert_eq!(stub.count("POST /api/v1/request"), 1);
+}
+
+#[tokio::test]
+async fn seerr_tv_request_omitted_seasons_requests_all_missing_regular_seasons() {
+    let detail = seerr_tv_detail(
+        1399,
+        &[
+            (0, Some(5)),
+            (1, Some(5)),
+            (2, Some(2)),
+            (3, Some(1)),
+            (4, Some(4)),
+            (5, None),
+        ],
+        vec![json!({
+            "id": 60,
+            "status": 2,
+            "createdAt": "2026-12-01T00:00:00.000Z",
+            "requestedBy": { "id": 1, "displayName": "tetraslam" },
+            "seasons": [{ "seasonNumber": 5 }]
+        })],
+    );
+    let stub = SeerrStub::start(vec![
+        ("GET /api/v1/tv/1399", SeerrReply::json(detail)),
+        (
+            "POST /api/v1/request",
+            SeerrReply::status(201, seerr_created_summary(201, "tv", 1399, 1, &[3, 4])),
+        ),
+    ])
+    .await;
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+    let (status, created) = json_resp(
+        &app,
+        post_req(
+            "/seerr/request",
+            json!({ "media_type": "tv", "tmdb_id": 1399 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["seasons"], json!([3, 4]));
+    let posts = stub.seen("POST /api/v1/request");
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&posts[0].2).unwrap(),
+        json!({ "mediaType": "tv", "mediaId": 1399, "userId": 1, "seasons": [3, 4] })
+    );
+}
+
+#[tokio::test]
+async fn seerr_post_duplicate_creation_is_single_flight_and_disconnect_safe() {
+    let gate = Arc::new(Notify::new());
+    let stub = SeerrStub::start(vec![
+        (
+            "GET /api/v1/movie/603",
+            SeerrReply::json(seerr_movie_detail(603, None, vec![])),
+        ),
+        (
+            "POST /api/v1/request",
+            SeerrReply::status(201, seerr_created_summary(101, "movie", 603, 1, &[]))
+                .gated(gate.clone()),
+        ),
+    ])
+    .await;
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+    let mut events = state.events.subscribe();
+
+    let first = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            json_resp(
+                &app,
+                post_req(
+                    "/seerr/request",
+                    json!({ "media_type": "movie", "tmdb_id": 603 }),
+                ),
+            )
+            .await
+        })
+    };
+    eventually("first POST reaches upstream", || {
+        (stub.count("POST /api/v1/request") == 1).then_some(())
+    })
+    .await;
+    let (status, err) = json_resp(
+        &app,
+        post_req(
+            "/seerr/request",
+            json!({ "media_type": "movie", "tmdb_id": 603 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "conflict");
+    assert_eq!(stub.count("POST /api/v1/request"), 1);
+
+    // Dropping the first caller (disconnect) must not stop completion handling.
+    first.abort();
+    let _ = first.await;
+    gate.notify_one();
+    let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.kind, "seerr.updated");
+    assert_eq!(ev.payload["action"], "created");
+    assert_eq!(ev.payload["request_id"], 101);
+    // The guard is released once the detached task finishes and cache was invalidated.
+    stub.set(
+        "POST /api/v1/request",
+        SeerrReply::status(201, seerr_created_summary(102, "movie", 603, 1, &[])),
+    );
+    let (status, _) = json_resp(
+        &app,
+        post_req(
+            "/seerr/request",
+            json!({ "media_type": "movie", "tmdb_id": 603 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(stub.count("POST /api/v1/request"), 2);
+    let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.payload["request_id"], 102);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn seerr_write_conflicts_and_unlinked_requests_emit_nothing() {
+    let stub = SeerrStub::start(vec![
+        (
+            "GET /api/v1/movie/603",
+            SeerrReply::json(seerr_movie_detail(603, Some(5), vec![])),
+        ),
+        (
+            "GET /api/v1/movie/604",
+            SeerrReply::json(seerr_movie_detail(604, None, vec![])),
+        ),
+        (
+            "POST /api/v1/request",
+            SeerrReply::status(201, seerr_created_summary(101, "movie", 604, 1, &[])),
+        ),
+    ])
+    .await;
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+    let mut events = state.events.subscribe();
+
+    let (status, err) = json_resp(
+        &app,
+        post_req(
+            "/seerr/request",
+            json!({ "media_type": "movie", "tmdb_id": 603 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "conflict");
+    assert_eq!(stub.count("POST /api/v1/request"), 0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+
+    // Malformed success is not a receipt, emits nothing, and evicts cached reads.
+    stub.set(
+        "GET /api/v1/movie/604",
+        SeerrReply::json(seerr_movie_detail(604, None, vec![])),
+    );
+    stub.set(
+        "POST /api/v1/request",
+        SeerrReply::json(json!({ "unexpected": true })),
+    );
+    let (status, err) = json_resp(
+        &app,
+        post_req(
+            "/seerr/request",
+            json!({ "media_type": "movie", "tmdb_id": 604 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(err["code"], "upstream_error");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+
+    // Unlinked identity fails closed before any POST.
+    stub.set(
+        "GET /api/v1/user",
+        SeerrReply::json(json!({
+            "pageInfo": { "pages": 1, "page": 1, "results": 0, "totalResults": 0 },
+            "results": []
+        })),
+    );
+    let unlinked = seerr_state(&stub).await;
+    let app = api::router(unlinked.clone());
+    let before = stub.count("POST /api/v1/request");
+    let (status, err) = json_resp(
+        &app,
+        post_req(
+            "/seerr/request",
+            json!({ "media_type": "movie", "tmdb_id": 604 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err["code"], "unlinked");
+    assert_eq!(stub.count("POST /api/v1/request"), before);
+}
+
+#[tokio::test]
+async fn seerr_delete_requires_fresh_owned_pending_or_approved_request() {
+    let stub = SeerrStub::start(vec![
+        ("DELETE /api/v1/request/101", SeerrReply::empty(204)),
+        (
+            "GET /api/v1/request",
+            SeerrReply::json(json!({ "results": [
+                seerr_request_row(101, "movie", 603, 1, Some(2), Some(1), "tetraslam", &[])
+            ] })),
+        ),
+    ])
+    .await;
+
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+    let mut events = state.events.subscribe();
+    let (status, body) = json_resp(&app, delete_req("/seerr/request/101")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "id": 101, "cancelled": true }));
+    let deletes = stub.seen("DELETE /api/v1/request/101");
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].1, SEERR_KEY);
+    assert!(deletes[0].2.is_empty());
+    let list = stub.seen("GET /api/v1/request");
+    assert!(list[0].0.contains("take=100"));
+    assert!(list[0].0.contains("filter=all"));
+    let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev.kind, "seerr.updated");
+    assert_eq!(
+        ev.payload,
+        json!({ "action": "cancelled", "request_id": 101 })
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+
+    // Approved, partial, and pending media requests owned by the linked account are removable.
+    for (request_status, media_status) in [(1, None), (1, Some(1)), (2, Some(2)), (2, Some(4))] {
+        stub.set(
+            "GET /api/v1/request",
+            SeerrReply::json(json!({ "results": [
+                seerr_request_row(101, "movie", 603, request_status, media_status, Some(1), "tetraslam", &[])
+            ] })),
+        );
+        let fresh = seerr_state(&stub).await;
+        let app = api::router(fresh.clone());
+        let before = stub.count("DELETE /api/v1/request/101");
+        let (status, body) = json_resp(&app, delete_req("/seerr/request/101")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{request_status}/{media_status:?}: {body}"
+        );
+        assert_eq!(stub.count("DELETE /api/v1/request/101"), before + 1);
+    }
+
+    let cases: Vec<(&str, Value, u16, &str)> = vec![
+        (
+            "available",
+            seerr_request_row(101, "movie", 603, 1, Some(5), Some(1), "tetraslam", &[]),
+            409,
+            "conflict",
+        ),
+        (
+            "foreign owner",
+            seerr_request_row(101, "movie", 603, 1, Some(2), Some(2), "bob", &[]),
+            403,
+            "forbidden",
+        ),
+        (
+            "missing owner",
+            {
+                let mut row = seerr_request_row(101, "movie", 603, 1, Some(2), None, "", &[]);
+                row["requestedBy"] = json!({});
+                row
+            },
+            403,
+            "forbidden",
+        ),
+        (
+            "unknown request",
+            seerr_request_row(999, "movie", 603, 1, Some(2), Some(1), "tetraslam", &[]),
+            404,
+            "not_found",
+        ),
+    ];
+    for (label, row, expected, code) in cases {
+        stub.set(
+            "GET /api/v1/request",
+            SeerrReply::json(json!({ "results": [row] })),
+        );
+        let fresh = seerr_state(&stub).await;
+        let app = api::router(fresh.clone());
+        let before = stub.count("DELETE /api/v1/request/101");
+        let (status, err) = json_resp(&app, delete_req("/seerr/request/101")).await;
+        assert_eq!(status.as_u16(), expected, "{label}: {err}");
+        assert_eq!(err["code"], code, "{label}: {err}");
+        assert_eq!(stub.count("DELETE /api/v1/request/101"), before, "{label}");
+        assert!(!err.to_string().contains(SEERR_KEY));
+    }
+
+    // Invalid request IDs never touch Seerr.
+    let before_total = stub.total();
+    for path in [
+        "/seerr/request/0",
+        "/seerr/request/-1",
+        "/seerr/request/abc",
+        "/seerr/request/1.5",
+    ] {
+        let (status, err) = json_resp(&app, delete_req(path)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(err["code"], "invalid_input", "{path}");
+    }
+    assert_eq!(stub.total(), before_total);
+
+    // Unlinked identity refuses deletion without a DELETE attempt.
+    stub.set(
+        "GET /api/v1/user",
+        SeerrReply::json(json!({
+            "pageInfo": { "pages": 1, "page": 1, "results": 0, "totalResults": 0 },
+            "results": []
+        })),
+    );
+    let unlinked = seerr_state(&stub).await;
+    let app = api::router(unlinked.clone());
+    let before = stub.count("DELETE /api/v1/request/101");
+    let (status, err) = json_resp(&app, delete_req("/seerr/request/101")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(err["code"], "unlinked");
+    assert_eq!(stub.count("DELETE /api/v1/request/101"), before);
+
+    // Upstream delete conflict maps to 409 and emits nothing.
+    stub.set("GET /api/v1/user", seerr_base_user());
+    stub.set(
+        "GET /api/v1/request",
+        SeerrReply::json(json!({ "results": [
+            seerr_request_row(101, "movie", 603, 1, Some(2), Some(1), "tetraslam", &[])
+        ] })),
+    );
+    stub.set(
+        "DELETE /api/v1/request/101",
+        SeerrReply::status(409, json!({ "error": "race" })),
+    );
+    let conflict = seerr_state(&stub).await;
+    let app = api::router(conflict.clone());
+    let mut events = conflict.events.subscribe();
+    let (status, err) = json_resp(&app, delete_req("/seerr/request/101")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "conflict");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn seerr_duplicate_cancel_is_single_flight() {
+    let gate = Arc::new(Notify::new());
+    let stub = SeerrStub::start(vec![
+        (
+            "GET /api/v1/request",
+            SeerrReply::json(json!({ "results": [
+                seerr_request_row(101, "movie", 603, 1, Some(2), Some(1), "tetraslam", &[])
+            ] })),
+        ),
+        (
+            "DELETE /api/v1/request/101",
+            SeerrReply::empty(204).gated(gate.clone()),
+        ),
+    ])
+    .await;
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+    let first = {
+        let app = app.clone();
+        tokio::spawn(async move { json_resp(&app, delete_req("/seerr/request/101")).await })
+    };
+    eventually("first DELETE reaches upstream", || {
+        (stub.count("DELETE /api/v1/request/101") == 1).then_some(())
+    })
+    .await;
+    let (status, err) = json_resp(&app, delete_req("/seerr/request/101")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["code"], "conflict");
+    assert_eq!(stub.count("DELETE /api/v1/request/101"), 1);
+    gate.notify_one();
+    let (status, body) = first.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({ "id": 101, "cancelled": true }));
+}
+
+fn delete_req(uri: &str) -> Request<Body> {
+    Request::delete(uri).body(Body::empty()).unwrap()
+}
+
+fn seerr_base_user() -> SeerrReply {
+    SeerrReply::json(json!({
+        "pageInfo": { "pages": 1, "page": 1, "results": 1, "totalResults": 1 },
+        "results": [{
+            "id": 1,
+            "username": "tetraslam",
+            "displayName": "tetraslam",
+            "jellyfinUserId": ME_DASHED,
+        }]
+    }))
+}
+
+#[tokio::test]
+async fn seerr_image_route_rejects_encoded_traversal_before_network() {
+    let state = make_test_state();
+    let app = api::router(state.clone());
+    for path in [
+        "/seerr/image",
+        "/seerr/image/",
+        "/seerr/image/w342",
+        "/seerr/image/w342/../secret.jpg",
+        "/seerr/image/w342/%2e%2e%2fsecret.jpg",
+        "/seerr/image/w999/matrix.jpg",
+        "/seerr/image/w342/matrix.exe",
+        "/seerr/image/w342/matrix.jpg?x=1",
+    ] {
+        let resp = app.clone().oneshot(get_req(path)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+        let body = to_bytes(resp.into_body(), 4096).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["code"], "invalid_image", "{path}");
+    }
 }

@@ -98,8 +98,26 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         // Clips & Ecosystem
         .route("/clips/export", post(post_clip_export))
-        .route("/seerr/search", get(get_seerr_search))
-        .route("/seerr/request", post(post_seerr_request))
+        .route("/seerr/status", get(crate::seerr_api::get_status))
+        .route("/seerr/discover", get(crate::seerr_api::get_discover))
+        .route("/seerr/search", get(crate::seerr_api::get_search))
+        .route(
+            "/seerr/detail/{media_type}/{tmdb_id}",
+            get(crate::seerr_api::get_detail),
+        )
+        .route("/seerr/requests", get(crate::seerr_api::get_requests))
+        .route(
+            "/seerr/profiles/{media_type}",
+            get(crate::seerr_api::get_profiles),
+        )
+        .route("/seerr/request", post(crate::seerr_api::post_request))
+        .route(
+            "/seerr/request/{id}",
+            delete(crate::seerr_api::delete_request),
+        )
+        .route("/seerr/image", get(crate::seerr_art::image))
+        .route("/seerr/image/", get(crate::seerr_art::image))
+        .route("/seerr/image/{*rest}", get(crate::seerr_art::image))
         .route("/bazarr/search/{item_id}", post(post_bazarr_search))
         .route("/mal/sync", post(post_mal_sync))
         // Remote Sessions (Cast) & SyncPlay
@@ -393,10 +411,22 @@ async fn update_config(
     if let Err(e) = std::fs::set_permissions(Config::path(), private) {
         tracing::warn!(error = %e, "could not make config.json private");
     }
+    if identity_changed(&current, &incoming) {
+        state.reset_identity().await;
+    }
     *current = incoming;
     drop(current);
     state.emit("config.updated", json!({}));
     Json(json!({ "ok": true })).into_response()
+}
+
+/// Changes that retire the cached Jellyfin client/user and every Seerr credential or cache.
+fn identity_changed(current: &Config, incoming: &Config) -> bool {
+    current.jellyfin_url != incoming.jellyfin_url
+        || current.jellyfin_user != incoming.jellyfin_user
+        || current.jellyfin_api_key != incoming.jellyfin_api_key
+        || current.ecosystem.seerr_url != incoming.ecosystem.seerr_url
+        || current.ecosystem.seerr_api_key != incoming.ecosystem.seerr_api_key
 }
 
 // ---- Catalog ----
@@ -481,15 +511,16 @@ async fn search_items(
         Ok(v) => v,
         Err(e) => return api_err(e),
     };
-    let seerr = if q.seerr && !q.q.trim().is_empty() {
-        let eco = state.config.read().await.ecosystem.clone();
-        ecosystem::seerr_search(&eco, &q.q)
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    Json(json!({ "local": local, "seerr": seerr })).into_response()
+    if q.seerr && !q.q.trim().is_empty() {
+        return match crate::seerr_api::search_remote(&state, &q.q, 1).await {
+            Ok(seerr) => Json(json!({ "local": local, "seerr": seerr })).into_response(),
+            Err(error) => {
+                Json(json!({ "local": local, "seerr": [], "seerr_error": error.message() }))
+                    .into_response()
+            }
+        };
+    }
+    Json(json!({ "local": local, "seerr": [] })).into_response()
 }
 
 async fn get_item_detail(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
@@ -1527,39 +1558,6 @@ async fn save_sidecar(
 }
 
 #[derive(Deserialize)]
-struct SeerrSearchQ {
-    q: String,
-}
-
-async fn get_seerr_search(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<SeerrSearchQ>,
-) -> Response {
-    let eco = state.config.read().await.ecosystem.clone();
-    match ecosystem::seerr_search(&eco, &q.q).await {
-        Ok(r) => Json(r).into_response(),
-        Err(e) => api_err(e),
-    }
-}
-
-#[derive(Deserialize)]
-struct SeerrReqBody {
-    media_type: String,
-    tmdb_id: i64,
-}
-
-async fn post_seerr_request(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<SeerrReqBody>,
-) -> Response {
-    let eco = state.config.read().await.ecosystem.clone();
-    match ecosystem::seerr_request(&eco, &req.media_type, req.tmdb_id).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => api_err(e),
-    }
-}
-
-#[derive(Deserialize)]
 struct MalSyncBody {
     #[serde(default)]
     apply: bool,
@@ -2454,6 +2452,29 @@ mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    #[test]
+    fn config_identity_changes_retire_cached_handles() {
+        let base = Config::default();
+        assert!(!identity_changed(&base, &base.clone()));
+        let mut irrelevant = base.clone();
+        irrelevant.daemon_addr = "127.0.0.1:9999".into();
+        irrelevant.dark_mode = !base.dark_mode;
+        irrelevant.ecosystem.bazarr_url = Some("https://bazarr.example".into());
+        assert!(!identity_changed(&base, &irrelevant));
+        let changes: [fn(&mut Config); 5] = [
+            |c| c.jellyfin_url = "https://other.example".into(),
+            |c| c.jellyfin_user = "other".into(),
+            |c| c.jellyfin_api_key = Some("new".into()),
+            |c| c.ecosystem.seerr_url = Some("https://seerr.example".into()),
+            |c| c.ecosystem.seerr_api_key = Some("new".into()),
+        ];
+        for change in changes {
+            let mut next = base.clone();
+            change(&mut next);
+            assert!(identity_changed(&base, &next));
+        }
     }
 
     #[test]

@@ -384,3 +384,641 @@ async fn human_errors_have_one_prefix() {
         assert_eq!(text.matches("error:").count(), 1, "{text}");
     }
 }
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn has_ci(text: &str, needle: &str) -> bool {
+    text.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn seerr_status_json() -> Value {
+    json!({
+        "configured": true,
+        "active": true,
+        "version": "3.4.1",
+        "source": "jellyfin_enhanced",
+        "seerr_user_id": 17,
+        "error": null
+    })
+}
+
+fn seerr_card(id: i64, media_type: &str, title: &str, year: &str) -> Value {
+    json!({
+        "id": id,
+        "media_type": media_type,
+        "title": title,
+        "year": year,
+        "overview": "fixture overview",
+        "poster_path": "/poster.jpg",
+        "status": "Available",
+        "backdrop_path": null,
+        "vote_average": 8.0,
+        "jellyfin_media_id": null,
+        "media_status_code": 5,
+        "request_status_code": null,
+        "is_in_library": false
+    })
+}
+
+fn seerr_bundle_json() -> Value {
+    json!({
+        "status": seerr_status_json(),
+        "trending": [seerr_card(101, "movie", "Trending Movie", "2001")],
+        "movies": [seerr_card(102, "movie", "Movie Shelf", "2002")],
+        "tv": [seerr_card(103, "tv", "TV Shelf", "2003")],
+        "upcoming_movies": [seerr_card(104, "movie", "Upcoming Movie", "2004")],
+        "upcoming_tv": [seerr_card(105, "tv", "Upcoming Show", "2005")]
+    })
+}
+
+fn seerr_profiles_json() -> Value {
+    json!([
+        {"server_id": 5, "profile_id": 8, "name": "Standard", "is_default": true, "is_4k": false},
+        {"server_id": 7, "profile_id": 9, "name": "Cinema", "is_default": false, "is_4k": true}
+    ])
+}
+
+fn seerr_detail_json() -> Value {
+    json!({
+        "id": 693134,
+        "media_type": "movie",
+        "title": "Dune: Part Two",
+        "tagline": "Long live the fighters.",
+        "year": "2024",
+        "overview": "Paul unites with Chani.",
+        "runtime_mins": 166,
+        "vote_average": 8.3,
+        "status_text": "Released",
+        "media_status": 5,
+        "jellyfin_media_id": "local-movie-1",
+        "poster_path": "/poster.jpg",
+        "backdrop_path": null,
+        "genres": ["Science Fiction"],
+        "cast": ["Timothee Chalamet"],
+        "directors": ["Denis Villeneuve"],
+        "seasons": [],
+        "requests": [{
+            "id": 91,
+            "request_status": 2,
+            "requested_by": "sam",
+            "created_at": "2026-01-01T00:00:00Z",
+            "seasons": [],
+            "can_remove": true
+        }],
+        "similar": [seerr_card(438631, "movie", "Dune", "2021")],
+        "download_progress": null,
+        "profiles": seerr_profiles_json()
+    })
+}
+
+fn seerr_requests_json() -> Value {
+    json!([{
+        "id": 91,
+        "media_type": "tv",
+        "tmdb_id": 94997,
+        "title": "Severance",
+        "year": "2022",
+        "poster_path": "/poster.jpg",
+        "request_status": 1,
+        "media_status": 2,
+        "requested_by": "sam",
+        "requested_by_id": 17,
+        "created_at": "2026-02-01T00:00:00Z",
+        "seasons": [1, 2],
+        "jellyfin_media_id": "series-local",
+        "download_progress": 35.0,
+        "can_remove": true
+    }])
+}
+
+fn request_summary_json() -> Value {
+    json!({
+        "id": 77,
+        "request_status": 1,
+        "requested_by": "sam",
+        "created_at": "2026-03-01T00:00:00Z",
+        "seasons": [1, 2, 3],
+        "can_remove": true
+    })
+}
+
+#[tokio::test]
+async fn discover_returns_the_bundle_and_projects_shelves() {
+    let bundle = seerr_bundle_json().to_string();
+    let replies = [("GET /seerr/discover", 200, bundle.as_str())];
+
+    let (out, _) = invoke(&["discover", "--json"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        seerr_bundle_json()
+    );
+
+    let (out, _) = invoke(&["discover"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    for needle in [
+        "Trending Movie",
+        "Movie Shelf",
+        "TV Shelf",
+        "Upcoming Movie",
+        "Upcoming Show",
+        "3.4.1",
+    ] {
+        assert!(
+            text.contains(needle),
+            "missing {needle:?} in human output:\n{text}"
+        );
+    }
+
+    for (selector, mut keys) in [
+        ("trending", vec!["status", "trending"]),
+        ("movies", vec!["status", "movies"]),
+        ("tv", vec!["status", "tv"]),
+        ("upcoming", vec!["status", "upcoming_movies", "upcoming_tv"]),
+    ] {
+        let (out, _) = invoke(&["discover", selector, "--json"], &replies).await;
+        assert!(out.status.success(), "{selector}: {out:?}");
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut got: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        got.sort();
+        keys.sort_unstable();
+        assert_eq!(got, keys, "{selector}: {value}");
+        assert_eq!(value["status"], seerr_status_json(), "{selector}");
+    }
+
+    let (out, _) = invoke(&["discover", "movies"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("Movie Shelf"), "{text}");
+    assert!(text.contains("3.4.1"), "{text}");
+    assert!(!text.contains("TV Shelf"), "{text}");
+}
+
+#[tokio::test]
+async fn seerr_status_shows_link_state_in_both_modes() {
+    let status = seerr_status_json().to_string();
+    let replies = [("GET /seerr/status", 200, status.as_str())];
+
+    let (out, _) = invoke(&["seerr", "status"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("3.4.1"), "{text}");
+    assert!(has_ci(&text, "jellyfin"), "{text}");
+    assert!(text.contains("17"), "{text}");
+
+    let (out, _) = invoke(&["seerr", "status", "--json"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        seerr_status_json()
+    );
+}
+
+#[tokio::test]
+async fn seerr_search_joins_query_encodes_once_and_pages() {
+    let results = json!([seerr_card(438631, "movie", "Dune", "2021")]).to_string();
+    for (args, expected) in [
+        (
+            vec!["seerr", "search", "dune", "part", "two", "--json"],
+            "GET /seerr/search?q=dune%20part%20two&page=1",
+        ),
+        (
+            vec![
+                "seerr", "search", "dune", "part", "two", "--page", "2", "--json",
+            ],
+            "GET /seerr/search?q=dune%20part%20two&page=2",
+        ),
+    ] {
+        let replies = [(expected, 200, results.as_str())];
+        let (out, _) = invoke(&args, &replies).await;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            serde_json::from_str::<Value>(&results).unwrap()
+        );
+    }
+
+    let replies = [(
+        "GET /seerr/search?q=dune%20part%20two&page=1",
+        200,
+        results.as_str(),
+    )];
+    let (out, _) = invoke(&["seerr", "search", "dune", "part", "two"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("Dune"), "{text}");
+    assert!(text.contains("2021"), "{text}");
+    assert!(text.contains("438631"), "{text}");
+}
+
+#[tokio::test]
+async fn seerr_search_distinguishes_empty_results_from_remote_failure() {
+    let replies = [("GET /seerr/search?q=nothing&page=1", 200, "[]")];
+    let (out, _) = invoke(&["seerr", "search", "nothing"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out).trim().to_lowercase();
+    assert!(
+        text.contains("no") || text.contains('0'),
+        "empty search should say so: {text}"
+    );
+    let (out, _) = invoke(&["seerr", "search", "nothing", "--json"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!([])
+    );
+
+    let fail = r#"{"error":"upstream search failed","code":"upstream_error"}"#;
+    let replies = [("GET /seerr/search?q=nothing&page=1", 502, fail)];
+    let (out, _) = invoke(&["seerr", "search", "nothing"], &replies).await;
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let text = stderr(&out);
+    assert!(has_ci(&text, "failed") || text.contains("502"), "{text}");
+
+    let (out, _) = invoke(&["seerr", "search", "nothing", "--json"], &replies).await;
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["error"]["status"], 502);
+}
+
+#[tokio::test]
+async fn seerr_show_renders_detail_similar_requests_and_profiles() {
+    let detail = seerr_detail_json().to_string();
+    let replies = [("GET /seerr/detail/movie/693134", 200, detail.as_str())];
+
+    let (out, _) = invoke(&["seerr", "show", "movie", "693134", "--json"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        seerr_detail_json()
+    );
+
+    let (out, _) = invoke(&["seerr", "show", "movie", "693134"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    for needle in [
+        "Dune: Part Two",
+        "2024",
+        "693134",
+        "local-movie-1",
+        "Cinema",
+        "91",
+    ] {
+        assert!(
+            text.contains(needle),
+            "missing {needle:?} in human detail:\n{text}"
+        );
+    }
+
+    let tv = json!({
+        "id": 94997,
+        "media_type": "tv",
+        "title": "Severance",
+        "tagline": null,
+        "year": "2022",
+        "overview": "Work-life balance.",
+        "runtime_mins": 50,
+        "vote_average": 8.7,
+        "status_text": "Returning Series",
+        "media_status": 5,
+        "jellyfin_media_id": null,
+        "poster_path": null,
+        "backdrop_path": null,
+        "genres": ["Drama"],
+        "cast": [],
+        "directors": [],
+        "seasons": [{
+            "season_number": 2,
+            "name": "Season 2",
+            "episode_count": 10,
+            "air_date": "2025-01-17",
+            "media_status": 2
+        }],
+        "requests": [],
+        "similar": [],
+        "download_progress": null,
+        "profiles": []
+    })
+    .to_string();
+    let replies = [("GET /seerr/detail/tv/94997", 200, tv.as_str())];
+    let (out, _) = invoke(&["seerr", "show", "tv", "94997", "--json"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["title"], "Severance");
+    assert_eq!(value["seasons"][0]["name"], "Season 2");
+}
+
+#[tokio::test]
+async fn seerr_requests_defaults_filters_and_take() {
+    let items = seerr_requests_json().to_string();
+    for (args, expected) in [
+        (
+            vec!["seerr", "requests", "--json"],
+            "GET /seerr/requests?filter=all&take=50",
+        ),
+        (
+            vec![
+                "seerr", "requests", "--filter", "pending", "--take", "10", "--json",
+            ],
+            "GET /seerr/requests?filter=pending&take=10",
+        ),
+    ] {
+        let replies = [(expected, 200, items.as_str())];
+        let (out, _) = invoke(&args, &replies).await;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            serde_json::from_str::<Value>(&items).unwrap()
+        );
+    }
+
+    let replies = [(
+        "GET /seerr/requests?filter=all&take=50",
+        200,
+        items.as_str(),
+    )];
+    let (out, _) = invoke(&["seerr", "requests"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    for needle in ["Severance", "2022", "91", "94997"] {
+        assert!(
+            text.contains(needle),
+            "missing {needle:?} in human requests:\n{text}"
+        );
+    }
+    assert!(has_ci(&text, "season"), "{text}");
+}
+
+#[tokio::test]
+async fn combined_search_keeps_local_results_on_seerr_failure() {
+    let reply = json!({
+        "local": [{"id":"a","name":"Local film"}], "seerr":[],
+        "seerr_error":"unavailable: X-Api-Key: sentinel-secret"
+    })
+    .to_string();
+    let replies = [(
+        "GET /search?q=a%26b&limit=25&seerr=true",
+        200,
+        reply.as_str(),
+    )];
+    for json in [false, true] {
+        let mut args = vec!["search", "a&b", "--seerr"];
+        if json {
+            args.push("--json");
+        }
+        let (out, _) = invoke(&args, &replies).await;
+        assert!(out.status.success(), "{out:?}");
+        let text = stdout(&out);
+        assert!(text.contains("Local film") && text.contains("unavailable"));
+        assert!(!text.contains("sentinel"));
+        if json {
+            let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(value["local"][0]["id"], "a");
+            assert_eq!(value["seerr"], json!([]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_seasons_never_reach_profile_lookup_or_post() {
+    for (kind, seasons) in [("movie", "all"), ("movie", "1"), ("tv", "1,1"), ("tv", "0")] {
+        let (out, _) = invoke(
+            &[
+                "--json",
+                "seerr",
+                "request",
+                kind,
+                "42",
+                "--seasons",
+                seasons,
+                "--profile",
+                "Cinema",
+            ],
+            &[],
+        )
+        .await;
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("season"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn seerr_request_tv_sends_seasons_only_when_requested() {
+    let reply = request_summary_json().to_string();
+    for (seasons, expected) in [("all", None), ("1,2,3", Some(json!([1, 2, 3])))] {
+        let args = vec![
+            "seerr",
+            "request",
+            "tv",
+            "94997",
+            "--seasons",
+            seasons,
+            "--json",
+        ];
+        let replies = [("POST /seerr/request", 201, reply.as_str())];
+        let (out, bodies) = invoke(&args, &replies).await;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            request_summary_json()
+        );
+        assert_eq!(bodies.len(), 1, "{args:?}: {bodies:?}");
+        let body = &bodies[0];
+        assert_eq!(body["media_type"], "tv", "{args:?}: {body}");
+        assert_eq!(body["tmdb_id"], 94997, "{args:?}: {body}");
+        match &expected {
+            Some(values) => assert_eq!(body["seasons"], *values, "{args:?}: {body}"),
+            None => assert!(
+                !body.as_object().unwrap().contains_key("seasons"),
+                "seasons=all must omit seasons on the wire: {body}"
+            ),
+        }
+    }
+
+    let replies = [("POST /seerr/request", 201, reply.as_str())];
+    let (out, _) = invoke(
+        &["seerr", "request", "tv", "94997", "--seasons", "all"],
+        &replies,
+    )
+    .await;
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("77"), "{text}");
+    assert!(
+        has_ci(&text, "pending") || has_ci(&text, "status"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn seerr_request_resolves_profile_pair_by_id_or_case_insensitive_name() {
+    let profiles = seerr_profiles_json().to_string();
+    let reply = request_summary_json().to_string();
+    for profile in ["9", "Cinema", "cInEmA"] {
+        let args = vec![
+            "seerr",
+            "request",
+            "movie",
+            "693134",
+            "--profile",
+            profile,
+            "--json",
+        ];
+        let replies = [
+            ("GET /seerr/profiles/movie", 200, profiles.as_str()),
+            ("POST /seerr/request", 201, reply.as_str()),
+        ];
+        let (out, bodies) = invoke(&args, &replies).await;
+        assert!(out.status.success(), "{profile}: {out:?}");
+        assert_eq!(bodies.len(), 1, "{profile}: {bodies:?}");
+        let body = &bodies[0];
+        assert_eq!(body["media_type"], "movie", "{profile}: {body}");
+        assert_eq!(body["tmdb_id"], 693134, "{profile}: {body}");
+        assert_eq!(body["server_id"], 7, "{profile}: {body}");
+        assert_eq!(body["profile_id"], 9, "{profile}: {body}");
+        assert!(
+            !body.as_object().unwrap().contains_key("seasons"),
+            "{profile}: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn seerr_request_rejects_missing_or_ambiguous_profile_choices() {
+    let missing = json!([
+        {"server_id": 5, "profile_id": 8, "name": "Standard", "is_default": true, "is_4k": false}
+    ])
+    .to_string();
+    let replies = [("GET /seerr/profiles/movie", 200, missing.as_str())];
+    let (out, _) = invoke(
+        &[
+            "seerr",
+            "request",
+            "movie",
+            "693134",
+            "--profile",
+            "IMAX",
+            "--json",
+        ],
+        &replies,
+    )
+    .await;
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(has_ci(&stderr(&out), "profile"), "{out:?}");
+
+    let ambiguous = json!([
+        {"server_id": 5, "profile_id": 8, "name": "Cinema", "is_default": false, "is_4k": false},
+        {"server_id": 6, "profile_id": 9, "name": "Cinema", "is_default": false, "is_4k": true}
+    ])
+    .to_string();
+    let replies = [("GET /seerr/profiles/movie", 200, ambiguous.as_str())];
+    let (out, _) = invoke(
+        &[
+            "seerr",
+            "request",
+            "movie",
+            "693134",
+            "--profile",
+            "cinema",
+            "--json",
+        ],
+        &replies,
+    )
+    .await;
+    assert!(!out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(has_ci(&stderr(&out), "profile"), "{out:?}");
+}
+
+#[tokio::test]
+async fn seerr_cancel_prints_the_confirmed_receipt() {
+    let reply = r#"{"id":91,"cancelled":true}"#;
+    let replies = [("DELETE /seerr/request/91", 200, reply)];
+
+    let (out, _) = invoke(&["seerr", "cancel", "91"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("91"), "{text}");
+    assert!(has_ci(&text, "cancel"), "{text}");
+
+    let (out, _) = invoke(&["seerr", "cancel", "91", "--json"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({"id": 91, "cancelled": true})
+    );
+}
+
+#[tokio::test]
+async fn seerr_daemon_errors_keep_safe_message_status_and_exit_code() {
+    let body = r#"{"error":"no such title in Seerr","code":"not_found"}"#;
+    let replies = [("GET /seerr/detail/movie/999", 404, body)];
+
+    let (out, _) = invoke(&["seerr", "show", "movie", "999"], &replies).await;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let text = stderr(&out);
+    assert!(text.starts_with("error: "), "{text}");
+    assert!(text.contains("no such title in Seerr"), "{text}");
+    assert!(text.contains("404"), "{text}");
+
+    let (out, _) = invoke(&["seerr", "show", "movie", "999", "--json"], &replies).await;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["error"]["status"], 404);
+    assert!(
+        err["error"]["code"]
+            .as_str()
+            .is_some_and(|code| !code.is_empty())
+    );
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no such title in Seerr")
+    );
+
+    for (args, path, status, reply, expected) in [
+        (
+            vec!["seerr", "cancel", "91", "--json"],
+            "DELETE /seerr/request/91",
+            403,
+            r#"{"error":"request belongs to another user","code":"forbidden"}"#,
+            "another user",
+        ),
+        (
+            vec!["seerr", "request", "movie", "693134", "--json"],
+            "POST /seerr/request",
+            409,
+            r#"{"error":"already requested","code":"conflict"}"#,
+            "already requested",
+        ),
+    ] {
+        let replies = [(path, status, reply)];
+        let (out, _) = invoke(&args, &replies).await;
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["error"]["status"], status, "{args:?}");
+        let message = err["error"]["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{args:?}: {message}");
+    }
+}

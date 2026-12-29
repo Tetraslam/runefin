@@ -13,6 +13,7 @@ mod format;
 use format::Page;
 mod power;
 mod resolve;
+mod seerr;
 #[cfg(test)]
 mod tests;
 use api::Api;
@@ -68,6 +69,15 @@ enum Commands {
         seerr: bool,
         #[command(flatten)]
         page: Page,
+    },
+    /// Browse Seerr Discover shelves (full bundle or one shelf)
+    Discover {
+        /// Project one shelf: `trending`, `movies`, `tv`, or `upcoming`
+        #[arg(value_parser=["trending","movies","tv","upcoming"])]
+        shelf: Option<String>,
+        /// Bypass the daemon's Discover shelf cache
+        #[arg(long)]
+        refresh: bool,
     },
     /// Show full item metadata, streams, chapters, credits, and track decision
     Show {
@@ -358,13 +368,46 @@ enum SyncplayCmd {
 
 #[derive(Subcommand)]
 enum SeerrCmd {
+    /// Show Seerr connection source, version, and account link status
+    Status,
+    /// Search Seerr's TMDB catalog
     Search {
         #[arg(required=true,value_parser=nonblank)]
         query: Vec<String>,
+        #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u32).range(1..=500))]
+        page: u32,
     },
-    Request {
+    /// Show a movie or TV detail with similar titles, requests, and profiles
+    Show {
+        #[arg(value_parser=["movie","tv"])]
         media_type: String,
+        #[arg(value_parser=clap::value_parser!(i64).range(1..))]
         tmdb_id: i64,
+    },
+    /// List Seerr requests, newest first
+    Requests {
+        #[arg(long,default_value="all",value_parser=["all","pending","approved","processing","available"])]
+        filter: String,
+        #[arg(long,default_value_t=50,value_parser=clap::value_parser!(u32).range(1..=100))]
+        take: u32,
+    },
+    /// Request a movie or TV show
+    Request {
+        #[arg(value_parser=["movie","tv"])]
+        media_type: String,
+        #[arg(value_parser=clap::value_parser!(i64).range(1..))]
+        tmdb_id: i64,
+        /// TV seasons: `all` missing regular seasons (default) or numbers like `1,2`
+        #[arg(long,value_parser=seerr::parse_seasons)]
+        seasons: Option<seerr::Seasons>,
+        /// Profile by exact case-insensitive name or numeric ID
+        #[arg(long,value_parser=nonblank)]
+        profile: Option<String>,
+    },
+    /// Cancel one of your removable pending or approved Seerr requests
+    Cancel {
+        #[arg(value_parser=clap::value_parser!(i64).range(1..))]
+        request_id: i64,
     },
 }
 
@@ -709,20 +752,27 @@ async fn run(cli: Cli) -> Result<()> {
                     println!("local ({}):", local.len());
                     print_items_table(&Value::Array(local.clone()));
                 }
-                if let Some(sr) = v["seerr"].as_array().filter(|a| !a.is_empty()) {
-                    println!("\nseerr ({}):", sr.len());
-                    for r in sr.iter().take(10) {
-                        println!(
-                            "  [{}:{}] {} ({}) {}",
-                            r["media_type"].as_str().unwrap_or(""),
-                            r["id"].as_i64().unwrap_or(0),
-                            r["title"].as_str().unwrap_or(""),
-                            r["year"].as_str().unwrap_or("?"),
-                            r["status"].as_str().unwrap_or("available to request")
-                        );
-                    }
+                if let Some(err) = v["seerr_error"].as_str().filter(|err| !err.is_empty()) {
+                    println!(
+                        "\nseerr unavailable: {}",
+                        err.trim().replace(char::is_control, " ")
+                    );
+                } else if seerr && let Some(rows) = v["seerr"].as_array() {
+                    println!("\nseerr ({}):", rows.len());
+                    format::seerr_cards(&v["seerr"]);
                 }
             });
+        }
+        Commands::Discover { shelf, refresh } => {
+            let res = api
+                .get(if refresh {
+                    "/seerr/discover?refresh=1"
+                } else {
+                    "/seerr/discover"
+                })
+                .await?;
+            let res = seerr::project_discover(&res, shelf.as_deref())?;
+            emit(j, &res, format::seerr_discover);
         }
         Commands::Show { id, all } => {
             let res = api
@@ -1114,28 +1164,67 @@ async fn run(cli: Cli) -> Result<()> {
             });
         }
         Commands::Seerr { action } => match action {
-            SeerrCmd::Search { query } => {
-                let q = query.join(" ");
-                let res = api
-                    .get(&format!("/seerr/search?q={}", urlencoding::encode(&q)))
-                    .await?;
-                emit(j, &res, |v| {
-                    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default())
-                });
+            SeerrCmd::Status => {
+                let res = api.get("/seerr/status").await?;
+                emit(j, &res, format::seerr_status);
             }
-            SeerrCmd::Request {
+            SeerrCmd::Search { query, page } => {
+                let query = query.join(" ");
+                let q = query.trim();
+                anyhow::ensure!(
+                    q.chars().count() <= 256,
+                    "Seerr search is limited to 256 characters"
+                );
+                let res = api
+                    .get(&format!(
+                        "/seerr/search?q={}&page={page}",
+                        urlencoding::encode(q)
+                    ))
+                    .await?;
+                emit(j, &res, format::seerr_cards);
+            }
+            SeerrCmd::Show {
                 media_type,
                 tmdb_id,
             } => {
                 let res = api
-                    .post(
-                        "/seerr/request",
-                        json!({ "media_type": media_type, "tmdb_id": tmdb_id }),
-                    )
+                    .get(&format!("/seerr/detail/{media_type}/{tmdb_id}"))
                     .await?;
-                emit(j, &res, |_| {
-                    println!("requested {media_type}:{tmdb_id} via Seerr")
-                });
+                emit(j, &res, format::seerr_detail);
+            }
+            SeerrCmd::Requests { filter, take } => {
+                let res = api
+                    .get(&format!("/seerr/requests?filter={filter}&take={take}"))
+                    .await?;
+                emit(j, &res, format::seerr_requests);
+            }
+            SeerrCmd::Request {
+                media_type,
+                tmdb_id,
+                seasons,
+                profile,
+            } => {
+                anyhow::ensure!(
+                    media_type != "movie" || seasons.is_none(),
+                    "--seasons is only valid for tv requests"
+                );
+                let seasons = seasons.and_then(|s| s.0);
+                let profile = match profile {
+                    Some(choice) => {
+                        let profiles = api.get(&format!("/seerr/profiles/{media_type}")).await?;
+                        Some(seerr::resolve_profile(&profiles, &choice)?)
+                    }
+                    None => None,
+                };
+                let body = seerr::request_body(&media_type, tmdb_id, seasons, profile)?;
+                let res = api.post("/seerr/request", body).await?;
+                seerr::ensure_request_receipt(&res)?;
+                emit(j, &res, format::seerr_receipt);
+            }
+            SeerrCmd::Cancel { request_id } => {
+                let res = api.delete(&format!("/seerr/request/{request_id}")).await?;
+                seerr::ensure_cancel_receipt(&res, request_id)?;
+                emit(j, &res, format::seerr_cancel);
             }
         },
         Commands::Played { id, unwatched } => {

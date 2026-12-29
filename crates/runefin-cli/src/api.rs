@@ -46,7 +46,7 @@ impl Api {
 }
 
 // URLs can contain revocation tokens. Never include request paths, reqwest's source
-// chain or response bodies in a CLI diagnostic, except for `bad_request_reason`.
+// chain or response bodies in a CLI diagnostic, except for `daemon_reason`.
 async fn request(builder: RequestBuilder, method: &str, path: &str) -> Result<Value> {
     let handles_failure =
         method == "POST" && (path == "/playback/command" || path.starts_with("/downloads/season/"));
@@ -61,9 +61,11 @@ async fn request(builder: RequestBuilder, method: &str, path: &str) -> Result<Va
     if !status.is_success() {
         let mut message = format!("runefind {method} failed ({status})");
         // Admin requests carry passwords and keys, which a reply could echo.
-        if status == StatusCode::BAD_REQUEST
-            && !path.starts_with("/admin/")
-            && let Some(reason) = bad_request_reason(&mut response).await
+        let seerr = path.starts_with("/seerr/");
+        if !path.starts_with("/admin/")
+            && (status == StatusCode::BAD_REQUEST
+                || (seerr && (status.is_client_error() || status.is_server_error())))
+            && let Some(reason) = daemon_reason(&mut response).await
         {
             message = format!("{message}: {reason}");
         }
@@ -72,7 +74,7 @@ async fn request(builder: RequestBuilder, method: &str, path: &str) -> Result<Va
     if status == StatusCode::NO_CONTENT && method == "DELETE" {
         return Ok(json!({"ok":true}));
     }
-    let value: Value = response
+    let mut value: Value = response
         .json()
         .await
         .context("invalid JSON from runefind")?;
@@ -81,12 +83,38 @@ async fn request(builder: RequestBuilder, method: &str, path: &str) -> Result<Va
         handles_failure || value.get("ok") != Some(&Value::Bool(false)),
         "runefind rejected {method}"
     );
+    if path.starts_with("/seerr/") {
+        scrub_seerr(&mut value);
+    } else if path.starts_with("/search?") {
+        for key in ["seerr", "seerr_error"] {
+            if let Some(field) = value.get_mut(key) {
+                scrub_seerr(field);
+            }
+        }
+    }
     Ok(value)
+}
+
+// Protect both renderers if an older daemon includes private service fields.
+fn scrub_seerr(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|key, _| {
+                !super::control::is_secret_name(key)
+                    && !key.eq_ignore_ascii_case("authorization")
+                    && key != "root_folder"
+            });
+            fields.values_mut().for_each(scrub_seerr);
+        }
+        Value::Array(items) => items.iter_mut().for_each(scrub_seerr),
+        Value::String(text) => *text = runefin_core::sanitize_url_secrets(text),
+        _ => {}
+    }
 }
 
 /// The daemon's own `{"error": "..."}` text, made safe to print on one terminal line.
 /// Any other body shape is ignored.
-async fn bad_request_reason(response: &mut Response) -> Option<String> {
+async fn daemon_reason(response: &mut Response) -> Option<String> {
     const MAX_BODY: usize = 64 * 1024;
     const MAX_CHARS: usize = 500;
     let mut body = Vec::new();
@@ -97,13 +125,40 @@ async fn bad_request_reason(response: &mut Response) -> Option<String> {
         body.extend_from_slice(&chunk);
     }
     let value: Value = serde_json::from_slice(&body).ok()?;
+    // Only show 5xx messages from the daemon's tagged Seerr error envelope.
+    if response.status().is_server_error() && !value["code"].is_string() {
+        return None;
+    }
     // Redact before truncating, so a cut cannot hide a secret's name from the redactor.
     let text = runefin_core::sanitize_url_secrets(value["error"].as_str()?)
         .replace(|c: char| c.is_control(), " ");
-    let text = text.trim();
+    let text = text.trim().trim_start_matches("error: ").trim();
     let mut reason: String = text.chars().take(MAX_CHARS).collect();
     if reason.len() < text.len() {
         reason.push_str("...");
     }
     (!reason.is_empty()).then_some(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seerr_does_not_print_private_service_fields_or_secret_tails() {
+        let mut reply = json!({
+            "status": {"JellyseerrApiKey":"sentinel-secret", "error":"X-Api-Key: sentinel-secret"},
+            "profiles": [{"server_id":0, "root_folder":"/srv/private", "name":"Cinema"}],
+            "similar": [{"id":42, "title":"Example", "url":"https://a/?token=sentinel-secret"}]
+        });
+        scrub_seerr(&mut reply);
+        assert_eq!(
+            reply,
+            json!({
+                "status": {"error":"X-Api-Key: REDACTED"},
+                "profiles": [{"server_id":0, "name":"Cinema"}],
+                "similar": [{"id":42, "title":"Example", "url":"https://a/?token=REDACTED"}]
+            })
+        );
+    }
 }

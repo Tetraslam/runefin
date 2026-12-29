@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -115,6 +116,83 @@ fn catalog_json(item: &MediaItem) -> Result<String> {
     Ok(serde_json::to_string(item.as_ref())?)
 }
 
+/// A local Movie or Series matching one exact `(media_type, tmdb_id)` pair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalTmdbMatch {
+    pub media_type: String,
+    pub tmdb_id: i64,
+    pub item_id: String,
+    pub name: String,
+    pub production_year: Option<i32>,
+}
+
+/// A Jellyfin TMDB ID is a trimmed, positive decimal integer. Anything else is malformed.
+fn normalize_tmdb_id(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = trimmed.parse::<i64>().ok()?;
+    (id > 0).then_some(id)
+}
+
+/// Case-insensitive `Tmdb` entries must all agree on one valid ID. A missing, malformed or
+/// conflicting set yields no mapping.
+fn tmdb_id_from_providers<'a>(
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Option<i64> {
+    let mut found: Option<i64> = None;
+    for (key, value) in entries {
+        if !key.eq_ignore_ascii_case("tmdb") {
+            continue;
+        }
+        let id = normalize_tmdb_id(value?)?;
+        if found.is_some_and(|previous| previous != id) {
+            return None;
+        }
+        found = Some(id);
+    }
+    found
+}
+
+fn tmdb_id_from_map(provider_ids: &HashMap<String, String>) -> Option<i64> {
+    tmdb_id_from_providers(
+        provider_ids
+            .iter()
+            .map(|(key, value)| (key.as_str(), Some(value.as_str()))),
+    )
+}
+
+fn tmdb_id_from_json_map(provider_ids: &serde_json::Map<String, serde_json::Value>) -> Option<i64> {
+    tmdb_id_from_providers(
+        provider_ids
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
+}
+
+/// Only Movies and Series carry catalog identity. Episodes never inherit their series'.
+fn qualifying_tmdb_type(item_type: &str) -> Option<&'static str> {
+    match item_type {
+        "Movie" => Some("Movie"),
+        "Series" => Some("Series"),
+        _ => None,
+    }
+}
+
+fn tmdb_mapping_for_item(item: &MediaItem) -> Option<(&'static str, i64)> {
+    let item_type = qualifying_tmdb_type(&item.item_type)?;
+    tmdb_id_from_map(&item.provider_ids).map(|tmdb_id| (item_type, tmdb_id))
+}
+
+fn media_item_type(media_type: &str) -> Option<&'static str> {
+    match media_type {
+        "movie" => Some("Movie"),
+        "tv" => Some("Series"),
+        _ => None,
+    }
+}
+
 pub struct Db {
     conn: Connection,
 }
@@ -134,6 +212,7 @@ impl Db {
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         let db = Self { conn };
         db.migrate()?;
         Ok(db)
@@ -188,6 +267,13 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_items_series ON items(series_id, season_number, episode_number);
             CREATE INDEX IF NOT EXISTS idx_items_resume ON items(position_secs, last_played_date);
             CREATE INDEX IF NOT EXISTS idx_items_created ON items(date_created);
+
+            CREATE TABLE IF NOT EXISTS item_tmdb (
+                item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+                item_type TEXT NOT NULL,
+                tmdb_id INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_item_tmdb_lookup ON item_tmdb(item_type, tmdb_id, item_id);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
                 id UNINDEXED,
@@ -254,7 +340,65 @@ impl Db {
         )?;
         self.conn.set_prepared_statement_cache_capacity(64);
         self.scrub_legacy_credentials()?;
+        self.backfill_item_tmdb()?;
         self.align_fts()?;
+        Ok(())
+    }
+
+    /// One-time rebuild of the exact TMDB identity table from legacy payloads. The rows and
+    /// completion marker commit together, so an aborted pass is retried on the next open.
+    fn backfill_item_tmdb(&self) -> Result<()> {
+        if self.get_meta("item_tmdb_backfilled").is_some() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM item_tmdb", [])?;
+        {
+            let mut select = tx.prepare(
+                "SELECT id, item_type, payload_json FROM items
+                 WHERE item_type IN ('Movie', 'Series')",
+            )?;
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO item_tmdb(item_id, item_type, tmdb_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(item_id) DO UPDATE SET
+                     item_type = excluded.item_type,
+                     tmdb_id = excluded.tmdb_id",
+            )?;
+            let mut rows = select.query([])?;
+            while let Some(row) = rows.next()? {
+                let Ok(id) = row.get::<_, String>(0) else {
+                    continue;
+                };
+                let Ok(item_type) = row.get::<_, String>(1) else {
+                    continue;
+                };
+                let Some(item_type) = qualifying_tmdb_type(&item_type) else {
+                    continue;
+                };
+                let Ok(payload) = row.get::<_, String>(2) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) else {
+                    continue;
+                };
+                let Some(providers) = value
+                    .get("provider_ids")
+                    .and_then(serde_json::Value::as_object)
+                else {
+                    continue;
+                };
+                let Some(tmdb_id) = tmdb_id_from_json_map(providers) else {
+                    continue;
+                };
+                upsert.execute(params![id, item_type, tmdb_id])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES ('item_tmdb_backfilled', '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -482,6 +626,14 @@ impl Db {
                 "INSERT OR REPLACE INTO items_fts(rowid, id, name, original_title, series_name, people_text, studios_text, genres_text, overview)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             )?;
+            let mut tmdb_upsert = tx.prepare_cached(
+                "INSERT INTO item_tmdb(item_id, item_type, tmdb_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(item_id) DO UPDATE SET
+                     item_type = excluded.item_type,
+                     tmdb_id = excluded.tmdb_id
+                 WHERE item_type != excluded.item_type OR tmdb_id != excluded.tmdb_id",
+            )?;
+            let mut tmdb_delete = tx.prepare_cached("DELETE FROM item_tmdb WHERE item_id = ?1")?;
 
             for item in items {
                 let people_text = item
@@ -555,10 +707,139 @@ impl Db {
                         overview
                     ])?;
                 }
+
+                if let Some((kind, id)) = tmdb_mapping_for_item(item) {
+                    tmdb_upsert.execute(params![item.id, kind, id])?;
+                } else {
+                    tmdb_delete.execute([item.id.as_str()])?;
+                }
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Exact typed local matches for each `(media_type, tmdb_id)` pair. Media type is
+    /// `movie` or `tv`; invalid inputs and non-positive IDs produce no rows. Distinct pairs
+    /// are resolved in one indexed `json_each` batch. Collisions return every candidate so
+    /// callers can disambiguate only with a supplied local Jellyfin ID.
+    pub fn find_items_by_tmdb(&self, lookups: &[(&str, i64)]) -> Vec<LocalTmdbMatch> {
+        let mut pairs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for &(media_type, tmdb_id) in lookups {
+            let Some(item_type) = media_item_type(media_type) else {
+                continue;
+            };
+            if tmdb_id <= 0 {
+                continue;
+            }
+            let pair = (item_type, tmdb_id);
+            if seen.insert(pair) {
+                pairs.push(pair);
+            }
+        }
+        match self.lookup_tmdb_matches(&pairs) {
+            Ok(matches) => matches,
+            Err(error) => {
+                tracing::warn!(%error, "local tmdb lookup failed");
+                Vec::new()
+            }
+        }
+    }
+
+    fn lookup_tmdb_matches(&self, pairs: &[(&str, i64)]) -> Result<Vec<LocalTmdbMatch>> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch = serde_json::to_string(pairs)?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT CASE t.item_type WHEN 'Series' THEN 'tv' ELSE 'movie' END,
+                    t.tmdb_id, t.item_id, i.name, i.production_year
+             FROM json_each(?1) batch
+             CROSS JOIN item_tmdb t
+               ON t.item_type = json_extract(batch.value, '$[0]')
+              AND t.tmdb_id = CAST(json_extract(batch.value, '$[1]') AS INTEGER)
+             JOIN items i ON i.id = t.item_id AND i.item_type = t.item_type
+             WHERE t.item_type IN ('Movie', 'Series')
+             ORDER BY batch.key, t.item_id",
+        )?;
+        let rows = stmt.query_map([batch], |row| {
+            Ok(LocalTmdbMatch {
+                media_type: row.get(0)?,
+                tmdb_id: row.get(1)?,
+                item_id: row.get(2)?,
+                name: row.get(3)?,
+                production_year: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Returns the local ID only for a unique exact typed TMDB match.
+    pub fn find_item_by_tmdb(&self, media_type: &str, tmdb_id: i64) -> Option<String> {
+        let matches = self.find_items_by_tmdb(&[(media_type, tmdb_id)]);
+        (matches.len() == 1).then(|| matches[0].item_id.clone())
+    }
+
+    /// Typed existence check only. For an upstream candidate use `resolve_local_id`,
+    /// which also verifies the provider ID.
+    pub fn verify_local_item_id(&self, candidate_id: &str, media_type: &str) -> Option<String> {
+        let item_type = media_item_type(media_type)?;
+        if candidate_id.is_empty() {
+            return None;
+        }
+        self.conn
+            .query_row(
+                "SELECT id FROM items WHERE id = ?1 AND item_type = ?2",
+                params![candidate_id, item_type],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Prefers the supplied Jellyfin ID only when it is one of the exact typed TMDB matches;
+    /// otherwise accepts the match only when it is unique.
+    pub fn resolve_local_id(
+        &self,
+        media_type: &str,
+        tmdb_id: i64,
+        candidate_jf_id: Option<&str>,
+    ) -> Option<String> {
+        self.resolve_local_items(&[(media_type, tmdb_id, candidate_jf_id)])
+            .pop()?
+            .map(|item| item.item_id)
+    }
+
+    /// Preserve input order, including duplicate cards across shelves.
+    pub(crate) fn resolve_local_items(
+        &self,
+        inputs: &[(&str, i64, Option<&str>)],
+    ) -> Vec<Option<LocalTmdbMatch>> {
+        let keys: Vec<_> = inputs.iter().map(|&(kind, id, _)| (kind, id)).collect();
+        let matches = self.find_items_by_tmdb(&keys);
+        let mut groups = HashMap::new();
+        for item in &matches {
+            groups
+                .entry((item.media_type.as_str(), item.tmdb_id))
+                .or_insert_with(Vec::new)
+                .push(item);
+        }
+        inputs
+            .iter()
+            .map(|&(kind, id, candidate)| {
+                let hits = groups.get(&(kind, id))?;
+                let hit = match hits.as_slice() {
+                    [only] => *only,
+                    _ => hits
+                        .iter()
+                        .copied()
+                        .find(|hit| Some(hit.item_id.as_str()) == candidate)?,
+                };
+                Some(hit.clone())
+            })
+            .collect()
     }
 
     pub fn update_local_progress(
@@ -1973,6 +2254,332 @@ mod tests {
             .unwrap();
         assert_eq!(ids(&db.recently_added(5).unwrap()), ["good"]);
         assert!(db.get_item("bad").unwrap().is_none());
+    }
+
+    fn tmdb_item(id: &str, item_type: &str, tmdb: &str) -> MediaItem {
+        let mut it = item(id, item_type);
+        it.provider_ids.insert("Tmdb".into(), tmdb.into());
+        it
+    }
+
+    fn tmdb_rows(db: &Db) -> Vec<(String, String, i64)> {
+        let mut stmt = db
+            .conn
+            .prepare("SELECT item_id, item_type, tmdb_id FROM item_tmdb ORDER BY item_id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn raw_item_sql(db: &Db, id: &str, item_type: &str, payload: &str) {
+        db.conn
+            .execute(
+                "INSERT INTO items(id, name, item_type, payload_json) VALUES (?1, ?2, ?3, ?4)",
+                params![id, id, item_type, payload],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn tmdb_identity_tracks_provider_and_type_updates() {
+        let mut db = Db::open_in_memory().unwrap();
+        assert_eq!(db.get_meta("item_tmdb_backfilled").as_deref(), Some("1"));
+        let mut movie = tmdb_item("m1", "Movie", " 603 ");
+        db.upsert_items_batch(&[movie.clone(), tmdb_item("s1", "Series", "1399")])
+            .unwrap();
+        assert_eq!(db.find_item_by_tmdb("movie", 603).as_deref(), Some("m1"));
+        assert_eq!(db.find_item_by_tmdb("tv", 603), None);
+        assert_eq!(db.find_item_by_tmdb("tv", 1399).as_deref(), Some("s1"));
+        assert_eq!(db.find_item_by_tmdb("movie", 1399), None);
+        assert_eq!(
+            tmdb_rows(&db),
+            [
+                ("m1".into(), "Movie".into(), 603),
+                ("s1".into(), "Series".into(), 1399)
+            ]
+        );
+
+        // Provider changes update the mapping even when the search index is untouched.
+        let before = fts_segments(&db);
+        movie.provider_ids.remove("Tmdb");
+        movie.provider_ids.insert("TMDB".into(), "604".into());
+        db.upsert_items_batch(&[movie.clone()]).unwrap();
+        assert_eq!(fts_segments(&db), before);
+        assert_eq!(db.find_item_by_tmdb("movie", 603), None);
+        assert_eq!(db.find_item_by_tmdb("movie", 604).as_deref(), Some("m1"));
+        assert_eq!(tmdb_rows(&db).len(), 2);
+
+        // Type changes replace the typed mapping rather than leaving a stale row behind.
+        let mut reclassified = movie.clone();
+        reclassified.item_type = "Series".into();
+        db.upsert_items_batch(&[reclassified]).unwrap();
+        assert_eq!(db.find_item_by_tmdb("movie", 604), None);
+        assert_eq!(db.find_item_by_tmdb("tv", 604).as_deref(), Some("m1"));
+        assert_eq!(db.find_item_by_tmdb("tv", 1399).as_deref(), Some("s1"));
+
+        // Losing the provider ID removes the mapping.
+        db.upsert_items_batch(&[item("m1", "Series")]).unwrap();
+        assert_eq!(db.find_item_by_tmdb("tv", 604), None);
+        assert_eq!(tmdb_rows(&db), [("s1".into(), "Series".into(), 1399)]);
+        assert_eq!(db.verify_local_item_id("m1", "tv").as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn tmdb_identity_skips_malformed_conflicting_and_non_qualifying_items() {
+        let mut db = Db::open_in_memory().unwrap();
+        let malformed = [
+            "",
+            "  ",
+            "abc",
+            "0",
+            "-5",
+            "+42",
+            "12.0",
+            "12a",
+            "9999999999999999999999999999",
+            "１２",
+        ];
+        let mut batch: Vec<MediaItem> = malformed
+            .iter()
+            .enumerate()
+            .map(|(n, raw)| tmdb_item(&format!("bad{n}"), "Movie", raw))
+            .collect();
+
+        let mut conflict = tmdb_item("conflict", "Movie", "100");
+        conflict.provider_ids.insert("TMDB".into(), "101".into());
+        let mut mixed = tmdb_item("mixed", "Movie", "100");
+        mixed.provider_ids.insert("TMDB".into(), "oops".into());
+        let mut agree = tmdb_item("agree", "Movie", "100");
+        agree.provider_ids.insert("tMdB".into(), " 100 ".into());
+        let mut episode = tmdb_item("ep", "Episode", "555");
+        episode.series_id = Some("show".into());
+        let mut season = tmdb_item("season", "Season", "556");
+        season.series_id = Some("show".into());
+        let mut video = tmdb_item("video", "Video", "557");
+        video.series_id = Some("show".into());
+        let mut other = item("imdb", "Movie");
+        other.provider_ids.insert("Imdb".into(), "tt0133093".into());
+        other.provider_ids.insert("TmdbId".into(), "558".into());
+        batch.extend([conflict, mixed, agree, episode, season, video, other]);
+        db.upsert_items_batch(&batch).unwrap();
+
+        assert_eq!(tmdb_rows(&db), [("agree".into(), "Movie".into(), 100)]);
+        assert_eq!(db.find_item_by_tmdb("movie", 100).as_deref(), Some("agree"));
+        for (media_type, tmdb_id) in [
+            ("movie", 101),
+            ("movie", 555),
+            ("tv", 555),
+            ("movie", 556),
+            ("movie", 557),
+            ("movie", 558),
+        ] {
+            assert_eq!(db.find_item_by_tmdb(media_type, tmdb_id), None);
+        }
+        for (media_type, id) in [("movie", "ep"), ("movie", "season"), ("movie", "video")] {
+            assert_eq!(db.verify_local_item_id(id, media_type), None);
+        }
+
+        // A later malformed provider value removes the previously valid mapping.
+        db.upsert_items_batch(&[tmdb_item("agree", "Movie", "not-a-number")])
+            .unwrap();
+        assert!(tmdb_rows(&db).is_empty());
+        assert_eq!(db.find_item_by_tmdb("movie", 100), None);
+    }
+
+    #[test]
+    fn tmdb_identity_collisions_need_a_supplied_exact_candidate() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut named = tmdb_item("named", "Movie", "42");
+        named.name = "Named Film".into();
+        named.production_year = Some(2020);
+        db.upsert_items_batch(&[
+            tmdb_item("m1", "Movie", "603"),
+            tmdb_item("m2", "Movie", "603"),
+            tmdb_item("s1", "Series", "603"),
+            tmdb_item("other", "Movie", "999"),
+            item("plain", "Movie"),
+            named,
+        ])
+        .unwrap();
+
+        // Batch lookups dedupe pairs and carry local hydration metadata.
+        assert_eq!(
+            db.find_items_by_tmdb(&[("movie", 42), ("movie", 42), ("tv", 42), ("bad", 42)]),
+            [LocalTmdbMatch {
+                media_type: "movie".into(),
+                tmdb_id: 42,
+                item_id: "named".into(),
+                name: "Named Film".into(),
+                production_year: Some(2020),
+            }]
+        );
+
+        // Cross-type collisions stay separate: movie sees the two movies, tv the series.
+        assert_eq!(db.find_item_by_tmdb("movie", 603), None);
+        assert_eq!(db.find_item_by_tmdb("tv", 603).as_deref(), Some("s1"));
+        assert_eq!(db.resolve_local_id("movie", 603, None), None);
+        assert_eq!(
+            db.resolve_local_id("movie", 603, Some("m1")).as_deref(),
+            Some("m1")
+        );
+        assert_eq!(
+            db.resolve_local_id("movie", 603, Some("m2")).as_deref(),
+            Some("m2")
+        );
+        // A stale or cross-type candidate cannot break or win the ambiguity.
+        assert_eq!(db.resolve_local_id("movie", 603, Some("other")), None);
+        assert_eq!(db.resolve_local_id("movie", 603, Some("s1")), None);
+        assert_eq!(db.resolve_local_id("movie", 603, Some("")), None);
+
+        // Once unique, stale candidates are ignored instead of trusted.
+        db.upsert_items_batch(&[tmdb_item("m2", "Movie", "604")])
+            .unwrap();
+        assert_eq!(db.find_item_by_tmdb("movie", 603).as_deref(), Some("m1"));
+        assert_eq!(
+            db.resolve_local_id("movie", 603, None).as_deref(),
+            Some("m1")
+        );
+        assert_eq!(
+            db.resolve_local_id("movie", 603, Some("m1")).as_deref(),
+            Some("m1")
+        );
+        assert_eq!(
+            db.resolve_local_id("movie", 603, Some("other")).as_deref(),
+            Some("m1")
+        );
+        assert_eq!(
+            db.resolve_local_id("movie", 603, Some("s1")).as_deref(),
+            Some("m1")
+        );
+
+        for media_type in ["", "Movie", "series", "MOVIE", " tv"] {
+            assert_eq!(db.resolve_local_id(media_type, 603, Some("m1")), None);
+            assert_eq!(db.find_item_by_tmdb(media_type, 603), None);
+            assert_eq!(db.verify_local_item_id("m1", media_type), None);
+        }
+        assert_eq!(db.find_item_by_tmdb("movie", 0), None);
+        assert_eq!(db.find_item_by_tmdb("movie", -1), None);
+        assert_eq!(db.resolve_local_id("tv", -1, Some("s1")), None);
+
+        // Verification requires a locally present typed identity entry.
+        assert_eq!(
+            db.verify_local_item_id("m1", "movie").as_deref(),
+            Some("m1")
+        );
+        assert_eq!(db.verify_local_item_id("s1", "tv").as_deref(), Some("s1"));
+        assert_eq!(db.verify_local_item_id("s1", "movie"), None);
+        assert_eq!(db.verify_local_item_id("m1", "tv"), None);
+        assert_eq!(
+            db.verify_local_item_id("plain", "movie").as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            db.verify_local_item_id("other", "movie").as_deref(),
+            Some("other")
+        );
+        assert_eq!(db.verify_local_item_id("missing", "movie"), None);
+        assert_eq!(db.verify_local_item_id("", "movie"), None);
+    }
+
+    #[test]
+    fn tmdb_identity_backfill_is_one_time_transactional_and_cascades() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.get_meta("item_tmdb_backfilled").as_deref(), Some("1"));
+
+        // Simulate a legacy database: clear the marker/table and store payload-only items.
+        db.conn.execute("DELETE FROM item_tmdb", []).unwrap();
+        db.conn
+            .execute("DELETE FROM meta WHERE key='item_tmdb_backfilled'", [])
+            .unwrap();
+        raw_item_sql(
+            &db,
+            "movie",
+            "Movie",
+            r#"{"provider_ids":{"Tmdb":" 603 "}}"#,
+        );
+        raw_item_sql(&db, "show", "Series", r#"{"provider_ids":{"tmdb":"1399"}}"#);
+        raw_item_sql(
+            &db,
+            "conflict",
+            "Movie",
+            r#"{"provider_ids":{"Tmdb":"10","TMDB":"11"}}"#,
+        );
+        raw_item_sql(
+            &db,
+            "malformed",
+            "Movie",
+            r#"{"provider_ids":{"Tmdb":"-4"}}"#,
+        );
+        raw_item_sql(
+            &db,
+            "episode",
+            "Episode",
+            r#"{"provider_ids":{"Tmdb":"603"}}"#,
+        );
+        raw_item_sql(&db, "corrupt", "Movie", "{");
+        raw_item_sql(&db, "missing", "Movie", r#"{"name":"No ids"}"#);
+        raw_item_sql(
+            &db,
+            "wrongtype",
+            "Movie",
+            r#"{"provider_ids":{"Tmdb":603}}"#,
+        );
+
+        db.backfill_item_tmdb().unwrap();
+        assert_eq!(db.get_meta("item_tmdb_backfilled").as_deref(), Some("1"));
+        assert_eq!(
+            tmdb_rows(&db),
+            [
+                ("movie".into(), "Movie".into(), 603),
+                ("show".into(), "Series".into(), 1399)
+            ]
+        );
+        assert_eq!(db.find_item_by_tmdb("movie", 603).as_deref(), Some("movie"));
+        assert_eq!(db.find_item_by_tmdb("tv", 1399).as_deref(), Some("show"));
+        // The episode's TMDB id does not leak into its series type.
+        assert_eq!(db.find_item_by_tmdb("tv", 603), None);
+
+        // The marker makes the backfill one-time.
+        raw_item_sql(&db, "later", "Movie", r#"{"provider_ids":{"Tmdb":"77"}}"#);
+        db.backfill_item_tmdb().unwrap();
+        assert_eq!(db.find_item_by_tmdb("movie", 77), None);
+
+        // A failing pass rolls back rows and marker together, preserving the prior table.
+        db.conn
+            .execute("DELETE FROM meta WHERE key='item_tmdb_backfilled'", [])
+            .unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER reject_boom BEFORE INSERT ON item_tmdb
+                 WHEN NEW.item_id = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        raw_item_sql(&db, "boom", "Movie", r#"{"provider_ids":{"Tmdb":"88"}}"#);
+        assert!(db.backfill_item_tmdb().is_err());
+        assert_eq!(db.get_meta("item_tmdb_backfilled"), None);
+        assert_eq!(
+            tmdb_rows(&db),
+            [
+                ("movie".into(), "Movie".into(), 603),
+                ("show".into(), "Series".into(), 1399)
+            ]
+        );
+        db.conn.execute_batch("DROP TRIGGER reject_boom").unwrap();
+        db.backfill_item_tmdb().unwrap();
+        assert_eq!(db.get_meta("item_tmdb_backfilled").as_deref(), Some("1"));
+        assert_eq!(db.find_item_by_tmdb("movie", 77).as_deref(), Some("later"));
+        assert_eq!(db.find_item_by_tmdb("movie", 88).as_deref(), Some("boom"));
+        assert_eq!(db.find_item_by_tmdb("movie", 603).as_deref(), Some("movie"));
+
+        // Deleting an item cascades its identity row.
+        db.conn
+            .execute("DELETE FROM items WHERE id='movie'", [])
+            .unwrap();
+        assert_eq!(db.find_item_by_tmdb("movie", 603), None);
+        assert_eq!(db.verify_local_item_id("movie", "movie"), None);
+        assert!(!tmdb_rows(&db).iter().any(|(id, _, _)| id == "movie"));
     }
 
     /// `cargo test --release -p runefind --lib db::tests::bench -- --ignored --nocapture`

@@ -121,8 +121,16 @@ const LEAVES: &[(&str, &[&str])] = &[
     ("syncplay play", &[]),
     ("syncplay pause", &[]),
     ("syncplay seek", &["90"]),
-    ("seerr search", &["dune", "part", "two"]),
-    ("seerr request", &["movie", "693134"]),
+    ("discover", &["trending"]),
+    ("seerr status", &[]),
+    ("seerr search", &["dune", "part", "two", "--page", "2"]),
+    ("seerr show", &["movie", "693134"]),
+    ("seerr requests", &["--filter", "pending", "--take", "10"]),
+    (
+        "seerr request",
+        &["tv", "94997", "--seasons", "1,2,3", "--profile", "Cinema"],
+    ),
+    ("seerr cancel", &["91"]),
     ("played", &["abc", "--unwatched"]),
     ("favorite", &["abc", "--remove"]),
     ("stats", &[]),
@@ -231,8 +239,90 @@ fn verbs_reject_missing_arguments() {
         &["download", "season"],
         &["download", "season", "Frieren"],
         &["admin", "user-password", "user"],
+        &["seerr"],
+        &["seerr", "search"],
+        &["seerr", "show"],
+        &["seerr", "show", "movie"],
+        &["seerr", "request"],
+        &["seerr", "request", "movie"],
+        &["seerr", "cancel"],
+        &["seerr", "requests", "--take"],
     ] {
         rejects(args);
+    }
+}
+
+#[test]
+fn discover_accepts_an_optional_shelf_selector() {
+    accepts(&["discover"]);
+    for shelf in ["trending", "movies", "tv", "upcoming"] {
+        accepts(&["discover", shelf]);
+        accepts(&["discover", shelf, "--json"]);
+    }
+    rejects(&["discover", "bogus"]);
+    rejects(&["discover", "movies", "extra"]);
+}
+
+#[test]
+fn seerr_show_and_requests_validate_their_choices() {
+    for media_type in ["movie", "tv"] {
+        accepts(&["seerr", "show", media_type, "693134"]);
+        accepts(&["seerr", "request", media_type, "693134"]);
+    }
+    for filter in ["all", "pending", "approved", "processing", "available"] {
+        accepts(&["seerr", "requests", "--filter", filter]);
+    }
+    rejects(&["seerr", "show", "person", "693134"]);
+    rejects(&["seerr", "request", "person", "693134"]);
+    rejects(&["seerr", "requests", "--filter", "declined"]);
+}
+
+#[test]
+fn seerr_positive_ids_are_enforced() {
+    for id in ["1", "693134"] {
+        accepts(&["seerr", "show", "movie", id]);
+        accepts(&["seerr", "request", "movie", id]);
+        accepts(&["seerr", "cancel", id]);
+    }
+    for id in ["0", "-1", "abc", ""] {
+        rejects(&["seerr", "show", "movie", id]);
+        rejects(&["seerr", "request", "tv", id]);
+        rejects(&["seerr", "cancel", id]);
+    }
+}
+
+#[test]
+fn seerr_page_and_take_ranges_are_enforced() {
+    for take in ["1", "50", "100"] {
+        accepts(&["seerr", "requests", "--take", take]);
+    }
+    for take in ["0", "101", "-1", "many"] {
+        rejects(&["seerr", "requests", "--take", take]);
+    }
+    for page in ["1", "2", "500"] {
+        accepts(&["seerr", "search", "dune", "--page", page]);
+    }
+    for page in ["0", "501", "-1", "next"] {
+        rejects(&["seerr", "search", "dune", "--page", page]);
+    }
+}
+
+#[test]
+fn seerr_seasons_accept_all_or_a_positive_list() {
+    accepts(&["seerr", "request", "tv", "94997"]);
+    for seasons in ["all", "1", "1,2,3"] {
+        accepts(&["seerr", "request", "tv", "94997", "--seasons", seasons]);
+    }
+    for bad in ["", "0", "1,0", "1,1", "1,,2", "abc", "all,1"] {
+        rejects(&["seerr", "request", "tv", "94997", "--seasons", bad]);
+    }
+}
+
+#[test]
+fn seerr_profile_accepts_names_and_numeric_ids() {
+    for profile in ["standard", "Cinema", "cInEmA", "8", "9"] {
+        accepts(&["seerr", "request", "movie", "693134", "--profile", profile]);
+        accepts(&["seerr", "request", "tv", "94997", "--profile", profile]);
     }
 }
 

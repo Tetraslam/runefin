@@ -1,5 +1,8 @@
 use super::*;
 
+mod seerr;
+pub(super) use seerr::*;
+
 #[derive(clap::Args, Default)]
 pub(super) struct Page {
     /// Maximum rows (1–500, default 25 for search, otherwise unlimited)
