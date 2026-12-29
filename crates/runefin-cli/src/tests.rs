@@ -293,10 +293,10 @@ fn seerr_positive_ids_are_enforced() {
 
 #[test]
 fn seerr_page_and_take_ranges_are_enforced() {
-    for take in ["1", "50", "100"] {
+    for take in ["1", "50", "100", "200"] {
         accepts(&["seerr", "requests", "--take", take]);
     }
-    for take in ["0", "101", "-1", "many"] {
+    for take in ["0", "201", "-1", "many"] {
         rejects(&["seerr", "requests", "--take", take]);
     }
     for page in ["1", "2", "500"] {

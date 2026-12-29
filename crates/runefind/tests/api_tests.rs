@@ -1791,6 +1791,68 @@ async fn seerr_status_reports_active_unlinked_and_disconnected_without_secrets()
 }
 
 #[tokio::test]
+async fn seerr_cached_requests_use_live_catalog_when_one_detail_fails() {
+    let mut local = seerr_request_row(2, "movie", 604, 1, Some(2), Some(1), "me", &[]);
+    let mut remote = seerr_request_row(1, "movie", 603, 1, Some(2), Some(1), "me", &[]);
+    for row in [&mut local, &mut remote] {
+        row["media"]["title"] = Value::Null;
+        row["media"]["releaseDate"] = Value::Null;
+    }
+    remote["media"]["posterPath"] = Value::Null;
+    let stub = SeerrStub::start(vec![
+        (
+            "GET /api/v1/request",
+            SeerrReply::json(json!({"results": [local, remote]})),
+        ),
+        ("GET /api/v1/movie/604", SeerrReply::status(503, json!({}))),
+        (
+            "GET /api/v1/movie/603",
+            SeerrReply::json(seerr_movie_detail(603, Some(2), vec![])),
+        ),
+    ])
+    .await;
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+    for name in ["Local title", "Updated title"] {
+        state
+            .db
+            .lock()
+            .unwrap()
+            .upsert_items_batch(&[MediaItem {
+                id: "local-604".into(),
+                name: name.into(),
+                item_type: "Movie".into(),
+                production_year: Some(2003),
+                provider_ids: [("Tmdb".into(), "604".into())].into(),
+                ..Default::default()
+            }])
+            .unwrap();
+        let (status, rows) = json_resp(&app, get_req("/seerr/requests?take=200")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rows[0]["jellyfin_media_id"], "local-604");
+        assert_eq!(rows[0]["title"], name);
+        assert_eq!(rows[0]["year"], "2003");
+        assert_eq!(
+            rows[0]["poster_path"],
+            "https://image.tmdb.org/t/p/w342/poster.jpg"
+        );
+        assert_eq!(rows[1]["title"], "The Matrix");
+        assert_eq!(rows[1]["year"], "1999");
+        assert_eq!(
+            rows[1]["poster_path"],
+            "https://image.tmdb.org/t/p/w342/matrix.jpg"
+        );
+    }
+    for route in [
+        "GET /api/v1/request",
+        "GET /api/v1/movie/604",
+        "GET /api/v1/movie/603",
+    ] {
+        assert_eq!(stub.seen(route).len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn seerr_discover_search_detail_requests_and_profiles_enrich_from_local_catalog() {
     let stub = SeerrStub::start(vec![
         (
@@ -2046,7 +2108,7 @@ async fn seerr_discover_search_detail_requests_and_profiles_enrich_from_local_ca
     for path in [
         "/seerr/requests?filter=bogus",
         "/seerr/requests?take=0",
-        "/seerr/requests?take=101",
+        "/seerr/requests?take=201",
         "/seerr/requests?take=abc",
     ] {
         let (status, err) = json_resp(&app, get_req(path)).await;

@@ -29,7 +29,7 @@ const KNOWN_REQUEST_STATUSES: [i32; 5] = [1, 2, 3, 4, 5];
 const MAX_SEARCH_QUERY_CHARS: usize = 256;
 const MAX_SEARCH_PAGE: u32 = 500;
 const MAX_SERVICE_SERVERS: usize = 32;
-const METADATA_DEADLINE: Duration = Duration::from_secs(10);
+pub const MAX_REQUEST_TAKE: u32 = 200;
 
 fn is_auth_failure(error: SeerrError) -> bool {
     matches!(error, SeerrError::Unauthorized | SeerrError::Forbidden)
@@ -178,27 +178,41 @@ impl SeerrClient {
         ) {
             return Err(SeerrError::InvalidInput);
         }
-        if !(1..=100).contains(&take) {
+        if !(1..=MAX_REQUEST_TAKE).contains(&take) {
             return Err(SeerrError::InvalidInput);
         }
-        let take_text = take.to_string();
-        let value = self
-            .get(
-                "/request",
-                &[("take", &take_text), ("sort", "added"), ("filter", filter)],
-            )
-            .await?;
-        let results = value
-            .get("results")
-            .and_then(Value::as_array)
-            .ok_or(SeerrError::InvalidResponse)?;
-        if results.len() > take as usize {
-            return Err(SeerrError::InvalidResponse);
-        }
         let user = self.read_user().await?;
-        let mut rows = Vec::with_capacity(results.len());
-        for raw in results {
-            rows.push(parse_request(raw, user)?);
+        let take = take as usize;
+        let page_size = take.min(50);
+        let mut rows = Vec::with_capacity(take);
+        for (page, skip) in (0..take).step_by(page_size).enumerate() {
+            let value = self
+                .get(
+                    "/request",
+                    &[
+                        ("take", &page_size.to_string()),
+                        ("skip", &skip.to_string()),
+                        ("sort", "added"),
+                        ("filter", filter),
+                    ],
+                )
+                .await?;
+            let results = value["results"]
+                .as_array()
+                .ok_or(SeerrError::InvalidResponse)?;
+            if results.len() > page_size {
+                return Err(SeerrError::InvalidResponse);
+            }
+            for raw in results.iter().take(take - rows.len()) {
+                rows.push(parse_request(raw, user)?);
+            }
+            if results.len() < page_size
+                || value["pageInfo"]["pages"]
+                    .as_u64()
+                    .is_some_and(|pages| pages <= page as u64 + 1)
+            {
+                break;
+            }
         }
         self.enrich_request_rows(&mut rows).await;
         Ok(rows)
@@ -221,15 +235,11 @@ impl SeerrClient {
         if keys.is_empty() {
             return;
         }
-        // Newest rows first. A large cold list must not fan out into a detail per row.
-        keys.truncate(8);
-        let semaphore = Arc::new(Semaphore::new(4));
         let mut tasks = JoinSet::new();
         for (kind, tmdb_id) in keys {
             let client = self.clone();
-            let semaphore = semaphore.clone();
             tasks.spawn(async move {
-                let permit = semaphore.acquire_owned().await;
+                let permit = client.metadata_slots.acquire().await;
                 let meta = match permit {
                     Ok(_permit) => client.base_metadata(&kind, tmdb_id).await.ok(),
                     Err(_) => None,
@@ -238,14 +248,12 @@ impl SeerrClient {
             });
         }
         let mut metas: HashMap<(String, i64), BaseMetadata> = HashMap::new();
-        let _ = timeout(METADATA_DEADLINE, async {
-            while let Some(joined) = tasks.join_next().await {
-                if let Ok((key, Some(meta))) = joined {
-                    metas.insert(key, meta);
-                }
+        // Each GET has its own timeout. A slow first batch must not starve later pages.
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok((key, Some(meta))) = joined {
+                metas.insert(key, meta);
             }
-        })
-        .await;
+        }
         for row in rows.iter_mut() {
             let Some(meta) = metas.get(&(row.media_type.clone(), row.tmdb_id)) else {
                 continue;

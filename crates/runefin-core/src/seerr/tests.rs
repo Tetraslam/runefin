@@ -1881,6 +1881,20 @@ async fn switched_and_compact_identities_resolve_per_client() {
 // ---- search and discover -------------------------------------------------
 
 #[tokio::test]
+async fn search_encodes_spaces_as_percent_20_on_the_wire() {
+    let seerr = stub(table(vec![(
+        "GET /api/v1/search",
+        Reply::ok(json!({"results": []})),
+    )]))
+    .await;
+    let client = mk_client(&seerr.base, "k").await;
+    client.search("Breaking Bad", 1).await.unwrap();
+    let target = &seerr.requests()[0].target;
+    assert!(target.contains("query=Breaking%20Bad"), "{target}");
+    assert!(!target.contains('+'), "{target}");
+}
+
+#[tokio::test]
 async fn search_encodes_query_and_maps_cards_realistically() {
     let results = json!({
         "page": 2,
@@ -2834,7 +2848,7 @@ async fn list_requests_validates_filter_and_take() {
             "{filter}"
         );
     }
-    for take in [0, 101, 1000] {
+    for take in [0, 201, 1000] {
         assert_eq!(
             client.list_requests("all", take).await.unwrap_err(),
             SeerrError::InvalidInput,
@@ -2845,7 +2859,7 @@ async fn list_requests_validates_filter_and_take() {
 
     for (filter, take) in [
         ("all", 1),
-        ("pending", 100),
+        ("pending", 200),
         ("approved", 50),
         ("processing", 25),
         ("available", 10),
@@ -2868,7 +2882,7 @@ async fn list_requests_validates_filter_and_take() {
     );
     assert_eq!(
         lists[1].query_map().get("take").map(String::as_str),
-        Some("100")
+        Some("50")
     );
     assert_eq!(
         lists[1].query_map().get("filter").map(String::as_str),
@@ -2913,8 +2927,8 @@ async fn list_requests_rejects_malformed_rows() {
 }
 
 #[tokio::test]
-async fn request_metadata_enrichment_is_deduped_and_bounded() {
-    let rows: Vec<Value> = (1..=8)
+async fn request_history_paginates_and_enriches_every_row_with_bounded_concurrency() {
+    let rows: Vec<Value> = (1..=61)
         .map(|id| {
             request_row(
                 100 + id,
@@ -2923,8 +2937,8 @@ async fn request_metadata_enrichment_is_deduped_and_bounded() {
                 9000 + id,
                 1,
                 Some(1),
-                Some(1),
-                "tetraslam",
+                Some(if id <= 41 { 1 } else { 2 }),
+                "owner",
                 &[],
             )
         })
@@ -2936,7 +2950,11 @@ async fn request_metadata_enrichment_is_deduped_and_bounded() {
     let peak_h = peak.clone();
     let seerr = stub(move |req: Recorded| -> ReplyFuture {
         let route = req.route();
-        let rows = rows_handler.clone();
+        let skip = req
+            .query_value("skip")
+            .map(|v| v.parse::<usize>().unwrap())
+            .unwrap_or_default();
+        let rows: Vec<_> = rows_handler.iter().skip(skip).take(50).cloned().collect();
         let in_flight = in_flight_h.clone();
         let peak = peak_h.clone();
         Box::pin(async move {
@@ -2948,19 +2966,20 @@ async fn request_metadata_enrichment_is_deduped_and_bounded() {
                     1,
                 )),
                 "GET /api/v1/request" => Reply::ok(json!({
-                    "pageInfo": { "pages": 1, "results": 8, "page": 1 },
+                    "pageInfo": { "pages": 2, "results": 61, "page": skip/50 + 1 },
                     "results": rows
                 })),
                 other if other.starts_with("GET /api/v1/movie/") => {
                     let id: i64 = other.rsplit('/').next().unwrap().parse().unwrap();
                     let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                     in_flight.fetch_sub(1, Ordering::SeqCst);
                     Reply::ok(json!({
                         "id": id,
                         "mediaType": "movie",
                         "title": format!("Movie {id}"),
+                        "posterPath": format!("/{id}.jpg"),
                         "releaseDate": "2020-01-01",
                         "mediaInfo": { "tmdbId": id }
                     }))
@@ -2971,12 +2990,30 @@ async fn request_metadata_enrichment_is_deduped_and_bounded() {
     })
     .await;
     let client = mk_client(&seerr.base, "k").await;
-    let rows = client.list_requests("all", 100).await.unwrap();
-    assert_eq!(rows.len(), 8);
+    let rows = client.list_requests("all", 200).await.unwrap();
+    assert_eq!(rows.len(), 61);
+    assert_eq!(
+        rows.iter().filter(|r| r.requested_by_id == Some(1)).count(),
+        41
+    );
+    let requests = seerr.requests();
+    let pages: Vec<_> = requests
+        .iter()
+        .filter(|r| r.path() == "/api/v1/request")
+        .collect();
+    assert_eq!(pages.len(), 2);
+    for (page, skip) in pages.iter().zip(["0", "50"]) {
+        assert_eq!(page.query_value("take").as_deref(), Some("50"));
+        assert_eq!(page.query_value("skip").as_deref(), Some(skip));
+    }
     for (index, row) in rows.iter().enumerate() {
         let want = index as i64 + 1;
         assert_eq!(row.tmdb_id, want);
         assert_eq!(row.title, format!("Movie {want}"));
+        assert_eq!(
+            row.poster_path.as_ref().unwrap(),
+            &format!("https://image.tmdb.org/t/p/w342/{want}.jpg")
+        );
         assert_eq!(row.year.as_deref(), Some("2020"));
     }
     assert_eq!(
@@ -2985,11 +3022,11 @@ async fn request_metadata_enrichment_is_deduped_and_bounded() {
             .iter()
             .filter(|req| req.path().starts_with("/api/v1/movie/"))
             .count(),
-        8
+        61
     );
     assert!(
-        peak.load(Ordering::SeqCst) <= 4,
-        "metadata lookups must be bounded to 4 concurrent, peaked at {}",
+        peak.load(Ordering::SeqCst) <= 6,
+        "metadata lookups must be bounded to 6 concurrent, peaked at {}",
         peak.load(Ordering::SeqCst)
     );
     assert!(

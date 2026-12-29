@@ -182,11 +182,13 @@ fn toolbar(s: &App, p: Paint) -> El {
 fn header(s: &App, p: Paint) -> El {
     let tab = s.discover.tab;
     let items = [DiscoverTab::Discover, DiscoverTab::Requests].map(|t| {
-        let item = TabItem::new(t.id(), t.label());
         if t == DiscoverTab::Requests {
-            item.count(s.discover_active_count())
+            TabItem::new(
+                t.id(),
+                format!("Requests · {} active", s.discover_active_count()),
+            )
         } else {
-            item
+            TabItem::new(t.id(), t.label())
         }
     });
     let short = s.win_h < 620.;
@@ -233,7 +235,7 @@ fn header(s: &App, p: Paint) -> El {
                 .child(keycap("[", p))
                 .child(keycap("]", p))
                 .child(spacer())
-                .children((tab == DiscoverTab::Discover).then(|| {
+                .children(s.discover_can_peek().then(|| {
                     ghost_action("disc-toggle-peek", "Peek", Some("V"), p)
                         .focusable(true)
                         .fill(
@@ -243,10 +245,6 @@ fn header(s: &App, p: Paint) -> El {
                         )
                         .on_press(|app: &mut App| {
                             app.toggle_discover_peek();
-                            if app.discover.peek_subject.is_none() {
-                                app.discover.peek_open = false;
-                                app.discover.focus = DiscoverFocus::Grid;
-                            }
                         })
                 })),
         )
@@ -301,7 +299,7 @@ mod catalogue {
     const SHELF_FOOT: f32 = 12.;
     const CARD_GAP: f32 = 16.;
     const RADIUS: f32 = 8.;
-    const GRID_X: f32 = 24.;
+    const GRID_X: f32 = GUTTER;
     const GRID_GAP: f32 = 12.;
     const ROW_GAP: f32 = 22.;
     const PEEK_W: f32 = 356.;
@@ -519,7 +517,7 @@ mod catalogue {
             .floor()
             .max(80.);
         let art_w = if s.win_h < SHORT_H {
-            slot_w.min(168.)
+            slot_w.min(126.)
         } else {
             slot_w
         };
@@ -535,7 +533,7 @@ mod catalogue {
         col()
             .w(metrics.slot_w)
             .min_w(metrics.slot_w)
-            .items_center()
+            .items_start()
             .child(card)
     }
 
@@ -673,7 +671,10 @@ mod catalogue {
             .w_full()
             .px(GRID_X)
             .gap(14.)
-            .child(section_heading(p, "Seerr · TMDB"))
+            .child(section_heading(
+                p,
+                &format!("Seerr · TMDB · {}", items.len()),
+            ))
             .child(grid)
     }
 
@@ -856,17 +857,18 @@ mod catalogue {
         card
     }
 
-    fn caption_block(p: Paint, w: f32, title: &str, meta: &str) -> El {
+    fn caption_block(p: Paint, w: f32, title: &str, meta: &str, expand: bool) -> El {
+        let title = text(title.to_owned())
+            .font(sans(13., 550., 17.))
+            .color(p.text());
         col()
             .w(w)
             .gap(2.)
-            .child(
-                text(title.to_owned())
-                    .h(17.)
-                    .font(sans(13., 550., 17.))
-                    .color(p.text())
-                    .truncate(),
-            )
+            .child(if expand {
+                title.wrap_anywhere()
+            } else {
+                title.h(17.).truncate()
+            })
             .child(
                 text(meta.to_owned())
                     .h(15.)
@@ -929,22 +931,25 @@ mod catalogue {
     fn add_status(art: El, p: Paint, card_key: &str, label: Option<&str>) -> El {
         match label {
             Some(label) => art.child(super::badge(p, format!("{card_key}:badge"), label).pin(
+                Some(8.),
+                Some(8.),
                 None,
-                Some(8.),
-                Some(8.),
                 None,
             )),
             None => art,
         }
     }
 
-    fn missing_title(p: Paint, title: &str) -> El {
-        col().w_full().h_full().padding(10.).child(spacer()).child(
-            text(title.to_owned())
-                .font(serif(15., 550., 19.))
-                .color(p.muted())
-                .wrap()
-                .max_lines(3),
+    fn missing_art(p: Paint, title: &str) -> El {
+        let initials: String = title
+            .split_whitespace()
+            .filter_map(|part| part.chars().next())
+            .take(2)
+            .collect();
+        col().w_full().h_full().center().child(
+            text(initials)
+                .font(serif(36., 550., 42.))
+                .color(p.muted().alpha(0.55)),
         )
     }
 
@@ -959,7 +964,7 @@ mod catalogue {
             return art.child(cover_art(img, false, Align::Center));
         }
         let title = card_title(&sr.title);
-        art = art.fill(p.spec.bg_card).child(missing_title(p, &title));
+        art = art.fill(p.spec.bg_card).child(missing_art(p, &title));
         if let Some(raw) = raw {
             let raw = raw.to_owned();
             art = art.on_visible(move |app: &mut App, visible, _| {
@@ -978,7 +983,7 @@ mod catalogue {
         if let Some(img) = s.get_artwork(id, kind, width) {
             return art.child(cover_art(img, item.is_youtube, Align::Center));
         }
-        art = art.fill(p.spec.bg_card).child(missing_title(p, &title));
+        art = art.fill(p.spec.bg_card).child(missing_art(p, &title));
         let id_owned = id.to_owned();
         art.on_visible(move |app: &mut App, visible, _| {
             if visible {
@@ -1029,7 +1034,7 @@ mod catalogue {
             art,
             None,
         );
-        let caption = caption_block(p, size.w, &title, &meta);
+        let caption = caption_block(p, size.w, &title, &meta, false);
         let mut card = card_shell(p, card_key, size.w, spoken, at.selected);
         let (section_index, index) = (shelf.index, at.index);
         card = card.on_press(move |app: &mut App, tx: &mut Tx| {
@@ -1076,7 +1081,14 @@ mod catalogue {
             art,
             None,
         );
-        let caption = caption_block(p, metrics.art_w, &title, &meta);
+        let mut caption = caption_block(p, metrics.art_w, &title, &meta, at.selected);
+        if at.selected {
+            // A late archive section or a docked Peek can move the selection without a keypress.
+            let key = card_key.clone();
+            caption = caption
+                .key(format!("{key}:caption:{}:{}", metrics.cols, at.index))
+                .on_mount(move |_: &mut App, tx: &mut Tx| tx.scroll_center(key.clone()));
+        }
         let mut card = card_shell(p, card_key, metrics.art_w, spoken, at.selected);
         let index = at.index;
         card = card.on_press(move |app: &mut App, tx: &mut Tx| {
@@ -1122,7 +1134,7 @@ mod catalogue {
             art,
             Some(overlay),
         );
-        let caption = caption_block(p, metrics.art_w, &title, &meta);
+        let caption = caption_block(p, metrics.art_w, &title, &meta, at.selected);
         let mut card = card_shell(p, card_key, metrics.art_w, spoken, at.selected);
         let index = at.index;
         card = card.on_press(move |app: &mut App, tx: &mut Tx| {
@@ -1219,8 +1231,9 @@ mod dossier {
     use runefin_core::models::{SeerrDetail, SeerrSearchResult, format_runtime_short};
     use std::f32::consts::PI;
 
-    const STILL_H: f32 = 148.;
-    const STILL_W: f32 = STILL_H * 16. / 9.;
+    thread_local! {
+        static MORE_BELOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     const PEEK_MASK: [(f32, f32); 6] = [
         (0., 0.94),
         (0.28, 0.86),
@@ -1231,17 +1244,21 @@ mod dossier {
     ];
 
     pub(super) fn body(s: &App, p: Paint) -> El {
+        let mut sheet = raised_sheet(p, dossier_content(s, p)).w_full();
+        if !p.dark() {
+            sheet = sheet
+                .fill(Color::srgb(0xfffdf8))
+                .border(p.hair, p.spec.ink.alpha(0.22));
+        }
         if s.discover_peek_docked() {
-            let content = dossier_content(s, p);
             el().key("disc-dossier")
                 .w(356.)
                 .min_w(356.)
                 .h_full()
                 .py(10.)
                 .pr(10.)
-                .child(raised_sheet(p, content).w_full().h_full())
+                .child(sheet.h_full())
         } else {
-            let content = dossier_content(s, p);
             let base = s
                 .discover
                 .peek_subject
@@ -1250,12 +1267,24 @@ mod dossier {
                 .unwrap_or_else(|| "disc:peek:none".into());
             let back = back_button(p, &base);
             let column = col()
-                .w(346.)
-                .min_w(346.)
+                .w_full()
+                .max_w(640.)
                 .h_full()
-                .py(10.)
-                .child(row().w_full().h(34.).center_y().child(back).child(spacer()))
-                .child(raised_sheet(p, content).w_full().grow(1.).min_h(0.));
+                .pb(8.)
+                .child(
+                    row()
+                        .w_full()
+                        .h(34.)
+                        .center_y()
+                        .child(back)
+                        .child(spacer())
+                        .children(
+                            MORE_BELOW
+                                .get()
+                                .then(|| crate::theme::hint_pair("PgDn", "more", p)),
+                        ),
+                )
+                .child(sheet.grow(1.).min_h(0.));
             col().key("disc-dossier").w_full().grow(1.).min_h(0.).child(
                 row()
                     .w_full()
@@ -1268,7 +1297,6 @@ mod dossier {
     }
 
     fn back_button(p: Paint, base: &str) -> El {
-        // Pointer Back belongs to the dossier. Global Escape clears search/filters first.
         ghost_action(format!("{base}:back"), "Back", None, p)
             .focusable(true)
             .on_press(|app: &mut App| {
@@ -1299,6 +1327,7 @@ mod dossier {
         let loading = detail.is_none() && s.discover.peek_error.is_none();
         let failed = detail.is_none() && s.discover.peek_error.is_some();
         let actions = s.discover_peek_actions();
+        let compact = s.win_h < 620.;
 
         let mut scroll = col()
             .key(format!("{base}:scroll"))
@@ -1306,6 +1335,7 @@ mod dossier {
             .grow(1.)
             .min_h(0.)
             .scroll(ScrollSpec::default())
+            .on_scroll_tail_gap_if(1., |_: &mut App, more| MORE_BELOW.replace(more) != more)
             .scroll_fade(
                 ScrollFade::strength(16.)
                     .linear()
@@ -1324,7 +1354,12 @@ mod dossier {
             scroll = scroll.child(band);
         }
 
-        let mut content = col().w_full().px(18.).pt(4.).pb(20.).gap(14.);
+        let mut content = col()
+            .w_full()
+            .px(18.)
+            .pt(4.)
+            .pb(20.)
+            .gap(if compact { 6. } else { 14. });
         let title = meta.as_ref().map_or_else(
             || {
                 if loading {
@@ -1335,7 +1370,7 @@ mod dossier {
             },
             |meta| meta.title.clone(),
         );
-        let mut heading = col().w_full().gap(6.).child(
+        let mut heading = col().w_full().gap(if compact { 2. } else { 6. }).child(
             text(title)
                 .key(format!("{base}:title"))
                 .font(serif(22., 600., 27.))
@@ -1431,7 +1466,7 @@ mod dossier {
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
             {
-                let copy = crate::views::home::synopsis(raw, 220);
+                let copy = crate::views::home::synopsis(raw, if compact { 156 } else { 220 });
                 if !copy.is_empty() {
                     content = content.child(
                         text(copy)
@@ -1483,6 +1518,16 @@ mod dossier {
             shell = shell.child(row().px(8.).py(4.).child(back_button(p, &base)));
         }
         shell = shell.child(scroll);
+        if s.discover_peek_docked() && MORE_BELOW.get() {
+            shell = shell.child(
+                row()
+                    .w_full()
+                    .h(24.)
+                    .px(18.)
+                    .center_y()
+                    .child(crate::theme::hint_pair("PgDn", "more", p)),
+            );
+        }
         if !actions.is_empty() {
             shell = shell
                 .child(divider_keyed(&p, format!("{base}:divider")))
@@ -1492,11 +1537,16 @@ mod dossier {
     }
 
     fn actions_bar(s: &App, p: Paint, base: &str, actions: &[DiscoverAction]) -> El {
-        let mut bar = col().w_full().px(18.).py(14.).gap(8.);
+        let mut bar = col()
+            .w_full()
+            .px(18.)
+            .py(if s.win_h < 620. { 8. } else { 14. })
+            .gap(8.);
         let stacked = actions.len() > 2
-            || actions
-                .iter()
-                .any(|action| action.label().chars().count() >= 16);
+            || s.discover_peek_docked()
+                && actions
+                    .iter()
+                    .any(|action| action.label().chars().count() >= 16);
         if actions.len() <= 2 && !stacked {
             let mut line = row().w_full().gap(8.);
             for (i, action) in actions.iter().enumerate() {
@@ -1524,7 +1574,7 @@ mod dossier {
 
     fn action_button(s: &App, p: Paint, base: &str, index: usize, action: &DiscoverAction) -> El {
         let label = match action {
-            DiscoverAction::Request { media_type, .. } if media_type == "movie" => "Request Movie…",
+            DiscoverAction::Request { .. } => "Review request…",
             _ => action.label(),
         };
         let active = s.discover.focus == DiscoverFocus::Peek && s.discover.peek_action_btn == index;
@@ -1826,7 +1876,7 @@ mod dossier {
         let mut seen: Vec<(&'static str, i64)> = Vec::new();
         let mut cards = Vec::new();
         for child in items {
-            if cards.len() >= 8 {
+            if cards.len() >= 4 {
                 break;
             }
             let Some(kind) = kind_of(&child.media_type) else {
@@ -1859,12 +1909,12 @@ mod dossier {
                         .key(format!("{base}:similar-label")),
                 )
                 .child(
-                    el().key(format!("{base}:similar-strip"))
+                    row()
+                        .key(format!("{base}:similar-strip"))
                         .w_full()
-                        .scroll_x()
-                        .scroll_x_wheel(true)
-                        .scroll_edge_fade(12.)
-                        .child(row().gap(10.).py(8.).children(cards)),
+                        .gap(10.)
+                        .py(8.)
+                        .children(cards),
                 ),
         )
     }
@@ -1890,19 +1940,16 @@ mod dossier {
         let image = poster
             .as_deref()
             .and_then(|path| s.get_seerr_art(Some(path), "w185"));
-        let mut plate = shadow_carrier(p)
-            .w(66.)
-            .h(99.)
-            .radius(6.)
-            .fill(p.spec.bg_card);
+        let w = if s.discover_peek_docked() { 68. } else { 104. };
+        let h = w * 1.5;
+        let mut plate = shadow_carrier(p).w(w).h(h).radius(6.).fill(p.spec.bg_card);
         let art = match image {
-            Some(img) => el().w(66.).h(99.).child(fill_art(img, Align::Center)),
-            None => col().w(66.).h(99.).padding(5.).justify_center().child(
-                text(title.to_owned())
-                    .font(serif(10., 550., 12.))
+            Some(img) => el().w(w).h(h).child(fill_art(img, Align::Center)),
+            None => col().w(w).h(h).center().child(
+                text(title.chars().take(1).collect::<String>())
+                    .font(serif(20., 550., 24.))
                     .color(p.muted())
-                    .wrap()
-                    .max_lines(3),
+                    .truncate(),
             ),
         };
         plate = plate
@@ -1912,8 +1959,8 @@ mod dossier {
         let tmdb_id = child.id;
         let mut card = col()
             .key(key)
-            .w(66.)
-            .min_w(66.)
+            .w(w)
+            .min_w(w)
             .focusable(true)
             .focus_ring(2., 2., p.spec.accent)
             .cursor(Cursor::Pointer)
@@ -1922,7 +1969,15 @@ mod dossier {
             .on_press(move |app: &mut App| {
                 app.show_discover_peek_subject(&media_type, tmdb_id);
             })
-            .child(plate);
+            .gap(5.)
+            .child(plate)
+            .child(
+                text(title.to_owned())
+                    .w_full()
+                    .font(sans(11.5, 500., 15.))
+                    .color(p.text())
+                    .truncate(),
+            );
         if let Some(path) = poster {
             card = card.on_visible(move |app: &mut App, visible, _| {
                 if visible {
@@ -1953,7 +2008,18 @@ mod dossier {
         }
         let request_backdrop = backdrop.map(str::to_owned);
         let request_poster = poster.map(str::to_owned);
-        let mut band = el().key(format!("{base}:band")).w_full().h(STILL_H);
+        let h = if s.win_h < 620. {
+            62.
+        } else if s.discover_peek_docked() {
+            194.
+        } else {
+            120.
+        };
+        let mut band = el()
+            .key(format!("{base}:band"))
+            .w_full()
+            .h(h)
+            .clip_rounded(0.);
         if request_backdrop.is_some() || request_poster.is_some() {
             band = band.on_visible(move |app: &mut App, visible, _| {
                 if !visible {
@@ -1968,38 +2034,29 @@ mod dossier {
             });
         }
         if let Some(image) = s.get_seerr_art(backdrop, "w780") {
-            let picture = el()
-                .w(STILL_W)
-                .h(STILL_H)
-                .child(fill_art(image, Align::Start));
-            let mut feathered = el()
+            let feathered = el()
                 .absolute(0., 0.)
                 .w_full()
                 .h_full()
-                .mask_linear(PI, PEEK_MASK);
-            feathered = feathered.child(
-                row()
-                    .w_full()
-                    .h_full()
-                    .justify_center()
-                    .center_y()
-                    .child(picture),
-            );
-            feathered = feathered.child(glow);
+                .mask_linear(PI, PEEK_MASK)
+                .child(fill_art(image, Align::Center))
+                .child(glow);
             return Some(band.child(feathered));
         }
         let Some(path) = poster else {
             return Some(band.child(glow));
         };
         let image = s.get_seerr_art(Some(path), "w342");
+        let ph = (h - 8.).min(132.);
+        let pw = ph * 2. / 3.;
         let mut plate = shadow_carrier(p)
-            .w(88.)
-            .h(132.)
+            .w(pw)
+            .h(ph)
             .radius(8.)
             .fill(p.spec.bg_card);
         let art = match image {
-            Some(img) => el().w(88.).h(132.).child(fill_art(img, Align::Center)),
-            None => el().w(88.).h(132.),
+            Some(img) => el().w(pw).h(ph).child(fill_art(img, Align::Center)),
+            None => el().w(pw).h(ph),
         };
         plate = plate
             .child(clipped_content(8., art))
@@ -2147,11 +2204,6 @@ mod requests {
         if !kind.is_empty() {
             parts.push(kind.to_owned());
         }
-        if kind == "TV"
-            && let Some(seasons) = seasons_label(&item.seasons)
-        {
-            parts.push(seasons);
-        }
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
@@ -2294,6 +2346,13 @@ mod requests {
         } else {
             column.items_start()
         };
+        if item.request_status == 5 && item.media_status == Some(5) {
+            return column.child(super::badge(
+                p,
+                discover_request_key(item.id, "media"),
+                "Available",
+            ));
+        }
         column = column.child(super::badge(
             p,
             discover_request_key(item.id, "status"),
@@ -2358,12 +2417,25 @@ mod requests {
                     .wrap(),
             );
         if let Some(meta) = meta_line(item) {
-            block = block.child(
+            let mut facts = row().w_full().gap(8.).center_y().flex_wrap().child(
                 text(meta)
                     .font(sans(12., 450., 16.))
                     .color(p.muted())
                     .wrap(),
             );
+            if item.media_type.trim().eq_ignore_ascii_case("tv")
+                && let Some(seasons) = seasons_label(&item.seasons)
+            {
+                facts = facts.child(
+                    row().px(6.).radius(4.).fill(p.spec.ink.alpha(0.08)).child(
+                        text(seasons)
+                            .font(num(12., 650., 17.))
+                            .color(p.text())
+                            .wrap(),
+                    ),
+                );
+            }
+            block = block.child(facts);
         }
         let name = item
             .requested_by
@@ -2455,7 +2527,7 @@ mod requests {
             });
         let target = crate::views::action_focus(button, p, active, "req-action-focus");
         if !movie {
-            return Some(target);
+            return Some(row().w(CONTROLS_W).center_y().child(target));
         }
         let open = ghost_action(discover_request_key(id, "open"), "Open", None, p)
             .focusable(true)
@@ -2466,7 +2538,14 @@ mod requests {
                     app.navigate(crate::state::Route::Detail(library_id.clone()));
                 }
             });
-        Some(row().gap(4.).center_y().child(open).child(target))
+        Some(
+            row()
+                .w(CONTROLS_W)
+                .gap(4.)
+                .center_y()
+                .child(open)
+                .child(target),
+        )
     }
 
     fn cancel_action(s: &App, p: Paint, item: &SeerrRequestItem) -> Option<El> {
@@ -2511,7 +2590,7 @@ mod requests {
                 .key(key)
                 .w(CONTROLS_W)
                 .gap(6.)
-                .items_end()
+                .items_start()
                 .children(actions)
         } else {
             row().key(key).gap(6.).center_y().children(actions)
@@ -2536,17 +2615,17 @@ mod requests {
             }
         };
         let fill = if selected {
-            p.spec.accent.alpha(0.09)
+            p.spec.accent.alpha(if p.dark() { 0.09 } else { 0.18 })
         } else {
             Color::TRANSPARENT
         };
         let hover = if selected {
-            p.spec.accent.alpha(0.13)
+            p.spec.accent.alpha(if p.dark() { 0.13 } else { 0.22 })
         } else {
             p.spec.ink.alpha(0.055)
         };
         let border = if selected && s.discover.focus == DiscoverFocus::Requests {
-            p.spec.accent.alpha(0.5)
+            p.spec.accent.alpha(if p.dark() { 0.5 } else { 0.85 })
         } else {
             Color::TRANSPARENT
         };
@@ -2834,7 +2913,14 @@ mod requests {
         fn available_film_opens_the_verified_library_id() {
             let mut film = request(42, "movie", 5, Some(5), Some(7));
             film.jellyfin_media_id = Some("verified-film".into());
-            let mut rt = render(app_with(vec![film]), 900., 700.);
+            let mut show = request(43, "tv", 2, Some(4), Some(7));
+            show.jellyfin_media_id = Some("verified-show".into());
+            let mut rt = render(app_with(vec![film, show]), 900., 700.);
+            assert!(!has(&rt, "req:42:status"));
+            assert!(has(&rt, "req:42:media"));
+            assert!(has(&rt, "req:43:status") && has(&rt, "req:43:media"));
+            let open_x = |id| super::super::tests::rect(&rt, &format!("req:{id}:open"))[0];
+            assert_eq!(open_x(42), open_x(43));
             assert!(has(&rt, "req:42:play"));
             assert!(!has(&rt, "req:42:cancel"));
             rt.click("req:42:open");
@@ -3138,8 +3224,33 @@ mod tests {
     }
 
     #[test]
+    fn search_reveals_selected_caption_above_the_fade() {
+        for (w, h) in [(760., 520.), (900., 700.), (1440., 900.)] {
+            let mut app = App::new();
+            app.discover.search.edit = rune::TextEdit::new("archive");
+            app.discover.search_query_sent = "archive".into();
+            app.discover.search_local = vec![runefin_core::models::MediaItem {
+                id: "local".into(),
+                item_type: "Movie".into(),
+                name: "First print".into(),
+                ..Default::default()
+            }];
+            app.discover.grid_selected = 1;
+            app.discover.search_results = (1..=10).map(movie).collect();
+            let rt = render(app, w, h);
+            let [left, top, _, height] = rect(&rt, "disc-scroll");
+            let [x, y, _, card_h] = rect(&rt, "disc:results:movie:1:card");
+            assert_eq!(x - left, 28.);
+            assert!(
+                y + card_h <= top + height - 18.,
+                "{w}: card {y} + {card_h}, viewport {top} + {height}"
+            );
+        }
+    }
+
+    #[test]
     fn search_and_peek_share_one_hot_ring() {
-        for (w, h) in [(1440., 900.), (900., 700.)] {
+        for (w, h) in [(1440., 900.), (900., 700.), (760., 520.)] {
             let mut app = App::new();
             app.discover.search.edit = rune::TextEdit::new("archive");
             app.discover.search_query_sent = "archive".into();
@@ -3163,10 +3274,13 @@ mod tests {
                     id: 1,
                     media_type: "movie".into(),
                     title: "Archive print 1".into(),
+                    backdrop_path: Some("/still.jpg".into()),
+                    cast: vec!["First actor".into(), "Second actor".into()],
+                    directors: vec!["Director name".into()],
                     genres: vec!["Drama".into(), "History".into()],
                     overview: Some("A screening in the archive. ".repeat(20)),
                     jellyfin_media_id: Some("local".into()),
-                    similar: vec![movie(2), movie(3)],
+                    similar: (2..=8).map(movie).collect(),
                     ..Default::default()
                 });
             });
@@ -3178,6 +3292,24 @@ mod tests {
                 x >= left && y >= top && x + width <= left + bw + 1. && y + height <= top + bh + 1.
             );
             let [ax, ay, aw, ah] = rect(&rt, "disc-peek-hot");
+            let [_, cy, _, ch] = rect(&rt, "disc:peek:movie:1:credits");
+            let [_, sy, sw, sh] = rect(&rt, "disc:peek:movie:1:scroll");
+            assert!(
+                cy + ch <= sy + sh,
+                "{w}: credits {cy}+{ch}, scroll {sy}+{sh}"
+            );
+            assert_eq!(sw, rect(&rt, "disc:peek:movie:1:band")[2]);
+            assert!(sw >= if w < 1040. { 600. } else { 340. });
+            assert_eq!(
+                rt.elements()
+                    .iter()
+                    .filter(|e| e
+                        .key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("disc:similar:")))
+                    .count(),
+                4
+            );
             assert!(
                 aw > 0.
                     && ah > 0.

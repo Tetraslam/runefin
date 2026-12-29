@@ -20,7 +20,7 @@ use runefin_core::models::{
 };
 
 use crate::client::DaemonReq;
-use crate::state::{App, Route};
+use crate::state::{App, Route, series_tmdb_id};
 
 const GUTTER: f32 = 28.;
 const POSTER_RADIUS: f32 = 10.;
@@ -314,24 +314,7 @@ fn play_label(det: &ItemDetailPayload) -> String {
     label
 }
 
-/// The series' TMDB ID from provider metadata: case-insensitive `Tmdb` key, positive number.
-fn series_tmdb_id(item: &MediaItem) -> Option<i64> {
-    if item.item_type != "Series" {
-        return None;
-    }
-    item.provider_ids
-        .get("Tmdb")
-        .or_else(|| {
-            item.provider_ids
-                .iter()
-                .find_map(|(k, v)| k.eq_ignore_ascii_case("Tmdb").then_some(v))
-        })
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .filter(|&id| id > 0)
-}
-
-/// The five indexed buttons, in the order `App::detail_action_btn` counts them, plus the
-/// Series-only request bridge beside Identify and Refresh.
+/// Keep the indexed actions in `App::detail_action_btn` order, including the series bridge.
 fn action_rail(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
     let item = &det.item;
     let watched = if item.played {
@@ -346,35 +329,39 @@ fn action_rail(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
         secondary("det-played", watched, None, p),
         ghost_action("det-identify", "Identify", None, p),
     ];
+    let request = series_tmdb_id(item).map(|_| {
+        secondary("det-request-seasons", "Request more seasons", None, p)
+            .role("button")
+            .label("Request more seasons")
+    });
     let mut rail = row().w_full().flex_wrap().center_y().gap(12.).pt(4.);
     let mut links = row().flex_wrap().center_y().gap(4.);
-    for (i, button) in buttons.into_iter().enumerate() {
+    for (i, button) in buttons.into_iter().chain(request).enumerate() {
         // Pointer and Enter share one dispatcher, so they can't drift apart.
-        let button = button.on_press(move |app: &mut App| {
-            app.detail_actions_focus = true;
-            app.detail_action_btn = i;
-            app.open_selected();
-        });
+        let button = button
+            .on_focus_change(move |app: &mut App, focused, _| {
+                if focused {
+                    app.detail_actions_focus = true;
+                    app.detail_action_btn = i;
+                }
+            })
+            .on_press(move |app: &mut App| {
+                app.detail_actions_focus = true;
+                app.detail_action_btn = i;
+                app.open_selected();
+            });
         let active = s.detail_actions_focus && s.detail_action_btn == i;
-        let button = action_focus(button, p, active, "det-action-focus");
-        if i == 4 {
+        // Tab updates the same index. Don't leave a second native ring behind after H/L.
+        let button = action_focus(button, p, active, "det-action-focus").focus_ring(
+            0.,
+            0.,
+            Color::TRANSPARENT,
+        );
+        if i >= 4 {
             links = links.child(button);
         } else {
             rail = rail.child(button);
         }
-    }
-    if let Some(tmdb_id) = series_tmdb_id(item) {
-        links = links.child(
-            secondary("det-request-seasons", "Request more seasons", None, p)
-                .role("button")
-                .label("Request more seasons")
-                .focusable(true)
-                .focus_ring(2., 2., p.spec.accent)
-                .on_press(move |app: &mut App| {
-                    app.detail_actions_focus = false;
-                    app.open_seerr_request_sheet("tv", tmdb_id);
-                }),
-        );
     }
     let id = item.id.clone();
     col().w_full().gap(4.).child(rail).child(
@@ -858,7 +845,8 @@ mod tests {
             })
         );
         assert!(rt.state.seerr_sheet.open);
-        assert!(!rt.state.detail_actions_focus);
+        assert!(rt.state.detail_actions_focus);
+        assert_eq!(rt.state.detail_action_btn, 5);
     }
 
     #[test]
@@ -879,6 +867,13 @@ mod tests {
         app.detail = Some(detail_of(series_with_providers(&[("Tmdb", "1399")])));
         let mut rt = render(app, (1360., 860.));
         rt.focus_by_role("button", "Request more seasons");
+        for _ in 0..60 {
+            rt.frame(1. / 60.);
+        }
+        assert_eq!(rt.state.detail_action_btn, 5);
+        let [x, _, w, _] = rect(&rt, "det-request-seasons");
+        let [ring_x, _, _, _] = rect(&rt, "det-action-focus");
+        assert!((x - 6. ..x + w).contains(&ring_x));
         rt.key(rune::KeyEvent {
             key: rune::Key::Enter,
             mods: Default::default(),

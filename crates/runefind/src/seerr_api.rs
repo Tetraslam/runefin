@@ -18,14 +18,13 @@ use runefin_core::models::{
     SeerrCreateRequest, SeerrDetail, SeerrDiscoverPayload, SeerrProfileOption, SeerrRequestItem,
     SeerrRequestSummary, SeerrSearchResult, SeerrStatus,
 };
-use runefin_core::seerr::{SeerrClient, SeerrError};
+use runefin_core::seerr::{MAX_REQUEST_TAKE, SeerrClient, SeerrError};
 
 use crate::AppState;
 use crate::seerr_cache::Session;
 
 const MAX_SEARCH_QUERY_CHARS: usize = 256;
 const MAX_SEARCH_PAGE: u32 = 500;
-const DEFAULT_REQUEST_TAKE: u32 = 50;
 
 pub(crate) enum ApiError {
     Seerr(SeerrError),
@@ -469,9 +468,9 @@ pub(crate) async fn get_requests(
     ) {
         return bad_request("filter must be all, pending, approved, processing or available");
     }
-    let take = query.take.unwrap_or(DEFAULT_REQUEST_TAKE);
-    if !(1..=100).contains(&take) {
-        return bad_request("take must be 1 to 100");
+    let take = query.take.unwrap_or(MAX_REQUEST_TAKE);
+    if !(1..=MAX_REQUEST_TAKE).contains(&take) {
+        return bad_request("take must be 1 to 200");
     }
     let result = read_through(&state, move |session| {
         let filter = filter.clone();

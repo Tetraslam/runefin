@@ -8,7 +8,7 @@ use runefin_core::models::SeerrSearchResult;
 use runefin_core::models::{HomePayload, MediaItem};
 
 use crate::client::DaemonReq;
-use crate::state::{AdminTab, App, Dialog, DiscoverTab, Route, local_id, requestable};
+use crate::state::{AdminTab, App, Dialog, DiscoverTab, Route, local_id, requestable, title_rank};
 use crate::theme::{RunefinTheme, clean_display_title};
 
 /// Fit the list, not just its enclosing clip, so Rune can reveal every selected row.
@@ -60,35 +60,50 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
     let open = verb(&query, "Open", "Quick open");
     let play = verb(&query, "Play", "Quick play");
 
-    // 1. Titles open first, then everything else opens, then the same hits as explicit Play rows.
+    // Keep credit and overview matches behind titles, even when the daemon returns them first.
     if live {
-        let hits = live_hits(s, &query);
-        for hit in &hits {
-            let label = if hit.is_title {
+        let lower = query.to_lowercase();
+        let (mut hits, incidental): (Vec<_>, Vec<_>) = live_hits(s, &query)
+            .into_iter()
+            .partition(|hit| hit.title.to_lowercase().contains(&lower));
+        let mut remote: Vec<_> = s.search_seerr.iter().collect();
+        remote.sort_by_key(|sr| title_rank(&sr.title, &lower));
+        let reserve_remote = remote
+            .first()
+            .is_some_and(|sr| title_rank(&sr.title, &lower) <= 1);
+        if reserve_remote {
+            hits.sort_by_key(|hit| title_rank(&hit.title, &lower));
+        }
+        // The palette groups rows before rendering. Keep overflow and Play rows out
+        // of the leading section when a remote title needs a first-screen slot.
+        let reserve_remote =
+            reserve_remote && !hits.iter().any(|hit| title_rank(&hit.title, &lower) == 0);
+        for (i, hit) in hits.iter().enumerate() {
+            let overflow = reserve_remote && i >= 4;
+            let label = if hit.is_title && !overflow {
                 hit.title.clone()
             } else {
                 format!("{open} · {}", hit.title)
             };
             let id = format!("open:{}", hit.id);
             seen.insert(id.clone());
-            let mut item = PaletteItem::new(id, label, "Matches").icon(&icons::FILE);
+            let group = if overflow { "More matches" } else { "Matches" };
+            let mut item = PaletteItem::new(id, label, group).icon(&icons::FILE);
             if !hit.detail.is_empty() {
                 item = item.subtitle(hit.detail.clone());
             }
             out.push(ranked(item));
         }
-        for hit in hits.iter().filter(|hit| hit.playable).take(6) {
-            let id = format!("play:{}", hit.id);
-            seen.insert(id.clone());
-            out.push(ranked(
-                PaletteItem::new(id, format!("{play} · {}", hit.title), "Matches")
-                    .icon(&icons::MONITOR),
-            ));
-        }
-
         // 2. Seerr titles. A verified local match opens its Detail page; a missing title nobody
         // has asked for opens the request sheet; the rest just say where they stand.
-        for sr in s.search_seerr.iter().take(6) {
+        // Reserve a first-screen slot even if many local titles share the prefix.
+        let overflow = out.split_off(if reserve_remote {
+            out.len().min(4)
+        } else {
+            out.len()
+        });
+        let limit = out.len() + 6;
+        for sr in remote {
             let year = sr.year.as_deref().unwrap_or("?");
             let local = local_id(sr);
             let (prefix, state, group, icon) = if local.is_some() {
@@ -110,14 +125,37 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
             let key = format!("{prefix}:{}:{}", sr.media_type, sr.id);
             if seen.insert(key.clone()) {
                 out.push(ranked(
-                    PaletteItem::new(
-                        key,
-                        format!("Seerr · {} ({year}) [{state}]", sr.title),
-                        group,
-                    )
-                    .icon(icon),
+                    PaletteItem::new(key, format!("{} ({year}) [{state}]", sr.title), group)
+                        .icon(icon),
                 ));
+                if out.len() == limit {
+                    break;
+                }
             }
+        }
+        out.extend(overflow);
+        for (i, hit) in incidental.iter().enumerate() {
+            // The home fallback below must not reintroduce capped or duplicate rows.
+            seen.insert(format!("play:{}", hit.id));
+            let id = format!("open:{}", hit.id);
+            seen.insert(id.clone());
+            if i < 3 {
+                let mut row =
+                    PaletteItem::new(id, format!("{open} · {}", hit.title), "Other matches")
+                        .icon(&icons::FILE);
+                if !hit.detail.is_empty() {
+                    row = row.subtitle(hit.detail.clone());
+                }
+                out.push(ranked(row));
+            }
+        }
+        for hit in hits.iter().filter(|hit| hit.playable).take(6) {
+            let id = format!("play:{}", hit.id);
+            seen.insert(id.clone());
+            out.push(ranked(
+                PaletteItem::new(id, format!("{play} · {}", hit.title), "Quick Play")
+                    .icon(&icons::MONITOR),
+            ));
         }
     }
 
@@ -523,7 +561,8 @@ mod tests {
         let next = vec![episode("e2", "Episode 2", Some(1), Some(2))];
         let pending = shown(&searching("nichijou", vec![], next.clone()));
         assert_eq!(pending[0], "open:show");
-        assert!(pending.contains(&"play:e2".to_string()));
+        assert!(pending.contains(&"open:e2".to_string()));
+        assert!(!pending.contains(&"play:e2".to_string()));
         for local in [
             next.clone(),
             vec![next[0].clone(), item("show", "Nichijou", "Series")],
@@ -536,23 +575,67 @@ mod tests {
     }
 
     #[test]
-    fn titles_lead_even_when_the_query_starts_an_episode_or_a_verb() {
+    fn title_matches_lead_incidental_hits_even_when_the_query_starts_a_verb() {
         for query in ["pl", "play", "op", "open", "episode", "Nichijou", "ni"] {
             let local = vec![
                 episode("e1", "Episode 1", Some(1), Some(1)),
                 episode("e2", "Nichijou 2", Some(1), Some(2)),
-                item(
-                    "film",
-                    "A Film With a Much Longer Name Than Any Episode",
-                    "Movie",
-                ),
+                item("film", "A Film With a Much Longer Name", "Movie"),
             ];
             let ids = shown(&searching(query, local.clone(), local));
             let at = |id: &str| ids.iter().position(|i| i == id).expect(id);
-            for row in ["open:e1", "open:e2", "play:e1", "play:e2"] {
-                assert!(at("open:film") < at(row), "{query}: {ids:?}");
+            for (id, name) in [("e1", "Episode 1"), ("e2", "Nichijou 2")] {
+                let matches = name.to_lowercase().contains(&query.to_lowercase());
+                assert_eq!(
+                    ids.contains(&format!("play:{id}")),
+                    matches,
+                    "{query}: {ids:?}"
+                );
+                if matches {
+                    assert!(
+                        at(&format!("open:{id}")) < at("open:film"),
+                        "{query}: {ids:?}"
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn seerr_exact_title_precedes_credit_hits_on_the_first_screen() {
+        let local = (0..19)
+            .map(|i| item(&i.to_string(), "Ran", "Movie"))
+            .collect();
+        let mut app = searching("akira", local, vec![]);
+        app.search_seerr = (1..=8)
+            .map(|id| SeerrSearchResult {
+                id,
+                media_type: "movie".into(),
+                title: "Akira Khan".into(),
+                ..Default::default()
+            })
+            .collect();
+        app.search_seerr.push(SeerrSearchResult {
+            id: 149,
+            media_type: "movie".into(),
+            title: "Akira".into(),
+            year: Some("1988".into()),
+            ..Default::default()
+        });
+        let ids = shown(&app);
+        assert!(
+            ids.iter().take(6).any(|id| id == "seerr:movie:149"),
+            "{ids:?}"
+        );
+        assert_eq!(ids.iter().filter(|id| id.starts_with("open:")).count(), 3);
+        assert!(!ids.iter().any(|id| id.starts_with("play:")));
+        app.search_local
+            .extend((20..40).map(|i| item(&i.to_string(), "Akira Kurosawa", "Movie")));
+        let ids = shown(&app);
+        assert!(
+            ids.iter().take(6).any(|id| id == "seerr:movie:149"),
+            "{ids:?}"
+        );
     }
 
     #[test]

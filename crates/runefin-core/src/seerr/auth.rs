@@ -77,6 +77,7 @@ pub struct SeerrClient {
     source: SeerrAuthSource,
     account: String,
     linked: Arc<OnceCell<Option<i64>>>,
+    pub(super) metadata_slots: Arc<tokio::sync::Semaphore>,
 }
 
 fn base_url(raw: &str) -> R<String> {
@@ -263,6 +264,7 @@ impl SeerrClient {
             source: auth.source,
             account: account.to_owned(),
             linked: Arc::default(),
+            metadata_slots: Arc::new(tokio::sync::Semaphore::new(6)),
         })
     }
 
@@ -273,12 +275,15 @@ impl SeerrClient {
         query: &[(&str, &str)],
         body: Option<&Value>,
     ) -> R<Value> {
-        let mut req = self
-            .http
-            .request(method.clone(), format!("{}{path}", self.base));
-        if !query.is_empty() {
-            req = req.query(query);
+        // Seerr rejects form-encoded spaces (+) in multiword searches.
+        let mut url = format!("{}{path}", self.base);
+        for (index, (key, value)) in query.iter().enumerate() {
+            url.push(if index == 0 { '?' } else { '&' });
+            url.push_str(&urlencoding::encode(key));
+            url.push('=');
+            url.push_str(&urlencoding::encode(value));
         }
+        let mut req = self.http.request(method.clone(), url);
         if let Some(body) = body {
             req = req.json(body);
         }

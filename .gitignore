@@ -3,3 +3,4 @@ spikes/*/target/
 *.log
 docs/swarm/stage3-renders/
 docs/swarm/stage4-renders/
+docs/swarm/seerr-renders/

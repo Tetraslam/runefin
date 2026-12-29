@@ -38,6 +38,7 @@ pub fn view(s: &App, p: Paint) -> El {
                 ),
         )
         .child(p.divider())
+        .child(col().h(12.))
         // Bounded by the pane, so the sections scroll and the footer stays put.
         .child(scroll_body(
             p,
@@ -53,7 +54,7 @@ pub fn view(s: &App, p: Paint) -> El {
                     mal_sec(s, p),
                 ],
             )
-            .pt(16.),
+            .pt(4.),
         ))
 }
 
@@ -422,7 +423,7 @@ fn seerr_row(s: &App, p: Paint) -> El {
         .control(
             Button::new("Open Discover")
                 .key("set-seerr-open")
-                .tone(ButtonTone::Primary)
+                .tone(ButtonTone::Ghost)
                 .on_press(|app: &mut App| app.navigate(Route::Discover))
                 .build(p),
         )

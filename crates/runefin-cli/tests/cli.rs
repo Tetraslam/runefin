@@ -651,6 +651,19 @@ async fn seerr_search_distinguishes_empty_results_from_remote_failure() {
 }
 
 #[tokio::test]
+async fn seerr_show_labels_unrequested_titles() {
+    for status in [Value::Null, json!(1)] {
+        let mut detail = seerr_detail_json();
+        detail["media_status"] = status;
+        let body = detail.to_string();
+        let replies = [("GET /seerr/detail/movie/693134", 200, body.as_str())];
+        let (out, _) = invoke(&["seerr", "show", "movie", "693134"], &replies).await;
+        assert!(out.status.success(), "{out:?}");
+        assert!(stdout(&out).contains("Not requested"));
+    }
+}
+
+#[tokio::test]
 async fn seerr_show_renders_detail_similar_requests_and_profiles() {
     let detail = seerr_detail_json().to_string();
     let replies = [("GET /seerr/detail/movie/693134", 200, detail.as_str())];
@@ -723,7 +736,7 @@ async fn seerr_requests_defaults_filters_and_take() {
     for (args, expected) in [
         (
             vec!["seerr", "requests", "--json"],
-            "GET /seerr/requests?filter=all&take=50",
+            "GET /seerr/requests?filter=all&take=200",
         ),
         (
             vec![
@@ -742,7 +755,7 @@ async fn seerr_requests_defaults_filters_and_take() {
     }
 
     let replies = [(
-        "GET /seerr/requests?filter=all&take=50",
+        "GET /seerr/requests?filter=all&take=200",
         200,
         items.as_str(),
     )];

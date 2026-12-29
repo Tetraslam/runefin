@@ -457,6 +457,37 @@ pub fn requestable(sr: &SeerrSearchResult) -> bool {
     }
 }
 
+fn local_tmdb_id(item: &MediaItem) -> Option<i64> {
+    item.provider_ids
+        .get("Tmdb")
+        .or_else(|| {
+            item.provider_ids
+                .iter()
+                .find_map(|(k, v)| k.eq_ignore_ascii_case("Tmdb").then_some(v))
+        })
+        .and_then(|id| id.trim().parse().ok())
+        .filter(|&id| id > 0)
+}
+
+pub fn series_tmdb_id(item: &MediaItem) -> Option<i64> {
+    (item.item_type == "Series")
+        .then(|| local_tmdb_id(item))
+        .flatten()
+}
+
+pub fn title_rank(title: &str, lower_query: &str) -> u8 {
+    let title = title.trim().to_lowercase();
+    if title == lower_query {
+        0
+    } else if title.starts_with(lower_query) {
+        1
+    } else if title.contains(lower_query) {
+        2
+    } else {
+        3
+    }
+}
+
 fn seerr_kind(media_type: &str) -> Option<&'static str> {
     match media_type.trim().to_ascii_lowercase().as_str() {
         "movie" => Some("movie"),
@@ -1183,7 +1214,7 @@ impl App {
         self.discover.requests_loading = true;
         self.send(DaemonReq::FetchSeerrRequests {
             filter: "all".into(),
-            take: 50,
+            take: 200,
             r#gen,
         });
     }
@@ -1393,9 +1424,19 @@ impl App {
         if self.discover_search_active() {
             return Vec::new();
         }
+        let mut trending = HashSet::new();
         (0..=3)
             .filter_map(|index| {
-                let items = self.discover_shelf_items(index);
+                let mut items = self.discover_shelf_items(index);
+                let key = |sr: &SeerrSearchResult| (seerr_kind_of_result(sr), sr.id);
+                if index == 0 {
+                    trending.extend(items.iter().take(7).map(|sr| key(sr)));
+                } else if matches!(index, 1 | 2) {
+                    let fresh = |sr: &&SeerrSearchResult| !trending.contains(&key(sr));
+                    if items.iter().filter(|sr| fresh(sr)).count() >= 7 {
+                        items.retain(fresh);
+                    }
+                }
                 (!items.is_empty()).then(|| DiscoverShelf {
                     index,
                     section: discover_shelf_section(index),
@@ -1534,6 +1575,10 @@ impl App {
             .copied()
     }
 
+    pub fn discover_can_peek(&self) -> bool {
+        self.discover_selected_subject().is_some()
+    }
+
     fn discover_selected_subject(&self) -> Option<(String, i64)> {
         if self.discover.tab == DiscoverTab::Requests {
             let row = self.discover_selected_result_request()?;
@@ -1543,11 +1588,20 @@ impl App {
         if self.discover_search_active() {
             let sr = match self.discover_selected_grid_item()? {
                 DiscoverSelected::Remote(sr) => sr,
-                DiscoverSelected::Local(item) => self
-                    .discover
-                    .search_results
-                    .iter()
-                    .find(|sr| local_id(sr) == Some(item.id.as_str()))?,
+                DiscoverSelected::Local(item) => {
+                    if let Some(id) = local_tmdb_id(item) {
+                        let kind = match item.item_type.to_ascii_lowercase().as_str() {
+                            "movie" | "film" => "movie",
+                            "series" | "tv" | "show" => "tv",
+                            _ => return None,
+                        };
+                        return Some((kind.into(), id));
+                    }
+                    self.discover
+                        .search_results
+                        .iter()
+                        .find(|sr| local_id(sr) == Some(item.id.as_str()))?
+                }
             };
             let kind = seerr_kind_of_result(sr)?;
             return (sr.id > 0).then(|| (kind.to_string(), sr.id));
@@ -1637,9 +1691,9 @@ impl App {
             return;
         }
         let Some(subject) = self.discover_selected_subject() else {
+            self.close_discover_peek();
             self.discover.peek_subject = None;
             self.discover.peek_detail = None;
-            self.discover.peek_trail.clear();
             return;
         };
         if self.discover.peek_subject.as_ref() == Some(&subject) {
@@ -1720,27 +1774,24 @@ impl App {
         });
     }
 
-    pub fn toggle_discover_peek(&mut self) {
-        if self.discover.peek_open {
-            self.discover.peek_open = false;
-            if self.discover.focus == DiscoverFocus::Peek {
-                self.discover.focus = if self.discover.tab == DiscoverTab::Requests {
-                    DiscoverFocus::Requests
-                } else {
-                    DiscoverFocus::Grid
-                };
-            }
-            return;
-        }
-        self.discover.peek_open = true;
-        self.discover.focus = DiscoverFocus::Peek;
-        self.discover.peek_action_btn = 0;
-        if self.discover.tab == DiscoverTab::Requests {
-            if let Some(row) = self.discover_selected_result_request() {
-                self.open_discover_peek_root(&row.media_type, row.tmdb_id);
-            }
+    fn close_discover_peek(&mut self) {
+        self.discover.peek_open = false;
+        self.discover.peek_trail.clear();
+        self.discover.focus = if self.discover.tab == DiscoverTab::Requests {
+            DiscoverFocus::Requests
         } else {
-            self.sync_discover_peek();
+            DiscoverFocus::Grid
+        };
+    }
+
+    pub fn toggle_discover_peek(&mut self) {
+        if !self.discover.peek_open
+            && let Some((kind, id)) = self.discover_selected_subject()
+        {
+            self.discover.peek_action_btn = 0;
+            self.open_discover_peek_root(&kind, id);
+        } else {
+            self.close_discover_peek();
         }
     }
 
@@ -2217,52 +2268,26 @@ impl App {
         true
     }
 
-    pub fn discover_back(&mut self, tx: &mut Tx) -> bool {
+    pub fn discover_back(&mut self, _tx: &mut Tx) -> bool {
         if self.route != Route::Discover {
             return false;
         }
-        let _ = tx;
-        if self.discover.cancel_confirm.values().any(|s| s.is_armed()) {
-            self.disarm_discover_confirms();
-            return true;
-        }
-        if self.discover.tab == DiscoverTab::Discover {
-            let search_active = self.discover.search.is_active()
-                || !self.discover.search_query_sent.is_empty()
-                || self.discover.kind != DiscoverKind::All
-                || self.discover.missing_only;
-            if search_active {
-                self.clear_discover_search();
-                return true;
-            }
-        } else if self.discover.request_filter != RequestFilter::All {
-            self.set_request_filter(RequestFilter::All);
-            return true;
-        }
-        if self.discover.focus == DiscoverFocus::Peek {
+        if self.discover.peek_open {
             if let Some(prev) = self.discover.peek_trail.pop() {
                 self.discover.peek_subject = Some(prev);
+                self.discover.focus = DiscoverFocus::Peek;
                 self.fetch_discover_peek_detail();
-                return true;
-            }
-            let docked = self.discover_peek_docked();
-            self.discover.focus = if self.discover.tab == DiscoverTab::Requests {
-                DiscoverFocus::Requests
             } else {
-                DiscoverFocus::Grid
-            };
-            if !docked {
-                self.discover.peek_open = false;
+                self.close_discover_peek();
             }
             return true;
         }
-        if self.discover.tab == DiscoverTab::Discover
-            && self.discover.peek_open
-            && !self.discover_peek_docked()
-        {
-            self.discover.peek_open = false;
+        if self.discover.tab == DiscoverTab::Discover && self.discover_search_active() {
+            self.clear_discover_search();
+            self.discover.focus = DiscoverFocus::Grid;
             return true;
         }
+        self.disarm_discover_confirms();
         false
     }
 
@@ -2598,6 +2623,33 @@ impl App {
         }
         self.discover.search_local = local;
         self.reconcile_discover_selection();
+        self.select_discover_title();
+    }
+
+    fn select_discover_title(&mut self) {
+        if self.route != Route::Discover
+            || self.discover.tab != DiscoverTab::Discover
+            || self.discover.peek_open
+            || self.discover.grid_selected != 0
+        {
+            return;
+        }
+        let query = self.discover.search.query().trim().to_lowercase();
+        let local = self.discover_filtered_local();
+        if query.is_empty() || local.iter().any(|item| title_rank(&item.name, &query) < 3) {
+            return;
+        }
+        if let Some((index, _)) = self
+            .discover_filtered_results()
+            .iter()
+            .enumerate()
+            .map(|(i, sr)| (i, title_rank(&sr.title, &query)))
+            .filter(|&(_, rank)| rank <= 1)
+            .min_by_key(|&(_, rank)| rank)
+        {
+            self.discover.grid_selected = local.len() + index;
+            self.queue_discover_vertical();
+        }
     }
 
     fn handle_seerr_search(&mut self, r#gen: u64, result: Result<Vec<SeerrSearchResult>, String>) {
@@ -2610,6 +2662,7 @@ impl App {
                 self.discover.search_results = rows;
                 self.discover.search_error = None;
                 self.reconcile_discover_selection();
+                self.select_discover_title();
                 if self.discover.peek_open {
                     self.sync_discover_peek();
                 }
@@ -3541,8 +3594,10 @@ impl App {
                 let eps = self.visible_detail_episodes().len();
                 if self.detail_actions_focus {
                     if dx != 0 {
-                        self.detail_action_btn =
-                            self.detail_action_btn.saturating_add_signed(dx).min(4);
+                        self.detail_action_btn = self
+                            .detail_action_btn
+                            .saturating_add_signed(dx)
+                            .min(self.detail_action_count() - 1);
                         return true;
                     }
                     if dy <= 0 || eps == 0 {
@@ -3611,14 +3666,23 @@ impl App {
                 }
             }
             Route::Home | Route::Library(_) => self.navigate(Route::Detail(id)),
-            Route::Detail(_) if self.detail_actions_focus => self.run_detail_action(id),
+            Route::Detail(_) if self.detail_actions_focus => self.activate_detail_action(id),
             Route::Detail(_) | Route::Queue | Route::Downloads => self.play_item(id, None),
             _ => return false,
         }
         true
     }
 
-    fn run_detail_action(&mut self, target_id: String) {
+    pub fn detail_action_count(&self) -> usize {
+        5 + usize::from(
+            self.detail
+                .as_ref()
+                .and_then(|d| series_tmdb_id(&d.item))
+                .is_some(),
+        )
+    }
+
+    fn activate_detail_action(&mut self, target_id: String) {
         let Some(item) = self.detail.as_ref().map(|d| &d.item) else {
             return;
         };
@@ -3636,6 +3700,11 @@ impl App {
                 });
                 self.admin_forms.identify_query = TextEdit::new(&item.name);
                 self.admin_forms.identify_results.clear();
+            }
+            5 => {
+                if let Some(id) = series_tmdb_id(item) {
+                    self.open_seerr_request_sheet("tv", id);
+                }
             }
             _ => self.play_item(target_id, None),
         }
@@ -5420,6 +5489,44 @@ mod tests {
             title: title.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn discover_popular_shelves_avoid_trending_without_starving_short_feeds() {
+        let mut app = App::new();
+        app.discover.payload = Some(SeerrDiscoverPayload {
+            trending: vec![seerr_sr(1, "movie", "First"), seerr_sr(2, "tv", "Second")],
+            movies: (1..=8).map(|id| seerr_sr(id, "movie", "Movie")).collect(),
+            tv: (1..=4).map(|id| seerr_sr(id, "tv", "Series")).collect(),
+            ..Default::default()
+        });
+        let shelves = app.discover_visible_shelves();
+        assert_eq!(shelves[1].items.len(), 7);
+        assert_eq!(shelves[1].items[0].id, 2);
+        assert_eq!(shelves[2].items.len(), 4);
+    }
+
+    #[test]
+    fn discover_search_reveals_exact_title_before_prefix_and_local_credits() {
+        let mut app = App::new();
+        app.open_discover_search("akira");
+        app.commit_discover_search();
+        let generation = app.discover.search_gen;
+        app.handle_seerr_local(
+            generation,
+            vec![MediaItem {
+                id: "ran".into(),
+                name: "Ran".into(),
+                item_type: "Movie".into(),
+                ..Default::default()
+            }],
+        );
+        let hit = seerr_sr(149, "movie", "Akira");
+        let key = discover_result_card_key(&hit, "card");
+        app.handle_seerr_search(generation, Ok(vec![seerr_sr(200, "tv", "Akira Khan"), hit]));
+        assert_eq!(app.discover.grid_selected, 2);
+        assert!(app.scroll_reveals.iter().any(|r| r.target == key));
+        assert_eq!(app.discover_selected_subject(), Some(("movie".into(), 149)));
     }
 
     fn seerr_season(n: i32, status: Option<i32>) -> runefin_core::models::SeerrSeason {

@@ -388,7 +388,7 @@ enum SeerrCmd {
     Requests {
         #[arg(long,default_value="all",value_parser=["all","pending","approved","processing","available"])]
         filter: String,
-        #[arg(long,default_value_t=50,value_parser=clap::value_parser!(u32).range(1..=100))]
+        #[arg(long,default_value_t=200,value_parser=clap::value_parser!(u32).range(1..=200))]
         take: u32,
     },
     /// Request a movie or TV show

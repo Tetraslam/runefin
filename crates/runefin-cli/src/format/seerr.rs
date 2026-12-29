@@ -126,7 +126,11 @@ pub(crate) fn seerr_cards(v: &Value) {
 
 pub(crate) fn seerr_detail(v: &Value) {
     println!("{}  [{}:{}]", heading(v), text(&v["media_type"]), v["id"]);
-    println!("  {}{}", media_status(&v["media_status"]), progress(v));
+    let status = match v["media_status"].as_i64() {
+        None | Some(1) => "Not requested",
+        _ => media_status(&v["media_status"]),
+    };
+    println!("  {status}{}", progress(v));
     for (label, key) in [
         ("Status", "status_text"),
         ("Runtime (min)", "runtime_mins"),

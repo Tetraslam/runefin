@@ -800,6 +800,12 @@ fn bulk_toggle(app: &mut App, tx: &mut Tx) {
 }
 
 fn sheet_key_event(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Enter && ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.shift {
+        if !tx.key_repeat() {
+            submit_sheet(app, tx);
+        }
+        return true;
+    }
     let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
     if !plain || ev.key == Key::Escape {
         return false;
@@ -908,9 +914,6 @@ fn sheet_key_event(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     let Some(key) = current else {
-        if is_enter {
-            submit_sheet(app, tx);
-        }
         return true;
     };
     if key == KEY_CANCEL {
@@ -934,23 +937,18 @@ fn sheet_key_event(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         submit_sheet(app, tx);
         return true;
     }
-    if is_space {
-        if key == KEY_BULK {
-            bulk_toggle(app, tx);
-        } else if let Some(number) = season_number {
-            let allowed = app.seerr_sheet.allowed_seasons();
-            if allowed.contains(&number) && !sheet_in_flight(app) {
-                app.seerr_sheet.toggle_season(number);
-            }
-        } else if let Some((_, server_id, profile_id)) = profiles.iter().find(|p| p.0 == key)
-            && !sheet_in_flight(app)
-        {
-            app.seerr_sheet.select_profile(*server_id, *profile_id);
+    if key == KEY_BULK {
+        bulk_toggle(app, tx);
+    } else if let Some(number) = season_number {
+        let allowed = app.seerr_sheet.allowed_seasons();
+        if allowed.contains(&number) && !sheet_in_flight(app) {
+            app.seerr_sheet.toggle_season(number);
         }
-        return true;
+    } else if let Some((_, server_id, profile_id)) = profiles.iter().find(|p| p.0 == key)
+        && !sheet_in_flight(app)
+    {
+        app.seerr_sheet.select_profile(*server_id, *profile_id);
     }
-    // Enter submits from every control except an explicit secondary button above.
-    submit_sheet(app, tx);
     true
 }
 
@@ -998,26 +996,41 @@ fn seerr_request_panel(s: &App, p: Paint) -> El {
         .child(marker)
         .child(seerr_header(s, p, kind, detail));
 
+    let message = sheet_message(s);
     if let Some(det) = detail {
         panel = panel.child(seerr_profile_section(s, p));
         if tv {
             let rows = season_rows(det);
-            panel = panel.child(seerr_seasons_toolbar(s, p));
+            let visible = if compact { 3 } else { 6 };
+            panel = panel.child(seerr_seasons_toolbar(s, p, rows.len()));
             if !rows.is_empty() {
-                let viewport_h = if compact {
-                    3.0 * SEERR_ROW_H
-                } else {
-                    6.0 * SEERR_ROW_H
-                };
+                let viewport_h = rows.len().min(visible) as f32 * SEERR_ROW_H;
                 panel = panel.child(seerr_seasons_viewport(s, p, &rows, viewport_h));
+                let mut notes = Vec::new();
+                if rows.len() > visible {
+                    notes.push("↑ ↓ Scroll seasons");
+                }
+                if rows.len() > s.seerr_sheet.allowed_seasons().len() {
+                    notes.push("Available, partial and in-progress seasons are locked.");
+                }
+                if !notes.is_empty() && message.is_none() {
+                    panel = panel.child(
+                        row().w_full().h(28.).px(20.).center_y().child(
+                            text(notes.join("    ·    "))
+                                .font(sans(11.5, 450., 16.))
+                                .color(p.muted()),
+                        ),
+                    );
+                }
             }
         }
     } else {
         panel = panel.child(seerr_detail_state_body(s, p));
     }
-    panel
-        .child(seerr_message_slot(s, p))
-        .child(seerr_footer(s, p))
+    if let Some(message) = message {
+        panel = panel.child(seerr_message_slot(message, p));
+    }
+    panel.child(seerr_footer(s, p))
 }
 
 fn seerr_poster(s: &App, p: Paint, detail: Option<&SeerrDetail>) -> El {
@@ -1136,10 +1149,34 @@ fn seerr_header(s: &App, p: Paint, kind: &'static str, detail: Option<&SeerrDeta
 
 fn seerr_profile_section(s: &App, p: Paint) -> El {
     let sheet = &s.seerr_sheet;
-    let label = text("Quality profile")
-        .key("seerr-profile-label")
-        .font(sans(11.5, 500.0, 15.0))
-        .color(p.muted());
+    let mut label = row().w_full().gap(12.).center_y().child(
+        text("Quality profile")
+            .key("seerr-profile-label")
+            .font(sans(11.5, 500.0, 15.0))
+            .color(p.text()),
+    );
+    let mut hints = Vec::new();
+    for profile in &sheet.profiles {
+        let name = profile.name.trim();
+        if name.eq_ignore_ascii_case("Standard") {
+            hints.push(if profile.is_default {
+                "Standard: 1080p (default)"
+            } else {
+                "Standard: 1080p"
+            });
+        } else if name.eq_ignore_ascii_case("Cinema") {
+            hints.push("Cinema: 4K / remux");
+        }
+    }
+    hints.dedup();
+    if !hints.is_empty() {
+        label = label.child(
+            text(hints.join("  ·  "))
+                .font(sans(11.5, 450., 15.))
+                .color(p.muted())
+                .truncate(),
+        );
+    }
     let section = || {
         col()
             .key("seerr-profile-section")
@@ -1253,7 +1290,7 @@ fn seerr_profile_section(s: &App, p: Paint) -> El {
     )
 }
 
-fn seerr_seasons_toolbar(s: &App, p: Paint) -> El {
+fn seerr_seasons_toolbar(s: &App, p: Paint, total: usize) -> El {
     let sheet = &s.seerr_sheet;
     let allowed = sheet.allowed_seasons();
     let eligible = allowed.len();
@@ -1283,10 +1320,14 @@ fn seerr_seasons_toolbar(s: &App, p: Paint) -> El {
         .center_y()
         .child(p.section_label("Seasons").key("seerr-seasons-label"))
         .child(
-            text(format!("{selected} of {eligible} selected"))
-                .key("seerr-selected-count")
-                .font(num(11.5, 500.0, 15.0))
-                .color(p.muted()),
+            text(if total > eligible {
+                format!("{selected} missing selected · {total} total")
+            } else {
+                format!("{selected} of {eligible} selected")
+            })
+            .key("seerr-selected-count")
+            .font(num(11.5, 500.0, 15.0))
+            .color(p.muted()),
         )
         .child(spacer())
         .child(button)
@@ -1306,7 +1347,7 @@ fn seerr_seasons_viewport(s: &App, p: Paint, rows: &[SeasonRow], viewport_h: f32
         .w_full()
         .h(viewport_h)
         .scroll(ScrollSpec::default())
-        .scroll_fade(ScrollFade::strength(8.0).linear())
+        .scroll_fade(ScrollFade::strength(3.0).linear())
         .child(list)
 }
 
@@ -1436,7 +1477,7 @@ fn seerr_detail_state_body(s: &App, p: Paint) -> El {
     }
 }
 
-fn seerr_message_slot(s: &App, p: Paint) -> El {
+fn seerr_message_slot(message: SheetMessage, p: Paint) -> El {
     let mut slot = row()
         .key("seerr-message")
         .w_full()
@@ -1444,9 +1485,6 @@ fn seerr_message_slot(s: &App, p: Paint) -> El {
         .px(20.0)
         .gap(10.0)
         .center_y();
-    let Some(message) = sheet_message(s) else {
-        return slot.child(el().key("seerr-message-empty").grow(1.0));
-    };
     let ink = match message.tone {
         MsgTone::Muted => p.muted(),
         MsgTone::Warning => p.warning(),
@@ -1489,7 +1527,7 @@ fn seerr_footer(s: &App, p: Paint) -> El {
     let label = if in_flight {
         "Requesting…".to_owned()
     } else if kind == "movie" {
-        "Request Movie".to_owned()
+        "Request movie".to_owned()
     } else {
         let allowed = sheet.allowed_seasons();
         let count = sheet
@@ -1498,9 +1536,9 @@ fn seerr_footer(s: &App, p: Paint) -> El {
             .filter(|n| allowed.contains(n))
             .count();
         if count == 1 {
-            "Request 1 Season".to_owned()
+            "Request 1 season".to_owned()
         } else {
-            format!("Request {count} Seasons")
+            format!("Request {count} seasons")
         }
     };
     let submit = Button::new(label)
@@ -1531,8 +1569,8 @@ fn seerr_footer(s: &App, p: Paint) -> El {
                         .min_w(0.0)
                         .gap(8.0)
                         .center_y()
-                        .child(hint_pair("Esc", "cancel", p))
-                        .child(hint_pair("Enter", "request", p)),
+                        .child(hint_pair("Space", "toggle", p))
+                        .child(hint_pair("Ctrl+Enter", "request", p)),
                 )
                 .child(cancel)
                 .child(submit),
@@ -2261,7 +2299,7 @@ const BROWSE: &[Shortcut] = &[
     ("L H", "Enter Peek from the grid's edge, and leave"),
     ("D", "Download"),
     ("Q", "Add to queue"),
-    ("[ ]", "Previous / next season, Discover or Admin tab"),
+    ("[ ]", "Switch season or tab"),
     ("P", "Return to the player"),
     (",", "Settings"),
     ("Ctrl+B Ctrl+\\", "Show or hide the sidebar"),
@@ -2339,7 +2377,7 @@ fn column_lines(sections: &[Section]) -> usize {
     rows + sections.len().saturating_sub(1)
 }
 
-fn shortcut_column(p: Paint, sections: &[Section]) -> El {
+fn shortcut_column(p: Paint, sections: &[Section], discover: bool) -> El {
     let line = |key: String| {
         row()
             .key(key)
@@ -2361,12 +2399,19 @@ fn shortcut_column(p: Paint, sections: &[Section]) -> El {
                 .child(p.section_label(title).key(format!("shortcut-label-{slug}"))),
         );
         for (i, (keys, label)) in entries.iter().enumerate() {
+            let (keys, label) = match (discover, *title, *keys) {
+                (true, "Browsing", "Space") => ("Space", "Play or review a request"),
+                (true, "Browsing", "D") => ("PgUp PgDn", "Scroll Peek"),
+                (true, "Browsing", "Q") => ("Esc", "Back from Peek"),
+                (true, "Browsing", "L H") => ("L H", "Choose an action"),
+                _ => (*keys, *label),
+            };
             let caps = keys.split_whitespace().map(|key| keycap(key, p));
             column = column.child(
                 line(format!("shortcut-row-{slug}-{i}"))
                     .gap(8.)
                     .child(
-                        text(*label)
+                        text(label)
                             .font(sans(12., 450., 16.))
                             .color(p.text())
                             .min_w(0.)
@@ -2405,7 +2450,11 @@ fn shortcuts_panel(s: &App, p: Paint) -> El {
                 .px(p.m.row_px)
                 .gap(28.)
                 .items_start()
-                .children(columns.iter().map(|c| shortcut_column(p, c))),
+                .children(
+                    columns
+                        .iter()
+                        .map(|c| shortcut_column(p, c, s.route == Route::Discover)),
+                ),
         );
     let footer = if more {
         format!("{sections} sections · Scroll for more")
@@ -2738,13 +2787,23 @@ mod tests {
             Some("seerr-profile-0-8"),
             "starts on the default profile"
         );
-        assert_eq!(label_of(&rt, "seerr-request-submit"), "Request Movie");
+        assert_eq!(label_of(&rt, "seerr-request-submit"), "Request movie");
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("seerr-message"))
+        );
 
         press(&mut rt, Key::Right);
         assert_eq!(rt.state.seerr_sheet.server_id, Some(0));
         assert_eq!(rt.state.seerr_sheet.profile_id, Some(9));
         assert_eq!(focused_key(&rt).as_deref(), Some("seerr-profile-0-9"));
 
+        press(&mut rt, Key::Enter);
+        assert!(!rt.state.seerr_sheet.submitting);
+        press(&mut rt, Key::Tab);
+        press(&mut rt, Key::Tab);
+        assert_eq!(focused_key(&rt).as_deref(), Some(KEY_SUBMIT));
         press(&mut rt, Key::Enter);
         let posted: Vec<_> = requests
             .try_iter()
@@ -2795,14 +2854,17 @@ mod tests {
             text_of(&rt, "seerr-season-4-label"),
             "Season 4 · 8 eps · 2022"
         );
-        assert_eq!(label_of(&rt, "seerr-request-submit"), "Request 3 Seasons");
+        assert_eq!(label_of(&rt, "seerr-request-submit"), "Request 3 seasons");
+        assert_eq!(
+            text_of(&rt, "seerr-selected-count"),
+            "3 missing selected · 7 total"
+        );
         assert_eq!(text_of(&rt, "seerr-bulk-toggle"), "Clear");
 
         rt.click("seerr-bulk-toggle");
         settle(&mut rt);
         assert!(rt.state.seerr_sheet.selected_seasons.is_empty());
-        assert_eq!(label_of(&rt, "seerr-request-submit"), "Request 0 Seasons");
-        assert_eq!(label_of(&rt, "seerr-request-submit"), "Request 0 Seasons");
+        assert_eq!(label_of(&rt, "seerr-request-submit"), "Request 0 seasons");
         assert!(
             rt.elements()
                 .iter()
@@ -2815,7 +2877,7 @@ mod tests {
         rt.click("seerr-bulk-toggle");
         settle(&mut rt);
         assert_eq!(rt.state.seerr_sheet.selected_seasons, allowed);
-        assert_eq!(label_of(&rt, "seerr-request-submit"), "Request 3 Seasons");
+        assert_eq!(label_of(&rt, "seerr-request-submit"), "Request 3 seasons");
 
         // Locked rows stay readable but do not toggle.
         rt.click("seerr-season-1");
@@ -2827,7 +2889,7 @@ mod tests {
             rt.state.seerr_sheet.selected_seasons,
             BTreeSet::from([5, 7])
         );
-        assert_eq!(label_of(&rt, "seerr-request-submit"), "Request 2 Seasons");
+        assert_eq!(label_of(&rt, "seerr-request-submit"), "Request 2 seasons");
     }
 
     #[test]
@@ -2901,6 +2963,9 @@ mod tests {
             );
             let [_, _, _, panel_h] = rect(&rt, "seerr-request-dlg");
             assert!(panel_h <= h + 0.5);
+            press(&mut rt, Key::Enter);
+            assert!(!rt.state.seerr_sheet.selected_seasons.contains(&12));
+            assert!(!rt.state.seerr_sheet.submitting);
         }
     }
 
@@ -2964,7 +3029,14 @@ mod tests {
                 .count()
         };
 
-        press(&mut rt, Key::Enter);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+        });
+        settle(&mut rt);
         assert_eq!(posted(&requests), 1);
         assert!(rt.state.seerr_sheet.submitting);
         assert!(
