@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use runefin_core::config::{Config, runtime_socket_path};
-use runefind::{AppState, api, sync};
+use runefind::{AppState, api, proxy, sync};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tracing_subscriber::EnvFilter;
 
@@ -30,6 +30,7 @@ async fn main() -> Result<()> {
     let uds = bind_socket(&sock_path).await?;
 
     let state = AppState::new(cfg)?;
+    proxy::resume_queued(&state)?;
 
     // Initial catalog sync, then a refresh every 60 s.
     {

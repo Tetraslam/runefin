@@ -1,6 +1,7 @@
 pub mod ambient;
 mod client;
 mod commands;
+mod desktop_media;
 mod overlays;
 mod state;
 pub mod theme;
@@ -241,7 +242,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if back {
-        return !tx.key_repeat() && step_back(s, tx);
+        return !tx.key_repeat() && step_back(s, &ev.key, tx);
     }
     if !plain {
         return false;
@@ -369,14 +370,16 @@ fn go_to(s: &mut App, suffix: char, tx: &mut Tx) {
 }
 
 /// Escape and Backspace: each press undoes exactly one layer.
-fn step_back(s: &mut App, tx: &mut Tx) -> bool {
+fn step_back(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
     if s.player_popover != PlayerPopover::None {
         s.player_popover = PlayerPopover::None;
         s.touch_hud();
         tx.blur();
         return true;
     }
-    if s.route == Route::Player && s.dismiss_up_next() {
+    if s.route == Route::Player
+        && ((*key == Key::Backspace && s.undo_last_skip(tx)) || s.dismiss_up_next())
+    {
         return true;
     }
     // A filter hides titles, so it goes first, even one already applied and with Peek focused.
@@ -2156,6 +2159,116 @@ mod key_tests {
         assert_eq!(rig.app.route, pages[0]);
         assert!(rig.press(key(Key::Backspace)));
         assert_eq!(rig.app.route, Route::Library("lib-movies".into()));
+    }
+
+    fn intro_segment() -> runefin_core::models::MediaSegment {
+        runefin_core::models::MediaSegment {
+            id: "intro-1".into(),
+            kind: "Intro".into(),
+            start_secs: 0.0,
+            end_secs: 90.0,
+            source: "jellyfin".into(),
+        }
+    }
+
+    #[test]
+    fn backspace_undoes_a_skip_and_suppresses_auto_skip() {
+        let seg = intro_segment();
+        let mut rig = Rig::in_player();
+        rig.app.config.playback.auto_skip_intro = true;
+        rig.app.active_segments.push(seg.clone());
+        rig.app.playback.position_secs = 20.0;
+
+        assert!(rig.app.auto_skip_segment(&seg, 20.0, &mut rig.tx));
+        assert_eq!(rig.app.seek_cmds, vec![90.0]);
+        assert_eq!(
+            rig.app.last_skip_undo.as_ref().map(|u| u.from_secs),
+            Some(20.0)
+        );
+        assert_eq!(rig.app.toasts.len(), 1, "skip toast offers undo");
+
+        rig.app.playback.position_secs = 90.0;
+        assert!(rig.press(key(Key::Backspace)));
+        assert_eq!(rig.app.seek_cmds, vec![90.0, 20.0]);
+        assert!(rig.app.suppressed_segments.contains("intro-1"));
+        assert!(rig.app.last_skip_undo.is_none());
+        assert!(rig.app.last_skipped_seg_id.is_none());
+        assert!(
+            !rig.app.auto_skip_segment(&seg, 20.0, &mut rig.tx),
+            "undone segment stays put"
+        );
+        assert_eq!(rig.app.seek_cmds, vec![90.0, 20.0]);
+
+        // Manual skips record the same undo.
+        let mut rig = Rig::in_player();
+        rig.app.active_segments.push(seg.clone());
+        rig.app.playback.position_secs = 15.0;
+        rig.app.skip_active_segment(&mut rig.tx);
+        assert_eq!(rig.app.seek_cmds, vec![90.0]);
+        assert!(rig.press(key(Key::Backspace)));
+        assert_eq!(rig.app.seek_cmds, vec![90.0, 15.0]);
+        assert!(rig.app.suppressed_segments.contains("intro-1"));
+    }
+
+    #[test]
+    fn escape_leaves_the_player_and_expired_undo_falls_through() {
+        let seg = intro_segment();
+        let mut rig = Rig::in_player();
+        rig.app.config.playback.auto_skip_intro = true;
+        rig.app.active_segments.push(seg.clone());
+        rig.app.playback.position_secs = 20.0;
+        assert!(rig.app.auto_skip_segment(&seg, 20.0, &mut rig.tx));
+        rig.app.playback.position_secs = 90.0;
+        rig.esc();
+        assert_ne!(rig.app.route, Route::Player);
+        assert_eq!(rig.app.seek_cmds, vec![90.0], "Escape never undoes");
+
+        let mut rig = Rig::in_player();
+        rig.app.last_skip_undo = Some(crate::state::SkipUndo {
+            item_id: "kfh".into(),
+            segment_id: "intro-1".into(),
+            kind: "Intro".into(),
+            from_secs: 20.0,
+            at: std::time::Instant::now() - std::time::Duration::from_secs(16),
+        });
+        assert!(rig.press(key(Key::Backspace)));
+        assert_ne!(rig.app.route, Route::Player, "expired undo steps back");
+        assert!(rig.app.seek_cmds.is_empty());
+        assert!(!rig.app.suppressed_segments.contains("intro-1"));
+
+        let mut rig = Rig::in_player();
+        rig.app.last_skip_undo = Some(crate::state::SkipUndo {
+            item_id: "another-title".into(),
+            segment_id: "intro-1".into(),
+            kind: "Intro".into(),
+            from_secs: 20.0,
+            at: std::time::Instant::now(),
+        });
+        assert!(!rig.app.undo_last_skip(&mut rig.tx));
+        assert!(rig.app.seek_cmds.is_empty());
+        assert!(rig.app.suppressed_segments.is_empty());
+    }
+
+    #[test]
+    fn backspace_closes_an_open_panel_before_undoing_a_skip() {
+        let mut rig = Rig::in_player();
+        rig.app.last_skip_undo = Some(crate::state::SkipUndo {
+            item_id: "kfh".into(),
+            segment_id: "intro-1".into(),
+            kind: "Intro".into(),
+            from_secs: 20.0,
+            at: std::time::Instant::now(),
+        });
+        rig.app.player_popover = PlayerPopover::Tracks;
+        assert!(rig.press(key(Key::Backspace)));
+        assert_eq!(rig.app.player_popover, PlayerPopover::None);
+        assert!(rig.app.last_skip_undo.is_some());
+        assert!(rig.app.seek_cmds.is_empty());
+
+        assert!(rig.press(key(Key::Backspace)));
+        assert_eq!(rig.app.seek_cmds, vec![20.0]);
+        assert!(rig.app.last_skip_undo.is_none());
+        assert!(rig.app.suppressed_segments.contains("intro-1"));
     }
 
     // ---- Global ----

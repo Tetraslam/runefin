@@ -116,3 +116,144 @@ async fn changing_remembered_audio_invalidates_only_the_matching_source_decision
     task.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn restart_resumes_from_disk_unless_jellyfin_replaced_the_file() {
+    use runefind::proxy;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::{Duration, timeout};
+
+    for replaced in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // Advertise ten bytes and close the socket after four. When the size
+            // changes, even a syntactically valid 206 must trigger a fresh GET.
+            let mut exchanges = vec![(None, "200 OK", 10, "", "abcd")];
+            if replaced {
+                exchanges.push((
+                    Some("bytes=4-"),
+                    "206 Partial Content",
+                    7,
+                    "Content-Range: bytes 4-10/11\r\n",
+                    "EFGHIJK",
+                ));
+                exchanges.push((None, "200 OK", 11, "", "ABCDEFGHIJK"));
+            } else {
+                exchanges.push((
+                    Some("bytes=4-"),
+                    "206 Partial Content",
+                    6,
+                    "Content-Range: bytes 4-9/10\r\n",
+                    "efghij",
+                ));
+            }
+            for (expected, status, len, span, body) in exchanges {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                let mut range = None;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: ") {
+                        range = Some(value.to_owned());
+                    }
+                }
+                assert_eq!(range.as_deref(), expected);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nETag: \"v1\"\r\nContent-Length: {len}\r\n{span}\r\n{body}"
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("rf-restart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = || {
+            let db = Db::open(&dir.join("runefind.db")).unwrap();
+            let state = AppState::isolated(Config::default(), db, dir.clone());
+            *state.jellyfin.try_write().unwrap() =
+                Some(JellyfinClient::new(&url, "fixture").unwrap());
+            state
+        };
+        let run = async |state: &Arc<AppState>, restarting: bool| {
+            let mut events = state.events.subscribe();
+            if restarting {
+                proxy::resume_queued(state).unwrap();
+            } else {
+                proxy::spawn_download(state.clone(), "movie".into()).unwrap();
+            }
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = events.recv().await.unwrap();
+                    if matches!(
+                        event.payload["status"].as_str(),
+                        Some("failed" | "completed")
+                    ) {
+                        return state
+                            .db
+                            .lock()
+                            .unwrap()
+                            .get_download("movie")
+                            .unwrap()
+                            .unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        };
+        {
+            let state = open();
+            state
+                .db
+                .lock()
+                .unwrap()
+                .upsert_items_batch(&[MediaItem {
+                    id: "movie".into(),
+                    item_type: "Movie".into(),
+                    ..Default::default()
+                }])
+                .unwrap();
+            let mut interrupted = run(&state, false).await;
+            assert_eq!(interrupted.status, "failed");
+            assert_eq!(interrupted.bytes_downloaded, 4);
+            interrupted.status = "downloading".into();
+            interrupted.bytes_downloaded = 1; // Last progress tick before the crash.
+            state
+                .db
+                .lock()
+                .unwrap()
+                .upsert_download(&interrupted)
+                .unwrap();
+        }
+        let state = open();
+        proxy::recover(&state).unwrap();
+        let job = state
+            .db
+            .lock()
+            .unwrap()
+            .get_download("movie")
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "queued");
+        assert_eq!(job.bytes_downloaded, 4);
+        let job = run(&state, true).await;
+        assert_eq!(job.status, "completed", "{:?}", job.error);
+        let expected = if replaced {
+            "ABCDEFGHIJK"
+        } else {
+            "abcdefghij"
+        };
+        assert_eq!(
+            std::fs::read_to_string(job.local_path.unwrap()).unwrap(),
+            expected
+        );
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

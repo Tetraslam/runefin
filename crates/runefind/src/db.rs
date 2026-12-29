@@ -116,6 +116,16 @@ fn catalog_json(item: &MediaItem) -> Result<String> {
     Ok(serde_json::to_string(item.as_ref())?)
 }
 
+/// Progress reported to Jellyfin but not yet acknowledged, with the timestamp that identifies
+/// the queued write.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingProgress {
+    pub item_id: String,
+    pub position_secs: f64,
+    pub played: Option<bool>,
+    pub updated_at: String,
+}
+
 /// A local Movie or Series matching one exact `(media_type, tmdb_id)` pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalTmdbMatch {
@@ -880,32 +890,34 @@ impl Db {
         Ok(())
     }
 
-    pub fn take_pending_progress(&self) -> Result<Vec<(String, f64, Option<bool>)>> {
+    pub fn take_pending_progress(&self) -> Result<Vec<PendingProgress>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT item_id, position_secs, played FROM pending_progress")?;
+            .prepare("SELECT item_id, position_secs, played, updated_at FROM pending_progress")?;
         let rows = stmt
             .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, f64>(1)?,
-                    r.get::<_, Option<i32>>(2)?.map(|v| v != 0),
-                ))
+                Ok(PendingProgress {
+                    item_id: r.get(0)?,
+                    position_secs: r.get(1)?,
+                    played: r.get::<_, Option<i32>>(2)?.map(|v| v != 0),
+                    updated_at: r.get(3)?,
+                })
             })?
             .filter_map(Result::ok)
             .collect();
         Ok(rows)
     }
 
-    pub fn acknowledge_progress(
-        &self,
-        item_id: &str,
-        pos: f64,
-        played: Option<bool>,
-    ) -> Result<()> {
+    pub fn acknowledge_progress(&self, progress: &PendingProgress) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM pending_progress WHERE item_id=?1 AND position_secs=?2 AND played IS ?3",
-            params![item_id, pos, played],
+            "DELETE FROM pending_progress
+             WHERE item_id=?1 AND position_secs=?2 AND played IS ?3 AND updated_at=?4",
+            params![
+                progress.item_id,
+                progress.position_secs,
+                progress.played.map(i32::from),
+                progress.updated_at
+            ],
         )?;
         Ok(())
     }
@@ -2114,13 +2126,31 @@ mod tests {
         local[1].position_secs = 40.0;
         db.upsert_items_batch(&local).unwrap();
         db.queue_pending_progress("pending", 40.0, None).unwrap();
-        db.acknowledge_progress("pending", 30.0, None).unwrap();
+        let pending = db.take_pending_progress().unwrap();
+        assert_eq!(pending.len(), 1);
+        let entry = pending[0].clone();
+        assert_eq!(
+            (&entry.item_id[..], entry.position_secs, entry.played),
+            ("pending", 40.0, None)
+        );
+        assert!(chrono::DateTime::parse_from_rfc3339(&entry.updated_at).is_ok());
+        db.acknowledge_progress(&PendingProgress {
+            position_secs: 30.0,
+            ..entry.clone()
+        })
+        .unwrap();
+        db.acknowledge_progress(&PendingProgress {
+            updated_at: "1970-01-01T00:00:00+00:00".into(),
+            ..entry.clone()
+        })
+        .unwrap();
+        assert_eq!(db.take_pending_progress().unwrap(), pending);
         let since = chrono::Utc::now();
         db.update_local_progress("changed", 85.0, None).unwrap();
         batch[0].position_secs = 120.0;
         db.merge_watch_state(&mut batch, since).unwrap();
         assert_eq!(batch.map(|it| it.position_secs), [120.0, 40.0, 85.0]);
-        db.acknowledge_progress("pending", 40.0, None).unwrap();
+        db.acknowledge_progress(&entry).unwrap();
         assert!(db.take_pending_progress().unwrap().is_empty());
     }
 

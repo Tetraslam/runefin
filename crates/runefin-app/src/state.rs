@@ -25,6 +25,7 @@ use crate::theme::RunefinTheme;
 
 const HUD_IDLE: Duration = Duration::from_millis(2500);
 const SKIP_PILL_IDLE: Duration = Duration::from_secs(5);
+const SKIP_UNDO_TTL: Duration = Duration::from_secs(15);
 const REWIND_CUE: Duration = Duration::from_millis(2400);
 const SESSIONS_EVERY: Duration = Duration::from_secs(5);
 /// How long an automatic advance may take before its card gives up.
@@ -410,6 +411,16 @@ pub struct DiscoverState {
     pub(crate) last_request_filter: RequestFilter,
 }
 
+/// An auto or manual segment skip that Backspace can take back.
+#[derive(Clone, Debug)]
+pub struct SkipUndo {
+    pub item_id: String,
+    pub segment_id: String,
+    pub kind: String,
+    pub from_secs: f64,
+    pub at: Instant,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlayerPopover {
     #[default]
@@ -753,6 +764,12 @@ pub struct App {
     pub last_progress_push: Instant,
     pub last_state_push: Instant,
     pub last_skipped_seg_id: Option<String>,
+    /// The last auto or manual skip, while Backspace can still take it back.
+    pub last_skip_undo: Option<SkipUndo>,
+    /// Segments the viewer undid, which automatic skip must leave alone for this load.
+    pub suppressed_segments: HashSet<String>,
+    #[cfg(test)]
+    pub(crate) seek_cmds: Vec<f64>,
     pub stats_for_nerds: bool,
     /// The next episode, seconds until it starts, and whether it will start by itself. The last
     /// is false while paused, blocked by an open panel, or already loading.
@@ -774,6 +791,7 @@ pub struct App {
 
     // Bridge
     pub bridge: Option<DaemonBridge>,
+    pub desktop: Option<crate::desktop_media::DesktopMedia>,
     pub waker: Option<Waker>,
 }
 
@@ -883,6 +901,10 @@ impl App {
             last_progress_push: Instant::now(),
             last_state_push: Instant::now(),
             last_skipped_seg_id: None,
+            last_skip_undo: None,
+            suppressed_segments: HashSet::new(),
+            #[cfg(test)]
+            seek_cmds: Vec::new(),
             stats_for_nerds: false,
             up_next_countdown: None,
             up_next_item: None,
@@ -896,6 +918,7 @@ impl App {
             refresh_ids: HashSet::new(),
             launch_command: None,
             bridge: None,
+            desktop: None,
             waker: None,
         }
     }
@@ -917,6 +940,7 @@ impl App {
         self.images = Some(img_cache);
         self.bridge = Some(bridge);
         self.player = Some(engine);
+        self.desktop = crate::desktop_media::DesktopMedia::start(waker.clone());
         self.waker = Some(waker);
         // Runs on the first poll, which has the `Tx` that commands need.
         self.launch_command = std::env::args().skip(1).find_map(|a| parse_deeplink(&a));
@@ -4348,6 +4372,8 @@ impl App {
                     self.active_decision = Some(decision);
                     self.active_segments = segments;
                     self.last_skipped_seg_id = None;
+                    self.last_skip_undo = None;
+                    self.suppressed_segments.clear();
                     self.skip_pill_segment = None;
                     self.skip_pill_visible = false;
                     self.scrub_preview_secs = None;
@@ -4518,23 +4544,7 @@ impl App {
                 && !snap.paused
                 && let Some(seg) = self.active_segment_at(snap.position_secs).cloned()
             {
-                let should_auto = match seg.kind.as_str() {
-                    "Intro" | "Recap" => self.config.playback.auto_skip_intro,
-                    "Outro" | "Preview" => self.config.playback.auto_skip_outro,
-                    "Sponsor" | "SelfPromo" | "Interaction" => {
-                        self.config.playback.sponsorblock_enabled
-                    }
-                    _ => false,
-                };
-                if should_auto && self.last_skipped_seg_id.as_deref() != Some(&seg.id) {
-                    self.last_skipped_seg_id = Some(seg.id.clone());
-                    engine.send(PlayerCmd::SeekAbsolute(seg.end_secs));
-                    self.toast(
-                        format!("skipped {}", seg.kind.to_ascii_lowercase()),
-                        None,
-                        tx,
-                    );
-                }
+                self.auto_skip_segment(&seg, snap.position_secs, tx);
             }
 
             let old = &self.playback;
@@ -4677,6 +4687,7 @@ impl App {
                 tx.wake_after(at - now);
             }
         }
+        changed |= self.poll_desktop(tx);
         changed
     }
 
@@ -4883,17 +4894,90 @@ impl App {
             .find(|s| pos >= s.start_secs && pos < s.end_secs - 0.5)
     }
 
-    pub fn skip_active_segment(&mut self, tx: &mut Tx) {
-        if let Some(seg) = self.active_segment_at(self.playback.position_secs).cloned()
-            && let Some(ref p) = self.player
-        {
-            p.send(PlayerCmd::SeekAbsolute(seg.end_secs));
-            self.toast(
-                format!("skipped {}", seg.kind.to_ascii_lowercase()),
-                None,
-                tx,
-            );
+    fn seek_absolute(&mut self, secs: f64) {
+        #[cfg(test)]
+        self.seek_cmds.push(secs);
+        if let Some(ref p) = self.player {
+            p.send(PlayerCmd::SeekAbsolute(secs));
         }
+    }
+
+    fn skip_segment(&mut self, seg: &MediaSegment, from_secs: f64, tx: &mut Tx) -> bool {
+        let Some(item) = &self.active_item else {
+            return false;
+        };
+        self.last_skipped_seg_id = Some(seg.id.clone());
+        self.last_skip_undo = Some(SkipUndo {
+            item_id: item.id.clone(),
+            segment_id: seg.id.clone(),
+            kind: seg.kind.clone(),
+            from_secs,
+            at: Instant::now(),
+        });
+        self.seek_absolute(seg.end_secs);
+        self.toast(
+            format!(
+                "skipped {} · Backspace to undo",
+                seg.kind.to_ascii_lowercase()
+            ),
+            None,
+            tx,
+        );
+        true
+    }
+
+    /// Skips `seg` automatically when playback policy asks for it. Segments the viewer undid
+    /// stay put for this load.
+    pub(crate) fn auto_skip_segment(
+        &mut self,
+        seg: &MediaSegment,
+        from_secs: f64,
+        tx: &mut Tx,
+    ) -> bool {
+        let should_auto = match seg.kind.as_str() {
+            "Intro" | "Recap" => self.config.playback.auto_skip_intro,
+            "Outro" | "Preview" => self.config.playback.auto_skip_outro,
+            "Sponsor" | "SelfPromo" | "Interaction" => self.config.playback.sponsorblock_enabled,
+            _ => false,
+        };
+        if !should_auto
+            || self.suppressed_segments.contains(&seg.id)
+            || self.last_skipped_seg_id.as_deref() == Some(&seg.id)
+        {
+            return false;
+        }
+        self.skip_segment(seg, from_secs, tx)
+    }
+
+    pub fn skip_active_segment(&mut self, tx: &mut Tx) {
+        if let Some(seg) = self.active_segment_at(self.playback.position_secs).cloned() {
+            self.skip_segment(&seg, self.playback.position_secs, tx);
+        }
+    }
+
+    /// Takes back the last skip within 15 seconds of this item. False when there is nothing to
+    /// undo, it expired, or another title has loaded since.
+    pub fn undo_last_skip(&mut self, tx: &mut Tx) -> bool {
+        let Some(undo) = self.last_skip_undo.take() else {
+            return false;
+        };
+        let same_item = self
+            .active_item
+            .as_ref()
+            .is_some_and(|i| i.id == undo.item_id);
+        if !same_item || undo.at.elapsed() > SKIP_UNDO_TTL {
+            return false;
+        }
+        self.suppressed_segments.insert(undo.segment_id);
+        self.last_skipped_seg_id = None;
+        self.seek_absolute(undo.from_secs);
+        self.touch_hud();
+        self.toast(
+            format!("returned before {}", undo.kind.to_ascii_lowercase()),
+            None,
+            tx,
+        );
+        true
     }
 
     pub fn trigger_line_rewind(&mut self) {
@@ -5084,6 +5168,9 @@ impl App {
         self.rewind_origin_text = None;
         self.skip_pill_segment = None;
         self.skip_pill_visible = false;
+        self.last_skipped_seg_id = None;
+        self.last_skip_undo = None;
+        self.suppressed_segments.clear();
         self.up_next_countdown = None;
         self.up_next_item = None;
         self.active_item = None;
@@ -5506,7 +5593,7 @@ mod tests {
         app.peek_focus = true;
         app.lib_selected = 1;
         requests.try_iter().for_each(drop);
-        assert!(crate::step_back(&mut app, &mut tx));
+        assert!(crate::step_back(&mut app, &rune::Key::Escape, &mut tx));
         assert!(!app.search_bar.is_active() && !app.peek_focus);
         assert_eq!(app.route, Route::Library("m".into()));
         assert!(matches!(

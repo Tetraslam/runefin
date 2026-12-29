@@ -44,6 +44,7 @@ const PREWARM_TIMEOUT: Duration = Duration::from_secs(120);
 /// Ask Jellyfin for the bytes after the cached head once this little of it is left to send.
 const GAP_LEAD_BYTES: u64 = 4 * MIB;
 const CHUNK_BYTES: usize = 256 * 1024;
+const RECONNECT_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 4000];
 
 fn sanitize_id(id: &str) -> String {
     id.chars()
@@ -64,30 +65,61 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-/// Only the startup owner runs this, before workers can claim jobs. Neither old partials nor
-/// a file renamed before a crash prove that the video and its sidecars committed together.
-pub(crate) fn recover(state: &AppState) -> Result<()> {
+/// Only the startup owner runs this, before workers can claim jobs.
+pub fn recover(state: &AppState) -> Result<()> {
     if let Err(e) = make_room(&state.prewarm_dir, PREWARM_CACHE_CAP, 0) {
         tracing::warn!(error = %e, "could not trim prewarm cache");
     }
     let db = state.db.lock().map_err(|_| anyhow!("db lock"))?;
     for mut job in db.list_downloads()? {
-        let reason = match job.status.as_str() {
-            "queued" | "downloading" => "download interrupted; retry to download again",
+        match job.status.as_str() {
+            "queued" | "downloading" | "failed" if valid_id(&job.item_id) => {
+                let item = db.get_item(&job.item_id)?;
+                let source = Source::new(&job.item_id, item.as_ref());
+                let part = partial_path(state, &job.item_id);
+                let resume = resume_point(&part, &source);
+                if job.status == "failed" && resume.is_none() {
+                    continue;
+                }
+                if resume.is_none()
+                    && let Err(error) = remove_partials(&state.offline_dir, &job.item_id)
+                {
+                    tracing::warn!(%error, "could not clean invalid download");
+                }
+                job.status = "queued".into();
+                job.error = None;
+                (job.bytes_downloaded, job.total_bytes) = resume
+                    .map(|(len, meta)| (len, meta.total))
+                    .unwrap_or_default();
+            }
             "completed" if intact_download(&job).is_none() => {
-                "download missing or incomplete; retry to repair"
+                job.status = "failed".into();
+                job.error = Some("download missing or incomplete; retry to repair".into());
+                job.updated_at = chrono::Utc::now().to_rfc3339();
             }
             _ => continue,
-        };
-        if valid_id(&job.item_id)
-            && let Err(e) = remove_partials(&state.offline_dir, &job.item_id)
-        {
-            tracing::warn!(error = %e, "could not remove partial download");
         }
-        job.status = "failed".into();
-        job.error = Some(reason.into());
-        job.updated_at = chrono::Utc::now().to_rfc3339();
         db.upsert_download(&job)?;
+    }
+    Ok(())
+}
+
+/// Claim the recovered queue before accepting API requests. Transfers run in the
+/// same bounded background workers as interactive downloads.
+pub fn resume_queued(state: &Arc<AppState>) -> Result<()> {
+    let jobs = state
+        .db
+        .lock()
+        .map_err(|_| anyhow!("db lock"))?
+        .list_downloads()?;
+    for mut job in jobs.into_iter().rev().filter(|j| j.status == "queued") {
+        if let Err(e) = spawn_download(state.clone(), job.item_id.clone())
+            && !e.is::<DownloadBusy>()
+        {
+            job.status = "failed".into();
+            job.error = Some(sanitize_url_secrets(&e.to_string()));
+            save_job(state, &mut job)?;
+        }
     }
     Ok(())
 }
@@ -176,7 +208,7 @@ impl Source {
         start: u64,
         end: u64,
         total: u64,
-        expected_validator: &str,
+        expected_validator: Option<&str>,
     ) -> Result<reqwest::Response> {
         let last = end - 1;
         let resp = self
@@ -192,7 +224,7 @@ impl Source {
         let same = status == StatusCode::PARTIAL_CONTENT
             && content_range(resp.headers()) == Some((start, last, total))
             && content_length(resp.headers()).is_none_or(|len| len == end - start)
-            && validator(resp.headers()).as_deref() == Some(expected_validator);
+            && expected_validator.is_none_or(|v| validator(resp.headers()).as_deref() == Some(v));
         if !same {
             return Err(SourceChanged.into());
         }
@@ -496,7 +528,9 @@ async fn prewarm_locked(state: &AppState, item_id: &str) -> Result<()> {
     let (head_path, tail_path) = data_paths(&path, &generation);
 
     let head_file = TempFile::new(head_path.clone());
-    let resp = source.range(&jf, 0, head_len, total, &validator).await?;
+    let resp = source
+        .range(&jf, 0, head_len, total, Some(&validator))
+        .await?;
     write_body(&head_path, resp, head_len).await?;
 
     let tail_file = TempFile::new(tail_path.clone());
@@ -504,7 +538,7 @@ async fn prewarm_locked(state: &AppState, item_id: &str) -> Result<()> {
     if tail_len > 0 {
         let fetched = async {
             let resp = source
-                .range(&jf, tail_start, total, total, &validator)
+                .range(&jf, tail_start, total, total, Some(&validator))
                 .await?;
             write_body(&tail_path, resp, tail_len).await
         }
@@ -543,10 +577,13 @@ async fn prewarm_locked(state: &AppState, item_id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn write_manifest(path: &Path, meta: &PrewarmMeta) -> Result<()> {
+async fn write_manifest(path: &Path, meta: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     let guard = TempFile::new(tmp.clone());
-    tokio::fs::write(&tmp, serde_json::to_vec(meta)?).await?;
+    let mut file = File::create_new(&tmp).await?;
+    file.write_all(&serde_json::to_vec(meta)?).await?;
+    file.sync_all().await?;
+    drop(file);
     tokio::fs::rename(&tmp, path).await?;
     guard.disarm();
     Ok(())
@@ -669,14 +706,85 @@ fn remove_partials(dir: &Path, item_id: &str) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name
-            .to_str()
-            .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".part"))
-        {
+        if name.to_str().is_some_and(|n| {
+            n.starts_with(&prefix) && (n.ends_with(".part") || n.ends_with(".part.meta"))
+        }) {
             std::fs::remove_file(entry.path())?;
         }
     }
     Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct PartialMeta {
+    media_source_id: String,
+    total: u64,
+    validator: Option<String>,
+}
+
+fn partial_path(state: &AppState, id: &str) -> PathBuf {
+    state.offline_dir.join(format!("{id}.video.part"))
+}
+
+fn resume_point(part: &Path, source: &Source) -> Option<(u64, PartialMeta)> {
+    let file = std::fs::symlink_metadata(part).ok()?;
+    let manifest = part.with_added_extension("meta");
+    let info = std::fs::symlink_metadata(&manifest).ok()?;
+    if !info.is_file() || info.len() > MANIFEST_BYTES {
+        return None;
+    }
+    let meta: PartialMeta = serde_json::from_slice(&std::fs::read(manifest).ok()?).ok()?;
+    (file.is_file()
+        && file.len() > 0
+        && file.len() < meta.total
+        && meta.media_source_id == source.media_source_id)
+        .then_some((file.len(), meta))
+}
+
+fn partial_counts(state: &AppState, item: &MediaItem) -> (u64, u64) {
+    resume_point(
+        &partial_path(state, &item.id),
+        &Source::new(&item.id, Some(item)),
+    )
+    .map(|(len, meta)| (len, meta.total))
+    .unwrap_or_default()
+}
+
+async fn download_response(
+    jf: &JellyfinClient,
+    source: &Source,
+    part: &Path,
+) -> Result<(reqwest::Response, u64, u64)> {
+    if let Some((have, meta)) = resume_point(part, source) {
+        let resp = source
+            .send(jf, false, Some(format!("bytes={have}-")))
+            .await?;
+        match resp.status() {
+            StatusCode::PARTIAL_CONTENT
+                if content_range(resp.headers()) == Some((have, meta.total - 1, meta.total))
+                    && content_length(resp.headers()).is_none_or(|n| n == meta.total - have)
+                    && validator(resp.headers()) == meta.validator =>
+            {
+                return Ok((resp, have, meta.total));
+            }
+            StatusCode::OK => return full_download(resp),
+            StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE => {}
+            status => bail!("Jellyfin returned {status}"),
+        }
+    }
+    full_download(source.send(jf, false, None).await?)
+}
+
+fn full_download(resp: reqwest::Response) -> Result<(reqwest::Response, u64, u64)> {
+    ensure!(
+        resp.status() == StatusCode::OK && !resp.headers().contains_key(header::CONTENT_RANGE),
+        "expected a full Jellyfin response, got {}",
+        resp.status()
+    );
+    let total = content_length(resp.headers())
+        .filter(|n| *n > 0)
+        .context("Jellyfin did not report a file length")?;
+    Ok((resp, 0, total))
 }
 
 /// Downloads the original file and its external subtitles into `~/.local/share/runefin/offline/`.
@@ -710,6 +818,7 @@ pub fn spawn_download(state: Arc<AppState>, item_id: String) -> Result<DownloadJ
         .offline_dir
         .join(format!("{}.{ext}", sanitize_id(&item_id)));
 
+    let (bytes_downloaded, total_bytes) = partial_counts(&state, &item);
     let mut job = DownloadJob {
         title: item.name.clone(),
         subtitle: item
@@ -719,8 +828,8 @@ pub fn spawn_download(state: Arc<AppState>, item_id: String) -> Result<DownloadJ
             .unwrap_or_default(),
         item_id,
         status: "queued".into(),
-        bytes_downloaded: 0,
-        total_bytes: 0,
+        bytes_downloaded,
+        total_bytes,
         local_path: Some(dest.display().to_string()),
         error: None,
         updated_at: String::new(),
@@ -735,8 +844,7 @@ pub fn spawn_download(state: Arc<AppState>, item_id: String) -> Result<DownloadJ
             let _ = tokio::fs::remove_file(&dest).await;
             crate::subtitle::remove_sidecars(&dest);
             job.status = "failed".into();
-            job.bytes_downloaded = 0;
-            job.total_bytes = 0;
+            (job.bytes_downloaded, job.total_bytes) = partial_counts(&state, &item);
             job.local_path = None;
             let error = sanitize_url_secrets(&format!("{e:#}"));
             tracing::warn!(item_id = %job.item_id, %error, "download failed");
@@ -759,34 +867,52 @@ async fn run_download(
     job: &mut DownloadJob,
 ) -> Result<()> {
     let _slot = state.download_slots.acquire().await?;
-    remove_partials(&state.offline_dir, &item.id)?;
-
-    let jf = jellyfin(state).await?;
-    let mut resp = Source::new(&item.id, Some(item))
-        .send(&jf, false, None)
+    let jf = match jellyfin(state).await {
+        Ok(jf) => jf,
+        Err(_) => state.client_and_user().await?.0,
+    };
+    let source = Source::new(&item.id, Some(item));
+    let part = partial_path(state, &item.id);
+    let manifest = part.with_added_extension("meta");
+    let (mut resp, have, total) = download_response(&jf, &source, &part).await?;
+    let mut file = if have > 0 {
+        let file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&part)
+            .await?;
+        ensure!(file.metadata().await?.len() == have, "partial file changed");
+        file
+    } else {
+        // Remove old bytes before publishing a new identity, even across a crash.
+        remove_partials(&state.offline_dir, &item.id)?;
+        let file = File::create_new(&part).await?;
+        write_manifest(
+            &manifest,
+            &PartialMeta {
+                media_source_id: source.media_source_id,
+                total,
+                validator: validator(resp.headers()),
+            },
+        )
         .await?;
-    ensure!(
-        resp.status() == StatusCode::OK,
-        "Jellyfin returned {}",
-        resp.status()
-    );
-    let total = content_length(resp.headers())
-        .filter(|n| *n > 0)
-        .context("Jellyfin did not report a file length")?;
+        file
+    };
     job.status = "downloading".into();
+    job.bytes_downloaded = have;
     job.total_bytes = total;
     save_job(state, job)?;
     emit_job(state, job);
 
-    let part = state.offline_dir.join(format!(
-        "{}.{}.part",
-        sanitize_id(&item.id),
-        uuid::Uuid::new_v4().simple()
-    ));
-    let guard = TempFile::new(part.clone());
-    let mut file = File::create_new(&part).await?;
     let mut last_emit = Instant::now();
-    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
+    loop {
+        let chunk = match resp.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(e) => {
+                file.flush().await?;
+                return Err(e.without_url().into());
+            }
+        };
         job.bytes_downloaded += chunk.len() as u64;
         ensure!(
             job.bytes_downloaded <= total,
@@ -801,15 +927,20 @@ async fn run_download(
             emit_job(state, job);
         }
     }
+    file.flush().await?;
     ensure!(
         job.bytes_downloaded == total,
         "download ended after {} of {total} bytes",
         job.bytes_downloaded
     );
     file.sync_all().await?;
+    ensure!(
+        file.metadata().await?.len() == total,
+        "incorrect download size"
+    );
     drop(file);
     tokio::fs::rename(&part, dest).await?;
-    guard.disarm();
+    let _ = tokio::fs::remove_file(manifest).await;
 
     crate::subtitle::download_sidecars(state, &jf, item, dest).await;
 
@@ -1007,26 +1138,46 @@ async fn send_file(tx: &Chunks, file: &mut File, offset: u64, len: u64) -> Resul
     Ok(())
 }
 
-/// Relays an upstream body, checking its length when known.
+/// Relay [start, end) with a single retry budget across every disconnect. Without
+/// an announced length we cannot distinguish a replacement from the original.
 async fn send_upstream(
     tx: &Chunks,
     mut resp: reqwest::Response,
-    expected: Option<u64>,
+    jf: &JellyfinClient,
+    source: &Source,
+    span: Option<(u64, u64, u64)>,
 ) -> Result<()> {
-    let mut sent = 0u64;
-    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
-        sent += chunk.len() as u64;
-        ensure!(
-            expected.is_none_or(|n| sent <= n),
-            "Jellyfin sent too many bytes"
-        );
-        tx.send(Ok(chunk)).await?;
+    let Some((mut cursor, end, total)) = span else {
+        while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
+            tx.send(Ok(chunk)).await?;
+        }
+        return Ok(());
+    };
+    let expected = validator(resp.headers());
+    let mut delays = RECONNECT_DELAYS_MS.into_iter();
+    loop {
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            let len = chunk.len() as u64;
+            ensure!(len <= end - cursor, "Jellyfin sent too many bytes");
+            tx.send(Ok(chunk)).await?;
+            cursor += len;
+        }
+        if cursor == end {
+            return Ok(());
+        }
+        resp = loop {
+            let delay = delays.next().context("Jellyfin closed the stream early")?;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            match source
+                .range(jf, cursor, end, total, expected.as_deref())
+                .await
+            {
+                Ok(next) => break next,
+                Err(e) if e.is::<SourceChanged>() || delays.len() == 0 => return Err(e),
+                Err(_) => continue,
+            }
+        };
     }
-    ensure!(
-        expected.is_none_or(|n| sent == n),
-        "Jellyfin closed the stream early"
-    );
-    Ok(())
 }
 
 // ---- Handler ----
@@ -1171,15 +1322,18 @@ fn serve_cached(
             send_file(&tx, &mut head, start, lead - start).await?;
             let (local, upstream) = tokio::join!(
                 send_file(&tx, &mut head, lead, head_end - lead),
-                source.range(&jf, gap.0, gap.1, total, &meta.validator),
+                source.range(&jf, gap.0, gap.1, total, Some(&meta.validator)),
             );
             local?;
-            let upstream = upstream.inspect_err(|e| {
+            let invalidate_changed = |e: &anyhow::Error| {
                 if e.is::<SourceChanged>() {
                     invalidate(&path, &meta.generation);
                 }
-            })?;
-            send_upstream(&tx, upstream, Some(gap.1 - gap.0)).await?;
+            };
+            let upstream = upstream.inspect_err(invalidate_changed)?;
+            send_upstream(&tx, upstream, &jf, &source, Some((gap.0, gap.1, total)))
+                .await
+                .inspect_err(invalidate_changed)?;
         } else if start < head_end {
             send_file(&tx, &mut head, start, head_end - start).await?;
         }
@@ -1227,7 +1381,10 @@ async fn serve_upstream(
             let body = if head_only {
                 Body::empty()
             } else {
-                stream_body(move |tx| async move { send_upstream(&tx, resp, length).await })
+                let (jf, source) = (jf.clone(), source.clone());
+                stream_body(move |tx| async move {
+                    send_upstream(&tx, resp, &jf, &source, length.map(|n| (0, n, n))).await
+                })
             };
             let total = length.unwrap_or(0);
             let mut out = media_response(&content_type, false, (0, total), total, body);
@@ -1244,8 +1401,9 @@ async fn serve_upstream(
                 range.resolve(total) == Some(span) && length.is_none_or(|n| n == span.1 - span.0),
                 "Jellyfin returned a different range than requested"
             );
+            let (jf, source) = (jf.clone(), source.clone());
             let body = stream_body(move |tx| async move {
-                send_upstream(&tx, resp, Some(span.1 - span.0)).await
+                send_upstream(&tx, resp, &jf, &source, Some((span.0, span.1, total))).await
             });
             Ok(media_response(&content_type, true, span, total, body))
         }
@@ -1286,12 +1444,17 @@ mod tests {
         IgnoreRange,
         WrongOffset,
         Truncate,
+        TruncateOnce,
+        TruncateOnceChanged,
+        EarlyEofOnce,
     }
 
     struct Upstream {
         data: Vec<u8>,
         modified: Mutex<&'static str>,
         fault: Mutex<Fault>,
+        /// One-shot faults fire on the first request only.
+        acted_once: AtomicBool,
         /// `METHOD range` of every request.
         log: Mutex<Vec<String>>,
         authenticated: AtomicBool,
@@ -1346,16 +1509,27 @@ mod tests {
             Some(Some(span)) => span,
             None => (0, total),
         };
+        let truncate = match fault {
+            Fault::Truncate => true,
+            Fault::TruncateOnce | Fault::TruncateOnceChanged | Fault::EarlyEofOnce => {
+                !up.acted_once.swap(true, Ordering::SeqCst)
+            }
+            _ => false,
+        };
         let mut slice = up.data[span.0 as usize..span.1 as usize].to_vec();
-        if fault == Fault::Truncate {
+        if truncate {
             slice.truncate(slice.len() / 2);
         }
         let body = if method == Method::HEAD {
             Body::empty()
         } else {
+            let early_eof = fault == Fault::EarlyEofOnce;
             stream_body(move |tx| async move {
                 tx.send(Ok(Bytes::from(slice))).await?;
-                if fault == Fault::Truncate {
+                if truncate && early_eof {
+                    return Ok(());
+                }
+                if truncate {
                     // Let the headers and first half reach the client before cutting it off.
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     bail!("cut off");
@@ -1364,15 +1538,20 @@ mod tests {
             })
         };
         let mut resp = media_response("video/x-matroska", range.is_some(), span, total, body);
+        if fault == Fault::EarlyEofOnce && truncate {
+            resp.headers_mut().remove(header::CONTENT_LENGTH);
+        }
         if fault == Fault::WrongOffset && range.is_some() {
             let wrong = format!("bytes {}-{}/{total}", span.0 + 1, span.1);
             resp.headers_mut()
                 .insert(header::CONTENT_RANGE, wrong.parse().unwrap());
         }
-        resp.headers_mut().insert(
-            header::LAST_MODIFIED,
-            HeaderValue::from_static(*up.modified.lock().unwrap()),
-        );
+        let modified = match fault {
+            Fault::TruncateOnceChanged if !truncate => "Tue, 02 Jan 2024 00:00:00 GMT",
+            _ => *up.modified.lock().unwrap(),
+        };
+        resp.headers_mut()
+            .insert(header::LAST_MODIFIED, HeaderValue::from_static(modified));
         resp
     }
 
@@ -1394,6 +1573,7 @@ mod tests {
                 data: (0..len).map(|i| (i % 251) as u8).collect(),
                 modified: Mutex::new("Mon, 01 Jan 2024 00:00:00 GMT"),
                 fault: Mutex::new(Fault::None),
+                acted_once: AtomicBool::new(false),
                 log: Mutex::default(),
                 authenticated: AtomicBool::new(true),
                 gate: Semaphore::new(1),
@@ -1552,7 +1732,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_stream_rejects_mislabeled_and_truncated_bodies() {
+    async fn direct_stream_rejects_mislabeled_bodies() {
         let rig = Rig::new(10_000).await;
         rig.up.set(Fault::WrongOffset);
         assert_eq!(rig.get("bytes=5-9").await.status(), StatusCode::BAD_GATEWAY);
@@ -1563,16 +1743,110 @@ mod tests {
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert!(body == rig.up.data[..]);
 
-        rig.up.set(Fault::Truncate);
-        let resp = rig.get("bytes=0-").await;
-        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
-        assert!(to_bytes(resp.into_body(), usize::MAX).await.is_err());
-
         rig.up.set(Fault::Error);
         let resp = rig.get("bytes=0-").await;
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert!(!String::from_utf8_lossy(&body).contains(KEY));
+    }
+
+    #[tokio::test]
+    async fn full_stream_reconnects_at_the_first_missing_byte() {
+        let rig = Rig::new(10_001).await;
+        rig.up.set(Fault::TruncateOnce);
+        let resp = rig.request(Method::GET, &[]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], &rig.up.data);
+        assert_eq!(rig.up.take_log(), ["GET full", "GET bytes=5000-10000"]);
+    }
+
+    #[tokio::test]
+    async fn direct_stream_reconnects_after_midbody_drop_or_early_eof() {
+        for fault in [Fault::TruncateOnce, Fault::EarlyEofOnce] {
+            let rig = Rig::new(10_000).await;
+            rig.up.set(fault);
+            let resp = rig.get("bytes=100-5099").await;
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                resp.headers()[header::CONTENT_RANGE],
+                "bytes 100-5099/10000"
+            );
+            assert_eq!(resp.headers()[header::CONTENT_LENGTH], "5000");
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(&body[..], &rig.up.data[100..5100]);
+            assert_eq!(
+                rig.up.take_log(),
+                ["GET bytes=100-5099", "GET bytes=2600-5099"]
+            );
+            assert!(rig.up.authenticated.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_stream_fails_closed_when_reconnected_file_changed() {
+        let rig = Rig::new(10_000).await;
+        rig.up.set(Fault::TruncateOnceChanged);
+        let resp = rig.get("bytes=0-").await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(to_bytes(resp.into_body(), usize::MAX).await.is_err());
+        assert_eq!(rig.up.take_log(), ["GET bytes=0-", "GET bytes=5000-9999"]);
+    }
+
+    #[tokio::test]
+    async fn prewarmed_gap_reconnects_after_midbody_drop_or_early_eof() {
+        for fault in [Fault::TruncateOnce, Fault::EarlyEofOnce] {
+            let len = 7 * MIB as usize;
+            let rig = Rig::new(len).await;
+            rig.prewarm().await.unwrap();
+            rig.up.take_log();
+            rig.up.set(fault);
+            let resp = rig.get("bytes=100-200").await;
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(&body[..], &rig.up.data[100..201]);
+            assert_eq!(rig.files("prewarm").len(), 3);
+
+            // A full-file read crosses the gap and resumes inside it.
+            let resp = rig.get("bytes=0-").await;
+            assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(&body[..], &rig.up.data[..]);
+            let gap_start = 2 * MIB;
+            let gap_end = len as u64 - TAIL_PREWARM_BYTES - 1;
+            let resumed = gap_start + (gap_end + 1 - gap_start) / 2;
+            assert_eq!(
+                rig.up.take_log(),
+                [
+                    format!("GET bytes={gap_start}-{gap_end}"),
+                    format!("GET bytes={resumed}-{gap_end}"),
+                ]
+            );
+            assert_eq!(rig.files("prewarm").len(), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn prewarmed_gap_mismatch_fails_closed_and_invalidates_cache() {
+        let len = 7 * MIB as usize;
+        let rig = Rig::new(len).await;
+        rig.prewarm().await.unwrap();
+        rig.up.take_log();
+        rig.up.set(Fault::TruncateOnceChanged);
+        let resp = rig.get("bytes=0-").await;
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(to_bytes(resp.into_body(), usize::MAX).await.is_err());
+        assert!(rig.files("prewarm").is_empty());
+        let gap_start = 2 * MIB;
+        let gap_end = len as u64 - TAIL_PREWARM_BYTES - 1;
+        let resumed = gap_start + (gap_end + 1 - gap_start) / 2;
+        assert_eq!(
+            rig.up.take_log(),
+            [
+                format!("GET bytes={gap_start}-{gap_end}"),
+                format!("GET bytes={resumed}-{gap_end}"),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1755,7 +2029,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_clears_interrupted_jobs_and_keeps_completed_video() {
+    async fn restart_discards_unverified_bytes_and_keeps_completed_video() {
         let rig = Rig::new(2048).await;
         spawn_download(rig.state.clone(), MOVIE.into()).unwrap();
         let mut job = rig.wait_for("completed").await;
@@ -1768,7 +2042,9 @@ mod tests {
         recover(&rig.state).unwrap();
         assert_eq!(rig.job().status, "completed");
         let db = rig.state.db.lock().unwrap();
-        assert_eq!(db.get_download("m2").unwrap().unwrap().status, "failed");
+        let queued = db.get_download("m2").unwrap().unwrap();
+        assert_eq!(queued.status, "queued");
+        assert_eq!(queued.bytes_downloaded, 0);
         assert_eq!(rig.files("offline"), [format!("{MOVIE}.mkv")]);
         assert!(rig.files("prewarm").is_empty());
     }
@@ -1815,7 +2091,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_download_leaves_no_files_or_secrets() {
+    async fn failed_download_keeps_only_resumable_bytes_and_no_secrets() {
         let rig = Rig::new(50_000).await;
         let mut events = rig.state.events.subscribe();
         for fault in [Fault::Error, Fault::Truncate] {
@@ -1823,7 +2099,11 @@ mod tests {
             spawn_download(rig.state.clone(), MOVIE.into()).unwrap();
             let job = rig.wait_for("failed").await;
             assert!(!job.error.unwrap().contains(KEY));
-            assert!(rig.files("offline").is_empty());
+            if fault == Fault::Error {
+                assert!(rig.files("offline").is_empty());
+            } else {
+                assert_eq!((job.bytes_downloaded, job.total_bytes), (25_000, 50_000));
+            }
         }
         while let Ok(event) = events.try_recv() {
             assert!(!event.payload.to_string().contains(KEY));
@@ -1831,6 +2111,68 @@ mod tests {
         rig.up.set(Fault::None);
         spawn_download(rig.state.clone(), MOVIE.into()).unwrap();
         rig.wait_for("completed").await;
+        assert_eq!(
+            rig.up.take_log(),
+            ["GET full", "GET full", "GET bytes=25000-"]
+        );
+    }
+
+    #[tokio::test]
+    async fn unsatisfiable_resume_restarts_from_zero() {
+        let rig = Rig::new(2048).await;
+        let part = partial_path(&rig.state, MOVIE);
+        std::fs::write(&part, [0xff; 2500]).unwrap();
+        write_manifest(
+            &part.with_added_extension("meta"),
+            &PartialMeta {
+                media_source_id: MOVIE.into(),
+                total: 3000,
+                validator: None,
+            },
+        )
+        .await
+        .unwrap();
+        spawn_download(rig.state.clone(), MOVIE.into()).unwrap();
+        let completed = rig.wait_for("completed").await;
+        assert_eq!(rig.up.take_log(), ["GET bytes=2500-", "GET full"]);
+        assert_eq!(
+            std::fs::read(completed.local_path.unwrap()).unwrap(),
+            rig.up.data
+        );
+    }
+
+    #[tokio::test]
+    async fn ignored_range_or_changed_validator_replaces_the_entire_partial() {
+        for fault in [Fault::IgnoreRange, Fault::None, Fault::WrongOffset] {
+            let rig = Rig::new(2048).await;
+            let part = partial_path(&rig.state, MOVIE);
+            std::fs::write(&part, [0xff; 100]).unwrap();
+            write_manifest(
+                &part.with_added_extension("meta"),
+                &PartialMeta {
+                    media_source_id: MOVIE.into(),
+                    total: 2048,
+                    validator: Some("etag \"retired\"".into()),
+                },
+            )
+            .await
+            .unwrap();
+            rig.up.set(fault);
+            spawn_download(rig.state.clone(), MOVIE.into()).unwrap();
+            let completed = rig.wait_for("completed").await;
+            let requests = rig.up.take_log();
+            assert_eq!(requests[0], "GET bytes=100-");
+            if fault == Fault::IgnoreRange {
+                assert_eq!(requests.len(), 1);
+            } else {
+                assert_eq!(requests[1], "GET full");
+            }
+            assert_eq!(
+                std::fs::read(completed.local_path.unwrap()).unwrap(),
+                rig.up.data
+            );
+            assert_eq!(rig.files("offline"), [format!("{MOVIE}.mkv")]);
+        }
     }
 
     #[tokio::test]

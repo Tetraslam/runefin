@@ -2335,6 +2335,7 @@ const CINEMA: &[Shortcut] = &[
     ("M", "Mute"),
     ("A", "Rewind one subtitle line"),
     ("S", "Skip the current segment"),
+    ("Backspace", "Undo the last skip"),
     ("Enter", "Play Up Next, skip, or show controls"),
     ("N", "Next in the queue or series"),
     (", .", "Step back / forward a frame"),

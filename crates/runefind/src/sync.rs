@@ -151,27 +151,52 @@ async fn flush_pending(state: &AppState, jf: &JellyfinClient, user_id: &str) -> 
         db.take_pending_progress()?
     };
     for entry in pending {
-        let (item_id, pos, played) = &entry;
-        let sent = if let Some(p) = *played {
-            jf.set_played(user_id, item_id, p).await
-        } else {
-            jf.report_playing_stopped(item_id, *pos).await
+        let server = match jf.fetch_item(user_id, &entry.item_id).await {
+            Ok(item) if normalize_id(&item.id) == normalize_id(&entry.item_id) => item,
+            _ => continue,
         };
-        if sent.is_err() {
-            continue;
+        if !pending_stale(entry.played, &entry.updated_at, &server) {
+            let sent = match entry.played {
+                Some(p) => jf.set_played(user_id, &entry.item_id, p).await,
+                None => {
+                    jf.report_playing_stopped(&entry.item_id, entry.position_secs)
+                        .await
+                }
+            };
+            if sent.is_err() {
+                continue;
+            }
         }
         let db = state.db.lock().map_err(|_| anyhow::anyhow!("db lock"))?;
-        // Clears only what was sent. Newer progress stays queued.
-        db.acknowledge_progress(item_id, *pos, *played)?;
+        // Clears only what was sent or proven stale. Newer progress stays queued.
+        db.acknowledge_progress(&entry)?;
     }
     Ok(())
+}
+
+fn rfc3339_ms(value: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|t| t.timestamp_millis())
+}
+
+/// An unfinished resume loses to a server that finished the item or played it later.
+/// An explicit unwatch survives a finished server until the server is strictly newer.
+fn pending_stale(played: Option<bool>, updated_at: &str, server: &MediaItem) -> bool {
+    let server_newer = server
+        .last_played_date
+        .as_deref()
+        .and_then(rfc3339_ms)
+        .zip(rfc3339_ms(updated_at))
+        .is_some_and(|(server_ms, pending_ms)| server_ms > pending_ms);
+    server_newer || (played.is_none() && server.played)
 }
 
 fn pending_ids(db: &crate::db::Db) -> Result<HashSet<String>> {
     Ok(db
         .take_pending_progress()?
         .into_iter()
-        .map(|(id, ..)| id)
+        .map(|entry| entry.item_id)
         .collect())
 }
 
@@ -967,5 +992,88 @@ mod tests {
             "7e5de360000011112222333344445555"
         );
         assert_eq!(normalize_id("ep-eva-1"), "ep-eva-1");
+    }
+
+    #[test]
+    fn pending_staleness_compares_last_played_at_millisecond_precision() {
+        let updated = "2026-01-01T00:00:00.123456789Z";
+        let server = |played, date: Option<&str>| MediaItem {
+            played,
+            last_played_date: date.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(pending_stale(None, updated, &server(true, None)));
+        assert!(!pending_stale(Some(false), updated, &server(true, None)));
+        // Same millisecond is not strictly newer.
+        assert!(!pending_stale(
+            None,
+            updated,
+            &server(false, Some("2026-01-01T00:00:00.123999Z"))
+        ));
+        assert!(pending_stale(
+            None,
+            updated,
+            &server(false, Some("2026-01-01T00:00:00.124Z"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn flush_checks_each_live_item_and_only_pushes_newer_offline_changes() {
+        use axum::{Json, extract::Request, http::StatusCode, response::IntoResponse};
+        let dir = std::env::temp_dir().join(format!("rf-sync-{}", uuid::Uuid::new_v4()));
+        let db = crate::db::Db::open_in_memory().unwrap();
+        for (id, played) in [
+            ("finished", None),
+            ("newer", None),
+            ("offline", None),
+            ("unwatch", Some(false)),
+            ("rewatch", Some(true)),
+            ("unavailable", None),
+        ] {
+            db.queue_pending_progress(id, 420.0, played).unwrap();
+        }
+        let state = AppState::isolated(Default::default(), db, dir.clone());
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = writes.clone();
+        let router = axum::Router::new().fallback(move |req: Request| {
+            let log = log.clone();
+            async move {
+                if let Some(id) = req.uri().path().strip_prefix("/Users/me/Items/") {
+                    if id == "unavailable" {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let newer = matches!(id, "newer" | "rewatch");
+                    return Json(json!({"Id": id, "UserData": {
+                        "Played": matches!(id, "finished" | "unwatch"),
+                        "LastPlayedDate": if newer { "2099-01-01T00:00:00Z" } else { "2000-01-01T00:00:00Z" }
+                    }})).into_response();
+                }
+                let action = format!("{} {}", req.method(), req.uri().path());
+                let bytes = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+                let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+                log.lock().unwrap().push((action,body));
+                StatusCode::NO_CONTENT.into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jf = JellyfinClient::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "token",
+        )
+        .unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        flush_pending(&state, &jf, "me").await.unwrap();
+        task.abort();
+        let pending = state.db.lock().unwrap().take_pending_progress().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].item_id, "unavailable");
+        let mut writes = writes.lock().unwrap();
+        writes.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert_eq!(writes[0].0, "DELETE /Users/me/PlayedItems/unwatch");
+        assert_eq!(writes[1].0, "POST /Sessions/Playing/Stopped");
+        assert_eq!(writes[1].1["ItemId"], "offline");
+        assert_eq!(writes[1].1["PositionTicks"], 4_200_000_000_u64);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
