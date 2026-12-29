@@ -739,13 +739,17 @@ impl fmt::Debug for SeerrCreateRequest {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ClipExportRequest {
     pub item_id: String,
     pub start_secs: f64,
     pub end_secs: f64,
     pub burn_subs: bool,
     pub subtitle_index: Option<i32>,
+    #[serde(default)]
+    pub audio_index: Option<i32>,
+    #[serde(default)]
+    pub sub_delay_secs: Option<f64>,
     pub upload_zipline: bool,
 }
 

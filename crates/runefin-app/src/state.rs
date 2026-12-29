@@ -4922,19 +4922,34 @@ impl App {
             self.toast("clip end must be after start mark", None, tx);
             return;
         }
+        let subtitle_index = self.playback.active_sub_jf_index.or_else(|| {
+            let mpv_id = self.playback.subtitle_index?;
+            runefin_core::tracks::TrackMap::resolve(&item.streams, &self.playback.tracks, &[])
+                .jf_index("sub", mpv_id)
+        });
+        let burn_subs = subtitle_index.is_some();
+        let audio_index = self.playback.active_audio_jf_index.or_else(|| {
+            let mpv_id = self.playback.audio_index?;
+            runefin_core::tracks::TrackMap::resolve(&item.streams, &self.playback.tracks, &[])
+                .jf_index("audio", mpv_id)
+        });
+        let sub_delay_secs = burn_subs.then_some(self.playback.sub_delay_secs);
         self.send(DaemonReq::ExportClip(ClipExportRequest {
             item_id: item.id.clone(),
             start_secs: start,
             end_secs: end,
-            burn_subs: false,
-            subtitle_index: None,
+            burn_subs,
+            subtitle_index,
+            audio_index,
+            sub_delay_secs,
             upload_zipline,
         }));
         self.toast(
-            if upload_zipline {
-                "exporting clip & uploading to zipline…"
-            } else {
-                "exporting clip…"
+            match (burn_subs, upload_zipline) {
+                (true, true) => "exporting clip with subtitles & uploading to zipline…",
+                (true, false) => "exporting clip with subtitles…",
+                (false, true) => "exporting clip & uploading to zipline…",
+                (false, false) => "exporting clip…",
             },
             None,
             tx,
@@ -6363,6 +6378,48 @@ mod tests {
         assert_eq!(App::desired_surface_px(1441.0, 901.0, 1.0), [1440, 900]);
         assert_eq!(App::desired_surface_px(2560.0, 1600.0, 2.0), [3840, 2160]);
         assert_eq!(App::desired_surface_px(320.0, 200.0, 1.0), [640, 360]);
+    }
+
+    #[test]
+    fn clip_export_burns_active_subtitles_when_running_and_omits_when_off() {
+        let (mut app, requests, _responses) = connected();
+        let mut tx = Tx::default();
+        app.active_item = Some(MediaItem {
+            id: "ep-1".into(),
+            name: "Episode 1".into(),
+            ..Default::default()
+        });
+        app.playback.clip_mark_in = Some(10.0);
+        app.playback.clip_mark_out = Some(15.0);
+        app.playback.active_audio_jf_index = Some(4);
+        app.playback.active_sub_jf_index = Some(2);
+        app.playback.sub_delay_secs = -0.2;
+
+        app.trigger_clip_export(true, &mut tx);
+        let req = requests
+            .try_iter()
+            .find_map(|r| match r {
+                DaemonReq::ExportClip(c) => Some(c),
+                _ => None,
+            })
+            .expect("clip export request sent");
+        assert!(req.burn_subs);
+        assert_eq!(req.subtitle_index, Some(2));
+        assert_eq!(req.audio_index, Some(4));
+        assert_eq!(req.sub_delay_secs, Some(-0.2));
+
+        app.playback.active_sub_jf_index = None;
+        app.playback.subtitle_index = None;
+        app.trigger_clip_export(false, &mut tx);
+        let req = requests
+            .try_iter()
+            .find_map(|r| match r {
+                DaemonReq::ExportClip(c) => Some(c),
+                _ => None,
+            })
+            .expect("second clip export request sent");
+        assert!(!req.burn_subs);
+        assert_eq!(req.subtitle_index, None);
     }
 
     #[test]

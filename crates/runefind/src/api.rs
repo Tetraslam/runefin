@@ -1466,23 +1466,13 @@ async fn delete_download(State(state): State<Arc<AppState>>, Path(id): Path<Stri
 
 // ---- Clips & Ecosystem ----
 
-#[derive(Deserialize)]
-struct ClipReq {
-    #[serde(flatten)]
-    clip: ClipExportRequest,
-    audio_index: Option<i32>,
-    sub_delay_secs: Option<f64>,
-}
-
 /// Omitted tracks come from what is playing, then from the track the item would play with.
 async fn post_clip_export(
     State(state): State<Arc<AppState>>,
-    Json(ClipReq {
-        clip: req,
-        audio_index,
-        sub_delay_secs,
-    }): Json<ClipReq>,
+    Json(req): Json<ClipExportRequest>,
 ) -> Response {
+    let audio_index = req.audio_index;
+    let sub_delay_secs = req.sub_delay_secs;
     let item = match find_item(&state, &req.item_id) {
         Ok(item) => item,
         Err(resp) => return resp,

@@ -274,7 +274,7 @@ impl ClipTracks {
                     !stream.is_external,
                     "subtitle track {i} is a sidecar; download it and pass it as ClipSubtitle::File"
                 );
-                require_text_codec(&stream.codec)?;
+                subtitle_burn_mode(&stream.codec)?;
                 let ordinal = ordinal("Subtitle", i)
                     .ok_or_else(|| anyhow::anyhow!("subtitle track {i} is ambiguous"))?;
                 Ok(ClipSubtitle::Embedded {
@@ -291,11 +291,21 @@ impl ClipTracks {
     }
 }
 
-fn require_text_codec(codec: &str) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubtitleBurnMode {
+    Text,
+    Bitmap,
+}
+
+fn subtitle_burn_mode(codec: &str) -> Result<SubtitleBurnMode> {
     match codec.to_ascii_lowercase().as_str() {
-        "ass" | "ssa" | "subrip" | "srt" | "webvtt" | "vtt" | "mov_text" => Ok(()),
+        "ass" | "ssa" | "subrip" | "srt" | "webvtt" | "vtt" | "mov_text" => {
+            Ok(SubtitleBurnMode::Text)
+        }
+        "pgssub" | "hdmv_pgs_subtitle" | "dvdsub" | "dvd_subtitle" | "dvbsub" | "dvb_subtitle"
+        | "xsub" => Ok(SubtitleBurnMode::Bitmap),
         _ => anyhow::bail!(
-            "burning {codec} subtitles is not supported; pick a text track or export without subtitles"
+            "burning {codec} subtitles is not supported; pick a supported subtitle track or export without subtitles"
         ),
     }
 }
@@ -417,14 +427,17 @@ pub fn export_clip_resolved(
             ]);
         }
         Some(ClipSubtitle::Embedded { ordinal, codec }) => {
-            require_text_codec(codec)?;
-            // The subtitles filter reads its file from the beginning, so cut a local window first
-            // instead of streaming the whole source twice. Preroll catches cues already on screen.
+            let mode = subtitle_burn_mode(codec)?;
+            // Cut a local window with preroll first so cues already on screen at `start_secs`
+            // are captured without streaming the entire source file twice.
             let preroll = start_secs.min(30.0 + delay.abs());
             let window = preroll + duration + delay.abs();
-            let sub_codec = match codec.to_ascii_lowercase().as_str() {
-                "ass" | "ssa" => "copy",
-                _ => "srt",
+            let sub_codec = match mode {
+                SubtitleBurnMode::Bitmap => "copy",
+                SubtitleBurnMode::Text => match codec.to_ascii_lowercase().as_str() {
+                    "ass" | "ssa" => "copy",
+                    _ => "srt",
+                },
             };
             let mut cut = work.ffmpeg();
             cut.args(["-ss", &format!("{:.3}", start_secs - preroll)]);
@@ -437,23 +450,43 @@ pub fn export_clip_resolved(
             // `-copyts` keeps the source's own clock, which need not begin at zero. Trim in the
             // filters: `-ss` on a copyts input counts the window's start time twice.
             let at = start_secs + container_start(&input);
-            cmd.args([
-                "-copyts",
-                "-i",
-                "window.mkv",
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a:0?",
-            ]);
-            cmd.args([
-                "-vf",
-                &format!(
-                    "setpts=PTS-({delay:.3})/TB,subtitles=window.mkv:si=0,setpts=PTS-({:.3})/TB,trim=start=0",
-                    at - delay
-                ),
-            ]);
-            cmd.args(["-af", &format!("asetpts=PTS-({at:.3})/TB,atrim=start=0")]);
+            match mode {
+                SubtitleBurnMode::Text => {
+                    cmd.args([
+                        "-copyts",
+                        "-i",
+                        "window.mkv",
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "0:a:0?",
+                    ]);
+                    cmd.args([
+                        "-vf",
+                        &format!(
+                            "setpts=PTS-({delay:.3})/TB,subtitles=window.mkv:si=0,setpts=PTS-({:.3})/TB,trim=start=0",
+                            at - delay
+                        ),
+                    ]);
+                    cmd.args(["-af", &format!("asetpts=PTS-({at:.3})/TB,atrim=start=0")]);
+                }
+                SubtitleBurnMode::Bitmap => {
+                    cmd.args(["-copyts", "-i", "window.mkv"]);
+                    cmd.args([
+                        "-filter_complex",
+                        &format!(
+                            "[0:s:0][0:v:0]scale2ref[sub][vid];\
+                             [sub]setpts=PTS+({delay:.3})/TB[subd];\
+                             [vid][subd]overlay=eof_action=pass,setpts=PTS-({at:.3})/TB,trim=start=0[v]"
+                        ),
+                        "-map",
+                        "[v]",
+                        "-map",
+                        "0:a:0?",
+                    ]);
+                    cmd.args(["-af", &format!("asetpts=PTS-({at:.3})/TB,atrim=start=0")]);
+                }
+            }
         }
     }
     encode(&mut cmd);
@@ -665,6 +698,7 @@ mod tests {
             stream(3, "Audio", "aac", false),
             stream(4, "Subtitle", "PGSSUB", false),
             stream(5, "Subtitle", "subrip", false),
+            stream(6, "Subtitle", "weirdsub", false),
         ];
         let t = ClipTracks::resolve(&streams, Some(3), Some(5)).unwrap();
         assert_eq!(t.audio_ordinal, Some(1));
@@ -675,9 +709,17 @@ mod tests {
                 codec: "subrip".into()
             })
         );
+        let pgs = ClipTracks::resolve(&streams, Some(3), Some(4)).unwrap();
+        assert_eq!(
+            pgs.subtitle,
+            Some(ClipSubtitle::Embedded {
+                ordinal: 0,
+                codec: "PGSSUB".into()
+            })
+        );
         for (index, expected) in [
             (0, "sidecar"),
-            (4, "not supported"),
+            (6, "not supported"),
             (2, "not in this file"),
             (9, "not in this file"),
         ] {
