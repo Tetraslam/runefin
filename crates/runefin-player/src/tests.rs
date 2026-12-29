@@ -283,10 +283,10 @@ fn mpv_structs_match_the_c_layout() {
     assert_eq!(offset_of!(ffi::mpv_node_list, keys), 16);
 }
 
-struct Mpv(*mut ffi::mpv_handle);
+pub(super) struct Mpv(pub(super) *mut ffi::mpv_handle);
 
 impl Mpv {
-    fn headless() -> Self {
+    pub(super) fn headless() -> Self {
         let mpv = Self(unsafe { ffi::mpv_create() });
         assert!(!mpv.0.is_null());
         for (k, v) in [("vo", c"null"), ("ao", c"null"), ("idle", c"yes")] {
@@ -336,6 +336,26 @@ fn mpv_failed_load_reports_the_started_entry() {
     assert_eq!(ended.playlist_entry_id, started.playlist_entry_id);
     assert_eq!(ended.reason, ffi::MPV_END_FILE_REASON_ERROR);
     assert!(ended.error < 0);
+}
+
+#[test]
+fn tone_mapping_mpv_values_are_accepted_by_mpv() {
+    use runefin_core::ToneMapping;
+
+    let mpv = Mpv::headless();
+    let state = std::sync::Mutex::new(runefin_core::PlaybackSnapshot::default());
+    for (curve, value) in ToneMapping::ALL
+        .into_iter()
+        .zip(["auto", "bt.2446a", "spline", "reinhard", "clip"])
+    {
+        crate::apply_tone_mapping(mpv.0, &state, true, curve);
+        assert_eq!(state.lock().unwrap().hdr_tone_mapping, curve);
+        assert_eq!(
+            crate::mpv_get_str(mpv.0, "tone-mapping"),
+            value,
+            "{curve:?}"
+        );
+    }
 }
 
 #[test]
@@ -393,7 +413,10 @@ fn mpv_nodes_read_as_arrays_of_maps() {
 #[test]
 fn engine_replays_same_path_with_new_sidecars_and_rewinds_while_paused() {
     use crate::{LoadRequest, PlayerCmd, PlayerEngine};
-    use runefin_core::{ExternalSubtitle, MediaStream, PlaybackSnapshot};
+    use runefin_core::config::PlaybackConfig;
+    use runefin_core::{
+        ExternalSubtitle, MediaStream, PlaybackSnapshot, ShaderPreset, ToneMapping,
+    };
     use std::io::Write;
 
     struct Fixture(std::path::PathBuf);
@@ -450,7 +473,12 @@ fn engine_replays_same_path_with_new_sidecars_and_rewinds_while_paused() {
             ..Default::default()
         });
     }
-    let player = PlayerEngine::spawn(rune::NativeSurface::new(), Default::default());
+    let config = PlaybackConfig {
+        shader_preset: ShaderPreset::Anime4kB,
+        hdr_tone_mapping: ToneMapping::Bt2446a,
+        ..PlaybackConfig::default()
+    };
+    let player = PlayerEngine::spawn(rune::NativeSurface::new(), config);
     let wait = |predicate: fn(&PlaybackSnapshot) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(6);
         loop {
@@ -480,8 +508,21 @@ fn engine_replays_same_path_with_new_sidecars_and_rewinds_while_paused() {
     });
     assert_eq!(snap.tracks.iter().filter(|t| t.external).count(), 2);
     assert_ne!(snap.subtitle_index, snap.secondary_subtitle_index);
+    assert_eq!(snap.shader_preset, ShaderPreset::Anime4kB);
+    assert_eq!(snap.hdr_tone_mapping, ToneMapping::Bt2446a);
+
+    player.send(PlayerCmd::SetShaderPreset(ShaderPreset::Anime4kC));
+    player.send(PlayerCmd::SetToneMapping(ToneMapping::Spline));
+    // Volume is read only by poll, so this proves at least one subsequent poll.
+    player.send(PlayerCmd::SetVolume(67.0));
+    let live = wait(|s| s.volume == 67.0);
+    assert_eq!(live.shader_preset, ShaderPreset::Anime4kC);
+    assert_eq!(live.hdr_tone_mapping, ToneMapping::Spline);
+
     player.send(PlayerCmd::SeekAbsolute(2.5));
-    wait(|s| s.active_sub_text.contains("late 1"));
+    let cue = wait(|s| s.active_sub_text.contains("late 1"));
+    assert_eq!(cue.shader_preset, ShaderPreset::Anime4kC);
+    assert_eq!(cue.hdr_tone_mapping, ToneMapping::Spline);
     player.send(PlayerCmd::SubSeek(-1));
     wait(|s| s.active_sub_text.contains("early 1") && s.position_secs < 1.9);
     player.send(PlayerCmd::SetSubTrack(snap.secondary_subtitle_index));
@@ -496,7 +537,9 @@ fn engine_replays_same_path_with_new_sidecars_and_rewinds_while_paused() {
     player.send(PlayerCmd::SeekAbsolute(1.0));
     wait(|s| !s.eof_reached && s.position_secs < 2.0);
     player.send(PlayerCmd::StopPlayback);
-    wait(|s| !s.active && s.tracks.is_empty() && !s.eof_reached);
+    let stopped = wait(|s| !s.active && s.tracks.is_empty() && !s.eof_reached);
+    assert_eq!(stopped.shader_preset, ShaderPreset::Anime4kC);
+    assert_eq!(stopped.hdr_tone_mapping, ToneMapping::Spline);
     req.url = fixture.0.join("missing.mkv").to_string_lossy().into_owned();
     req.start_secs = 2400.0;
     player.send(PlayerCmd::Load(req.clone()));
@@ -504,6 +547,8 @@ fn engine_replays_same_path_with_new_sidecars_and_rewinds_while_paused() {
     assert!(!failed.eof_reached && failed.tracks.is_empty());
     assert_eq!(failed.position_secs, 2400.0);
     assert_eq!(failed.duration_secs, 0.0);
+    assert_eq!(failed.shader_preset, ShaderPreset::Anime4kC);
+    assert_eq!(failed.hdr_tone_mapping, ToneMapping::Spline);
     req.url = video.to_string_lossy().into_owned();
     req.start_secs = 0.0;
     req.jellyfin_secondary_sub_index = None;
@@ -517,7 +562,7 @@ fn engine_replays_same_path_with_new_sidecars_and_rewinds_while_paused() {
             player.send(PlayerCmd::StopPlayback);
         }
     }
-    wait(|s| {
+    let reloaded = wait(|s| {
         s.load_gen == 28
             && s.item_id.as_deref() == Some("replay-24")
             && s.active_sub_jf_index == Some(0)
@@ -526,5 +571,7 @@ fn engine_replays_same_path_with_new_sidecars_and_rewinds_while_paused() {
             && !s.buffering
             && !s.eof_reached
     });
+    assert_eq!(reloaded.shader_preset, ShaderPreset::Anime4kC);
+    assert_eq!(reloaded.hdr_tone_mapping, ToneMapping::Spline);
     player.shutdown();
 }

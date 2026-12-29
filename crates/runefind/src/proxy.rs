@@ -654,7 +654,7 @@ fn save_job(state: &AppState, job: &mut DownloadJob) -> Result<()> {
 }
 
 /// The file of a completed download, if it is still there in full.
-fn intact_download(job: &DownloadJob) -> Option<PathBuf> {
+pub(crate) fn intact_download(job: &DownloadJob) -> Option<PathBuf> {
     if job.status != "completed" {
         return None;
     }

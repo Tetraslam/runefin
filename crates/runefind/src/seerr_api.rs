@@ -2,7 +2,7 @@
 //! single-flight guards and detached write completion. Upstream transport, caching and
 //! credential resolution live in `seerr_cache`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -21,11 +21,261 @@ use runefin_core::models::{
 use runefin_core::seerr::{MAX_REQUEST_TAKE, SeerrClient, SeerrError};
 
 use crate::AppState;
+use crate::db::LocalTmdbMatch;
 use crate::seerr_cache::Session;
 
 const MAX_SEARCH_QUERY_CHARS: usize = 256;
 const MAX_SEARCH_PAGE: u32 = 500;
 
+// ---- Linked account request tracking -------------------------------------
+
+type RequestKey = (String, i64);
+
+/// Requests remembered for the linked Seerr account. Only the identity bound to
+/// the current session is kept, so switching accounts never reuses old rows.
+#[derive(Default)]
+pub(crate) struct ActiveRequests {
+    owner: Option<i64>,
+    entries: BTreeMap<RequestKey, TrackedRequest>,
+    /// Active requests first seen without a local match, awaiting catalog sync.
+    pending: BTreeMap<RequestKey, String>,
+    /// Keys whose arrival was already announced for this account.
+    emitted: HashSet<RequestKey>,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedRequest {
+    media_status: Option<i32>,
+    download_progress: Option<f64>,
+    download_eta: Option<String>,
+    active: bool,
+}
+
+impl ActiveRequests {
+    pub(crate) fn has_active(&self) -> bool {
+        self.entries.values().any(|entry| entry.active)
+    }
+
+    fn reset_for(&mut self, owner: Option<i64>) {
+        self.owner = owner;
+        self.entries.clear();
+        self.pending.clear();
+        self.emitted.clear();
+    }
+
+    /// Applies rows from one request listing. Returns whether any linked request
+    /// changed download progress, ETA or media status since the last observation.
+    fn observe(&mut self, linked: Option<i64>, rows: &[SeerrRequestItem], reconcile: bool) -> bool {
+        if self.owner != linked {
+            self.reset_for(linked);
+        }
+        let Some(linked_id) = linked else {
+            return false;
+        };
+        let mut grouped: BTreeMap<RequestKey, Vec<&SeerrRequestItem>> = BTreeMap::new();
+        for row in rows {
+            if row.requested_by_id == Some(linked_id)
+                && let Some(key) = request_key(row)
+            {
+                grouped.entry(key).or_default().push(row);
+            }
+        }
+        let present: HashSet<RequestKey> = grouped.keys().cloned().collect();
+        let had_entries = !self.entries.is_empty();
+        let mut changed = false;
+        let mut keep = BTreeMap::new();
+        for (key, group) in &grouped {
+            // Separate season requests may share one TMDB identity.
+            let Some(row) = group.iter().copied().max_by_key(|row| {
+                (
+                    is_active_status(row.request_status, row.media_status),
+                    row.media_status == Some(5) || row.request_status == 5,
+                    row.created_at.as_deref(),
+                    row.id,
+                )
+            }) else {
+                continue;
+            };
+            let active = is_active_status(row.request_status, row.media_status)
+                && !self.emitted.contains(key);
+            let available = row.media_status == Some(5) || row.request_status == 5;
+            let next = TrackedRequest {
+                media_status: row.media_status,
+                download_progress: row.download_progress,
+                download_eta: row.download_eta.clone(),
+                active,
+            };
+            if let Some(prev) = self.entries.get(key) {
+                if prev.download_progress != next.download_progress
+                    || prev.download_eta != next.download_eta
+                    || prev.media_status != next.media_status
+                {
+                    changed = true;
+                }
+            } else if had_entries && (active || available) {
+                changed = true;
+            }
+            let existing_pending = self.pending.contains_key(key);
+            let keep_pending = if self.emitted.contains(key) {
+                false
+            } else if active {
+                row.jellyfin_media_id.is_none() || existing_pending
+            } else if available {
+                existing_pending
+            } else {
+                false
+            };
+            if keep_pending {
+                self.pending.insert(key.clone(), row.title.clone());
+            } else {
+                self.pending.remove(key);
+            }
+            if active || available {
+                keep.insert(key.clone(), next);
+            } else if !reconcile
+                && let Some(prev) = self.entries.get(key).filter(|entry| entry.active)
+            {
+                // A filtered page cannot prove another season's request stopped.
+                keep.insert(key.clone(), prev.clone());
+            }
+        }
+        if reconcile {
+            self.entries = keep;
+            self.pending.retain(|key, _| present.contains(key));
+            self.emitted.retain(|key| present.contains(key));
+        } else {
+            self.entries.retain(|key, _| !present.contains(key));
+            self.entries.extend(keep);
+        }
+        changed
+    }
+}
+
+fn request_key(row: &SeerrRequestItem) -> Option<RequestKey> {
+    if row.tmdb_id <= 0 || !matches!(row.media_type.as_str(), "movie" | "tv") {
+        return None;
+    }
+    Some((row.media_type.clone(), row.tmdb_id))
+}
+
+fn is_active_status(request_status: i32, media_status: Option<i32>) -> bool {
+    matches!(request_status, 1 | 2) && media_status != Some(5)
+}
+
+struct FetchedRequests {
+    rows: Vec<SeerrRequestItem>,
+    session: Arc<Session>,
+    linked: Option<i64>,
+}
+
+/// Every request listing is fetched through the session fence and resolves the
+/// linked user on that same session, so tracking never outlives an account.
+async fn fetch_requests(
+    state: &Arc<AppState>,
+    filter: String,
+    take: u32,
+    refresh: bool,
+) -> Result<FetchedRequests, ApiError> {
+    let mut fetched = read_through(state, move |session| {
+        let filter = filter.clone();
+        async move {
+            let rows = session.requests(&filter, take, refresh).await?;
+            let linked = session.linked_user().await;
+            Ok(FetchedRequests {
+                rows,
+                session,
+                linked,
+            })
+        }
+    })
+    .await?;
+    enrich_requests(state, &mut fetched.rows)?;
+    Ok(fetched)
+}
+
+fn observe_requests(
+    state: &Arc<AppState>,
+    fetched: &FetchedRequests,
+    reconcile: bool,
+) -> Result<bool, ApiError> {
+    let mut tracker = state
+        .active_requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !fetched.session.is_current() {
+        return Err(ApiError::Stale);
+    }
+    Ok(tracker.observe(fetched.linked, &fetched.rows, reconcile))
+}
+
+/// Fetches the complete request list for the linked account and updates the
+/// in-memory tracker. Emits `seerr.updated` when progress, ETA or media status
+/// changed since the previous observation.
+pub(crate) async fn refresh_requests(state: &Arc<AppState>, refresh: bool) -> Result<(), ApiError> {
+    let fetched = fetch_requests(state, "all".to_owned(), MAX_REQUEST_TAKE, refresh).await?;
+    if observe_requests(state, &fetched, true)? {
+        state.emit("seerr.updated", json!({ "action": "updated" }));
+    }
+    Ok(())
+}
+
+/// Announces previously unmatched active requests that are now in local SQLite.
+/// Called at full catalog sync completion; pending keys survive a transition to
+/// available and are emitted at most once per account.
+pub(crate) fn emit_arrivals(state: &AppState) {
+    let (owner, pending): (Option<i64>, Vec<RequestKey>) = {
+        let tracker = state
+            .active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (tracker.owner, tracker.pending.keys().cloned().collect())
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let matches: Vec<Option<LocalTmdbMatch>> = {
+        let Ok(db) = state.db.lock() else { return };
+        let keys: Vec<(&str, i64, Option<&str>)> = pending
+            .iter()
+            .map(|(media_type, tmdb_id)| (media_type.as_str(), *tmdb_id, None))
+            .collect();
+        db.resolve_local_items(&keys)
+    };
+    let mut arrived = Vec::new();
+    {
+        let mut tracker = state
+            .active_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if tracker.owner != owner {
+            return;
+        }
+        for (key, found) in pending.into_iter().zip(matches) {
+            let Some(item) = found else { continue };
+            if !tracker.pending.contains_key(&key) {
+                continue;
+            }
+            tracker.pending.remove(&key);
+            tracker.entries.remove(&key);
+            if tracker.emitted.insert(key.clone()) {
+                arrived.push((key.0, item));
+            }
+        }
+    }
+    for (media_type, item) in arrived {
+        state.emit(
+            "seerr.arrived",
+            json!({
+                "item_id": item.item_id,
+                "title": item.name,
+                "media_type": media_type,
+                "year": item.production_year,
+            }),
+        );
+    }
+}
+
+#[derive(Debug)]
 pub(crate) enum ApiError {
     Seerr(SeerrError),
     BadRequest(&'static str),
@@ -472,19 +722,15 @@ pub(crate) async fn get_requests(
     if !(1..=MAX_REQUEST_TAKE).contains(&take) {
         return bad_request("take must be 1 to 200");
     }
-    let result = read_through(&state, move |session| {
-        let filter = filter.clone();
-        async move { session.requests(&filter, take).await }
-    })
-    .await;
-    let mut rows: Vec<SeerrRequestItem> = match result {
-        Ok(rows) => rows,
+    let reconcile = filter == "all" && take == MAX_REQUEST_TAKE;
+    let fetched = match fetch_requests(&state, filter, take, false).await {
+        Ok(fetched) => fetched,
         Err(error) => return error.into_response(),
     };
-    if let Err(error) = enrich_requests(&state, &mut rows) {
+    if let Err(error) = observe_requests(&state, &fetched, reconcile) {
         return error.into_response();
     }
-    Json(rows).into_response()
+    Json(fetched.rows).into_response()
 }
 
 pub(crate) async fn get_profiles(
@@ -649,5 +895,228 @@ pub(crate) async fn delete_request(
         Ok(Ok(())) => Json(json!({ "id": request_id, "cancelled": true })).into_response(),
         Ok(Err(error)) => ApiError::Seerr(error).into_response(),
         Err(_) => ApiError::Seerr(SeerrError::Transport).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(
+        id: i64,
+        owner: Option<i64>,
+        request_status: i32,
+        media_status: Option<i32>,
+    ) -> SeerrRequestItem {
+        SeerrRequestItem {
+            media_type: "movie".into(),
+            tmdb_id: 604,
+            id,
+            requested_by_id: owner,
+            title: "Title 604".into(),
+            request_status,
+            media_status,
+            download_progress: None,
+            download_eta: None,
+            created_at: Some("2026-12-01T00:00:00Z".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn active_unmatched_requests_queue_once_and_survive_available() {
+        let key = ("movie".to_string(), 604);
+        let mut tracker = ActiveRequests::default();
+        assert!(!tracker.has_active());
+
+        // Already in the library: tracked as active, never a pending arrival.
+        let mut matched = row(1, Some(1), 2, Some(3));
+        matched.jellyfin_media_id = Some("local".into());
+        assert!(!tracker.observe(Some(1), std::slice::from_ref(&matched), true));
+        assert!(tracker.has_active());
+        assert!(tracker.pending.is_empty());
+
+        // Another account's request is ignored.
+        assert!(!tracker.observe(Some(1), &[matched, row(9, Some(2), 2, Some(3))], true));
+        assert_eq!(tracker.entries.len(), 1);
+        assert!(tracker.pending.is_empty());
+
+        // Active and unmatched queues an arrival; progress changes are reported once.
+        let mut active = row(2, Some(1), 2, Some(3));
+        assert!(!tracker.observe(Some(1), &[active.clone()], true));
+        assert_eq!(
+            tracker.pending.get(&key).map(String::as_str),
+            Some("Title 604")
+        );
+        assert!(!tracker.observe(Some(1), &[active.clone()], true));
+        active.download_progress = Some(42.0);
+        assert!(tracker.observe(Some(1), &[active.clone()], true));
+        active.download_eta = Some("6m left".into());
+        assert!(tracker.observe(Some(1), &[active.clone()], true));
+        assert!(!tracker.observe(Some(1), &[active], true));
+
+        // Becoming available stops polling but keeps the pending arrival.
+        let available = row(2, Some(1), 5, Some(5));
+        assert!(tracker.observe(Some(1), &[available], true));
+        assert!(!tracker.has_active());
+        assert_eq!(
+            tracker.pending.get(&key).map(String::as_str),
+            Some("Title 604")
+        );
+
+        // Once announced, an available request is never queued again.
+        tracker.pending.remove(&key);
+        assert!(tracker.emitted.insert(key.clone()));
+        let mut late = row(2, Some(1), 5, Some(5));
+        late.jellyfin_media_id = Some("local".into());
+        assert!(!tracker.observe(Some(1), &[late.clone()], true));
+        assert!(tracker.pending.is_empty());
+        assert!(!tracker.observe(Some(1), &[late], true));
+        assert!(tracker.pending.is_empty());
+    }
+
+    #[test]
+    fn declined_removed_and_other_account_rows_never_arrive() {
+        let key = ("movie".to_string(), 604);
+        let mut tracker = ActiveRequests::default();
+        tracker.observe(Some(1), &[row(1, Some(1), 2, Some(3))], true);
+        assert!(tracker.pending.contains_key(&key));
+
+        // Declined fails closed.
+        tracker.observe(Some(1), &[row(1, Some(1), 3, Some(3))], true);
+        assert!(tracker.pending.is_empty());
+        assert!(tracker.entries.is_empty());
+
+        // Reconcile drops a request that disappeared from the full list.
+        tracker.observe(Some(1), &[row(2, Some(1), 2, Some(3))], true);
+        assert!(tracker.pending.contains_key(&key));
+        tracker.observe(Some(1), &[], true);
+        assert!(tracker.pending.is_empty());
+        assert!(!tracker.has_active());
+
+        // Filtered reads never reconcile away unseen active requests.
+        tracker.observe(Some(1), &[row(3, Some(1), 2, Some(3))], true);
+        tracker.observe(Some(1), &[], false);
+        assert!(tracker.pending.contains_key(&key));
+        assert!(tracker.has_active());
+
+        // Switching accounts retires all previous rows.
+        tracker.observe(Some(2), &[], false);
+        assert_eq!(tracker.owner, Some(2));
+        assert!(tracker.pending.is_empty());
+        assert!(tracker.entries.is_empty());
+        tracker.observe(None, &[], false);
+        assert_eq!(tracker.owner, None);
+    }
+
+    #[tokio::test]
+    async fn refresh_requests_emits_only_on_changes_and_keeps_pending_on_available() {
+        use axum::{Json, Router, routing::get};
+        use runefin_core::JellyfinClient;
+        use std::sync::Mutex as StdMutex;
+
+        const JF: &str = "11112222333344445555666677778888";
+        let rows = Arc::new(StdMutex::new(json!({
+            "results": [{
+                "id": 501,
+                "status": 2,
+                "createdAt": "2026-12-01T12:00:00.000Z",
+                "requestedBy": { "id": 1, "displayName": "tetraslam" },
+                "type": "movie",
+                "seasons": [],
+                "media": {
+                    "id": 9501,
+                    "mediaType": "movie",
+                    "tmdbId": 604,
+                    "status": 3,
+                    "title": "The Matrix",
+                    "releaseDate": "1999-03-31",
+                    "downloadStatus": [{ "size": 100, "sizeLeft": 50, "timeLeft": "00:06:14" }]
+                }
+            }]
+        })));
+        let app = {
+            let rows = rows.clone();
+            Router::new()
+                .route(
+                    "/api/v1/user",
+                    get(|| async {
+                        Json(json!({
+                            "pageInfo": { "pages": 1, "page": 1, "results": 1, "totalResults": 1 },
+                            "results": [{
+                                "id": 1,
+                                "username": "tetraslam",
+                                "displayName": "tetraslam",
+                                "jellyfinUserId": "11112222-3333-4444-5555-666677778888",
+                            }]
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/v1/request",
+                    get(move || {
+                        let rows = rows.clone();
+                        async move { Json(rows.lock().unwrap().clone()) }
+                    }),
+                )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = std::env::temp_dir().join(format!("runefind-seerr-{}", uuid::Uuid::new_v4()));
+        let mut cfg = runefin_core::Config {
+            jellyfin_url: "http://127.0.0.1:1".into(),
+            jellyfin_user: "Me".into(),
+            jellyfin_api_key: Some("fixture".into()),
+            ..Default::default()
+        };
+        cfg.ecosystem.seerr_url = Some(url);
+        cfg.ecosystem.seerr_api_key = Some("mock-key".into());
+        let state = AppState::isolated(cfg, crate::db::Db::open_in_memory().unwrap(), dir.clone());
+        *state.jellyfin.write().await =
+            Some(JellyfinClient::new("http://127.0.0.1:1", "key").unwrap());
+        *state.user_id.write().await = Some(JF.into());
+        let mut events = state.events.subscribe();
+
+        // First sight queues the unmatched active request without emitting a change.
+        refresh_requests(&state, false).await.unwrap();
+        assert!(events.try_recv().is_err());
+        {
+            let tracker = state.active_requests.lock().unwrap();
+            assert!(tracker.has_active());
+            assert!(tracker.pending.contains_key(&("movie".into(), 604)));
+        }
+
+        // Changed progress emits one invalidation; an identical refresh emits nothing.
+        rows.lock().unwrap()["results"][0]["media"]["downloadStatus"] = json!([
+            { "size": 100, "sizeLeft": 25, "timeLeft": "00:03:00" }
+        ]);
+        let watcher = tokio::spawn(crate::sync::watch_seerr(state.clone()));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        watcher.abort();
+        assert_eq!(event.kind, "seerr.updated");
+        assert_eq!(event.payload, json!({ "action": "updated" }));
+        refresh_requests(&state, true).await.unwrap();
+        assert!(events.try_recv().is_err());
+
+        // Available stops polling but keeps the pending arrival for the next sync.
+        rows.lock().unwrap()["results"][0]["status"] = json!(5);
+        rows.lock().unwrap()["results"][0]["media"]["status"] = json!(5);
+        refresh_requests(&state, true).await.unwrap();
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.kind, "seerr.updated");
+        {
+            let tracker = state.active_requests.lock().unwrap();
+            assert!(!tracker.has_active());
+            assert!(tracker.pending.contains_key(&("movie".into(), 604)));
+        }
+        refresh_requests(&state, true).await.unwrap();
+        assert!(events.try_recv().is_err());
+
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -6,6 +6,7 @@ pub(crate) mod seerr_art;
 mod seerr_cache;
 pub mod subtitle;
 pub mod sync;
+mod trickplay;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -23,6 +24,8 @@ type DefaultsSlot = Arc<AsyncMutex<Option<(std::time::Instant, runefin_core::Pla
 
 pub struct AppState {
     seerr: seerr_cache::Cache,
+    active_requests: Mutex<seerr_api::ActiveRequests>,
+    trickplay: trickplay::Trickplay,
     pub(crate) seerr_art: seerr_art::SeerrArt,
     pub config: RwLock<Config>,
     pub db: Arc<Mutex<db::Db>>,
@@ -102,6 +105,8 @@ impl AppState {
 
         Ok(Arc::new(Self {
             seerr: seerr_cache::Cache::default(),
+            active_requests: Mutex::default(),
+            trickplay: trickplay::Trickplay::new(cache.join("trickplay")),
             seerr_art,
             config: RwLock::new(config),
             db: Arc::new(Mutex::new(db)),
@@ -148,6 +153,7 @@ impl AppState {
         let mut client = self.jellyfin.write().await;
         let mut user = self.user_id.write().await;
         self.seerr.reset();
+        *self.active_requests.lock().unwrap() = Default::default();
         *client = None;
         *user = None;
         self.server_defaults.lock().unwrap().clear();

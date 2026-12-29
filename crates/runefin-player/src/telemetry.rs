@@ -188,6 +188,8 @@ impl Telemetry {
                 .is_some_and(|from| pos - from >= MIN_PLAYED_SECS)
     }
 
+    /// Samples mpv into the snapshot. Only measured fields are written; the
+    /// engine's accepted `shader_preset` and `hdr_tone_mapping` are preserved.
     pub(super) fn poll(
         &mut self,
         mpv: *mut ffi::mpv_handle,

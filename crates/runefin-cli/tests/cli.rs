@@ -492,7 +492,8 @@ fn seerr_requests_json() -> Value {
         "created_at": "2026-02-01T00:00:00Z",
         "seasons": [1, 2],
         "jellyfin_media_id": "series-local",
-        "download_progress": 35.0,
+        "download_progress": 42.0,
+        "download_eta": "6m left",
         "can_remove": true
     }])
 }
@@ -769,6 +770,139 @@ async fn seerr_requests_defaults_filters_and_take() {
         );
     }
     assert!(has_ci(&text, "season"), "{text}");
+    assert!(text.contains("42% · 6m left"), "{text}");
+}
+
+#[tokio::test]
+async fn segments_renders_json_array_and_human_columns() {
+    let body = json!([
+        {"id":"seg-1","kind":"Intro","start_secs":12.0,"end_secs":102.0,"source":"jellyfin"},
+        {"id":"seg-2","kind":"Outro","start_secs":1300.0,"end_secs":1365.0,"source":"chapter"}
+    ])
+    .to_string();
+    let replies = [("GET /items/abc/segments", 200, body.as_str())];
+
+    let (out, _) = invoke(&["segments", "abc", "--json"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        serde_json::from_str::<Value>(&body).unwrap()
+    );
+
+    let (out, _) = invoke(&["segments", "abc"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    for (kind, needles) in [
+        ("Intro", &["0:12", "1:42", "1:30", "jellyfin"][..]),
+        ("Outro", &["21:40", "22:45", "1:05", "chapter"]),
+    ] {
+        let line = text
+            .lines()
+            .find(|l| l.contains(kind))
+            .unwrap_or_else(|| panic!("missing {kind} in:\n{text}"));
+        for needle in needles {
+            assert!(line.contains(needle), "{kind} missing {needle:?}: {line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn list_favorites_filters_on_the_wire() {
+    let libs = r#"[{"id":"lib1","name":"Movies","collection_type":"movies"}]"#;
+    let items = r#"[{"id":"m1","name":"Favorite Film","item_type":"Movie","production_year":2001,"runtime_secs":7200.0}]"#;
+    let replies = [
+        ("GET /libraries", 200, libs),
+        (
+            "GET /libraries/lib1/items?unwatched=false&sort=title&favorites=true",
+            200,
+            items,
+        ),
+    ];
+
+    let (out, _) = invoke(&["list", "movies", "--favorites"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("Favorite Film"), "{out:?}");
+
+    let (out, _) = invoke(&["list", "movies", "--favorites", "--json"], &replies).await;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        serde_json::from_str::<Value>(items).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn shader_and_tone_map_dispatch_core_names() {
+    let ok = r#"{"ok":true,"delivered":1,"ui_connected":true}"#;
+    for (args, cmd) in [
+        (
+            &["shader", "reference"][..],
+            json!({"cmd": "shader", "preset": "reference"}),
+        ),
+        (
+            &["shader", "anime4k-a"],
+            json!({"cmd": "shader", "preset": "anime4k_a"}),
+        ),
+        (
+            &["shader", "anime4k-b"],
+            json!({"cmd": "shader", "preset": "anime4k_b"}),
+        ),
+        (
+            &["shader", "anime4k-c"],
+            json!({"cmd": "shader", "preset": "anime4k_c"}),
+        ),
+        (
+            &["tone-map", "auto"],
+            json!({"cmd": "tone_map", "mode": "auto"}),
+        ),
+        (
+            &["tone-map", "bt.2446a"],
+            json!({"cmd": "tone_map", "mode": "bt2446a"}),
+        ),
+        (
+            &["tone-map", "spline"],
+            json!({"cmd": "tone_map", "mode": "spline"}),
+        ),
+        (
+            &["tone-map", "reinhard"],
+            json!({"cmd": "tone_map", "mode": "reinhard"}),
+        ),
+        (
+            &["tone-map", "clip"],
+            json!({"cmd": "tone_map", "mode": "clip"}),
+        ),
+    ] {
+        let (out, bodies) = invoke(args, &[("POST /playback/command", 200, ok)]).await;
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(bodies.as_slice(), std::slice::from_ref(&cmd), "{args:?}");
+        assert!(stdout(&out).contains("sent to runefin"), "{args:?}");
+
+        let json_args = [args, &["--json"]].concat();
+        let (out, bodies) = invoke(&json_args, &[("POST /playback/command", 200, ok)]).await;
+        assert!(out.status.success(), "{json_args:?}: {out:?}");
+        assert_eq!(bodies, [cmd], "{json_args:?}");
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["ui_connected"], true, "{json_args:?}");
+        assert_eq!(value["launched"], false, "{json_args:?}");
+    }
+}
+
+#[tokio::test]
+async fn shader_and_tone_map_report_disconnected_ui() {
+    let down = r#"{"ok":true,"delivered":0,"ui_connected":false}"#;
+    for args in [&["shader", "anime4k-a"][..], &["tone-map", "spline"][..]] {
+        let (out, bodies) = invoke(args, &[("POST /playback/command", 200, down)]).await;
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(stdout(&out).is_empty(), "{args:?}: {out:?}");
+        assert!(stderr(&out).contains("not connected"), "{args:?}: {out:?}");
+        assert_eq!(bodies.len(), 1, "{args:?}");
+
+        let json_args = [args, &["--json"]].concat();
+        let (out, _) = invoke(&json_args, &[("POST /playback/command", 200, down)]).await;
+        assert!(!out.status.success(), "{json_args:?}: {out:?}");
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(value["ui_connected"], false, "{json_args:?}");
+    }
 }
 
 #[tokio::test]

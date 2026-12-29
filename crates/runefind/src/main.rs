@@ -45,6 +45,7 @@ async fn main() -> Result<()> {
         });
     }
     tokio::spawn(sync::listen_websocket(state.clone()));
+    tokio::spawn(sync::watch_seerr(state.clone()));
 
     let app = api::router(state);
     let uds_app = app.clone();

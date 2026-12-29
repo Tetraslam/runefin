@@ -2,6 +2,7 @@ mod dmabuf_pool;
 mod ffi;
 mod playback;
 mod property;
+mod shaders;
 mod telemetry;
 #[cfg(test)]
 mod tests;
@@ -18,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use rune::NativeSurface;
 use rune::native_surface::{ByteFrame, ColorInfo, Format, linux};
-use runefin_core::config::{AudioDefaultPolicy, PlaybackConfig};
+use runefin_core::config::{AudioDefaultPolicy, PlaybackConfig, ShaderPreset, ToneMapping};
 use runefin_core::models::{AudioDeviceInfo, ExternalSubtitle, MediaStream, PlaybackSnapshot};
 
 use dmabuf_pool::{DmabufPool, EglGbmContext, mpv_get_proc_address};
@@ -68,6 +69,8 @@ pub enum PlayerCmd {
     ToggleMute,
     SetMuted(bool),
     SetAudioDevice(String),
+    SetShaderPreset(ShaderPreset),
+    SetToneMapping(ToneMapping),
     Screenshot {
         path: String,
         with_subs: bool,
@@ -340,6 +343,8 @@ fn run_engine(
         }
     };
 
+    let gpu_backend = matches!(&backend, RenderBackend::Dmabuf { .. });
+
     let mpv = unsafe { ffi::mpv_create() };
     if mpv.is_null() {
         return Err("mpv_create returned null".into());
@@ -431,6 +436,10 @@ fn run_engine(
             );
         }
     }
+
+    // Apply the configured video pipeline selections through the same path as live commands.
+    apply_shader_preset(mpv, &state, gpu_backend, config.shader_preset);
+    apply_tone_mapping(mpv, &state, gpu_backend, config.hdr_tone_mapping);
 
     let mut render_ctx: *mut ffi::mpv_render_context = std::ptr::null_mut();
     let api_gl = CString::new("opengl").expect("cstr");
@@ -585,6 +594,12 @@ fn run_engine(
                 PlayerCmd::SetAudioDevice(dev) => {
                     let _ = mpv_set_prop(mpv, "audio-device", &dev);
                     refresh_audio_devices(mpv, &audio_devices);
+                }
+                PlayerCmd::SetShaderPreset(preset) => {
+                    apply_shader_preset(mpv, &state, gpu_backend, preset);
+                }
+                PlayerCmd::SetToneMapping(tm) => {
+                    apply_tone_mapping(mpv, &state, gpu_backend, tm);
                 }
                 PlayerCmd::Screenshot { path, with_subs } => {
                     let mode = if with_subs { "subtitles" } else { "video" };
@@ -798,6 +813,56 @@ fn run_engine(
     playback.stop(mpv, &state);
     surface.clear();
     Ok(())
+}
+
+/// Applies `preset` on the GPU backend and records it in the snapshot.
+///
+/// Software rendering has no GLSL pipeline, so it only records the choice.
+/// When the chain or mpv property fails, the previous accepted selection stands.
+fn apply_shader_preset(
+    mpv: *mut ffi::mpv_handle,
+    state: &Mutex<PlaybackSnapshot>,
+    gpu_backend: bool,
+    preset: ShaderPreset,
+) {
+    if gpu_backend
+        && let Err(e) =
+            shaders::glsl_shader_chain(preset).and_then(|chain| set_shader_chain(mpv, &chain))
+    {
+        tracing::warn!(error = %e, ?preset, "shader preset unavailable; keeping previous selection");
+        return;
+    }
+    if let Ok(mut s) = state.lock() {
+        s.shader_preset = preset;
+    }
+}
+
+fn set_shader_chain(mpv: *mut ffi::mpv_handle, chain: &str) -> Result<(), String> {
+    if chain.is_empty() {
+        // mpv 0.42 parses an empty string property as one empty path, not an empty list.
+        mpv_cmd(mpv, &["change-list", "glsl-shaders", "clr", ""])
+    } else {
+        mpv_set_prop(mpv, "glsl-shaders", chain)
+    }
+}
+
+/// Applies `tm` on the GPU backend and records it in the snapshot.
+///
+/// Software rendering only records the choice; a rejected property keeps the
+/// previous accepted selection.
+fn apply_tone_mapping(
+    mpv: *mut ffi::mpv_handle,
+    state: &Mutex<PlaybackSnapshot>,
+    gpu_backend: bool,
+    tm: ToneMapping,
+) {
+    if gpu_backend && let Err(e) = mpv_set_prop(mpv, "tone-mapping", tm.mpv_value()) {
+        tracing::warn!(error = %e, ?tm, "mpv rejected tone mapping; keeping previous selection");
+        return;
+    }
+    if let Ok(mut s) = state.lock() {
+        s.hdr_tone_mapping = tm;
+    }
 }
 
 fn refresh_audio_devices(mpv: *mut ffi::mpv_handle, out: &Arc<Mutex<Vec<AudioDeviceInfo>>>) {

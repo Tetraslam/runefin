@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -21,8 +22,8 @@ use runefin_core::config::Config;
 use runefin_core::decider;
 use runefin_core::ecosystem::{self, BazarrTarget, ClipSubtitle, ClipTracks};
 use runefin_core::models::{
-    AdminOverview, ApiKeyInfo, AudioDeviceInfo, ClipExportRequest, MediaItem, MediaStream,
-    PersonPayload, PlaybackSnapshot, RemoteSearchResult, RemoteSession, TrackDecision,
+    AdminOverview, ApiKeyInfo, AudioDeviceInfo, ClipExportRequest, MediaItem, MediaSegment,
+    MediaStream, PersonPayload, PlaybackSnapshot, RemoteSearchResult, RemoteSession, TrackDecision,
 };
 use runefin_core::sessions::{self, TargetError};
 use runefin_core::{JellyfinClient, sanitize_url_secrets};
@@ -46,9 +47,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/items/{id}/played", post(post_played))
         .route("/items/{id}/favorite", post(post_favorite))
         .route("/items/{id}/segments", get(get_item_segments))
+        .route("/items/{id}/preview", get(crate::trickplay::preview))
         .route("/items/{id}/artwork/{kind}", get(get_artwork))
         // `{id}` never matches an empty segment.
         .route("/items//artwork/{kind}", get(missing_id))
+        .route("/items//preview", get(missing_id))
         .route("/people/{name}", get(get_person))
         .route("/studios/{name}", get(get_studio))
         .route("/room-filter", post(post_room_filter))
@@ -433,12 +436,21 @@ fn identity_changed(current: &Config, incoming: &Config) -> bool {
 
 async fn get_home(State(state): State<Arc<AppState>>) -> Response {
     let offline = state.jellyfin.read().await.is_none();
+    // Never resolve Seerr credentials or warm requests on an offline/isolated daemon.
+    let requests = if offline {
+        Vec::new()
+    } else {
+        state.seerr.home_requests(&state)
+    };
     match state
         .db
         .lock()
         .map_err(|_| anyhow::anyhow!("db lock"))
-        .and_then(|db| db.home_payload(offline))
-    {
+        .and_then(|db| {
+            let mut payload = db.home_payload(offline)?;
+            payload.from_requests = db.request_shelf(&requests)?;
+            Ok(payload)
+        }) {
         Ok(p) => Json(p).into_response(),
         Err(e) => api_err(e),
     }
@@ -460,6 +472,8 @@ async fn get_libraries(State(state): State<Arc<AppState>>) -> Response {
 struct LibraryItemsQuery {
     #[serde(default)]
     unwatched: bool,
+    #[serde(default)]
+    favorites: bool,
     #[serde(default = "default_sort")]
     sort: String,
     q: Option<String>,
@@ -478,7 +492,7 @@ async fn get_library_items(
         .db
         .lock()
         .map_err(|_| anyhow::anyhow!("db lock"))
-        .and_then(|db| db.library_items(&id, q.unwatched, &q.sort, q.q.as_deref()))
+        .and_then(|db| db.library_items(&id, q.unwatched, q.favorites, &q.sort, q.q.as_deref()))
     {
         Ok(items) => Json(items).into_response(),
         Err(e) => api_err(e),
@@ -540,11 +554,31 @@ async fn get_item_detail(State(state): State<Arc<AppState>>, Path(id): Path<Stri
             }
             Ok(detail)
         });
-    match detail {
-        Ok(Some(detail)) => Json(detail).into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => api_err(e),
+    let mut detail = match detail {
+        Ok(Some(detail)) => detail,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => return api_err(e),
+    };
+    detail.item.segments = merged_segments(&state, &detail.item).await;
+    Json(detail).into_response()
+}
+
+/// Server segments always win, but chapter inference fills kinds the server does not provide.
+async fn merged_segments(state: &AppState, item: &MediaItem) -> Vec<MediaSegment> {
+    let mut base = match state.jellyfin.read().await.clone() {
+        Some(jf) => jf.fetch_media_segments(&item.id).await,
+        None => Vec::new(),
+    };
+    // Offline server segments and any SponsorBlock segments on the item survive a merge.
+    let live_server = !base.is_empty();
+    for seg in &item.segments {
+        let keep = seg.source == "sponsorblock" || (!live_server && seg.source == "jellyfin");
+        if keep && !base.iter().any(|known| known.id == seg.id) {
+            base.push(seg.clone());
+        }
     }
+    let inferred = runefin_core::segments::infer_segments(item);
+    runefin_core::segments::merge_segments(base, inferred)
 }
 
 async fn post_prewarm(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
@@ -585,12 +619,36 @@ async fn post_played(
     Json(json!({ "ok": true })).into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FavoriteReq {
+    value: bool,
+}
+
 async fn post_favorite(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Json(req): Json<BoolReq>,
+    req: Result<Json<FavoriteReq>, JsonRejection>,
 ) -> Response {
-    if let Ok((jf, uid)) = state.client_and_user().await {
+    let Ok(Json(req)) = req else {
+        return bad_req("body must be {\"value\": true|false}");
+    };
+    if id.is_empty() {
+        return bad_req("invalid item id");
+    }
+    let updated = state
+        .db
+        .lock()
+        .map_err(|_| anyhow::anyhow!("db lock"))
+        .and_then(|db| db.set_favorite(&id, req.value));
+    match updated {
+        Ok(true) => {}
+        Ok(false) => return error(StatusCode::NOT_FOUND, "item not found"),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    if state.jellyfin.read().await.is_some()
+        && let Ok((jf, uid)) = state.client_and_user().await
+    {
         let _ = jf.set_favorite(&uid, &id, req.value).await;
     }
     state.emit(
@@ -611,20 +669,17 @@ async fn get_item_segments(State(state): State<Arc<AppState>>, Path(id): Path<St
         Some(i) => i,
         None => return StatusCode::NOT_FOUND.into_response(),
     };
-    let mut segments = item.segments.clone();
-    if let Ok((jf, _)) = state.client_and_user().await {
-        let jf_segs = jf.fetch_media_segments(&id).await;
-        if !jf_segs.is_empty() {
-            segments = jf_segs;
-        }
-    }
+    let mut segments = merged_segments(&state, &item).await;
     let sb_on = state.config.read().await.playback.sponsorblock_enabled;
     if sb_on
         && item.is_youtube
         && let Some(yt_id) = ecosystem::extract_youtube_id(&item)
     {
-        let sb = ecosystem::fetch_sponsorblock_segments(&yt_id).await;
-        segments.extend(sb);
+        for seg in ecosystem::fetch_sponsorblock_segments(&yt_id).await {
+            if !segments.iter().any(|known| known.id == seg.id) {
+                segments.push(seg);
+            }
+        }
     }
     Json(segments).into_response()
 }
@@ -2927,6 +2982,137 @@ mod tests {
         assert_eq!(status, 200, "{clip}");
         assert!(std::path::Path::new(clip["local_path"].as_str().unwrap()).exists());
         assert_eq!(std::fs::read_dir(&state.clips_dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn favorite_post_validates_body_and_updates_local_state() {
+        let mut movie = MediaItem {
+            id: "m1".into(),
+            name: "Arrival".into(),
+            item_type: "Movie".into(),
+            library_id: Some("lib".into()),
+            ..Default::default()
+        };
+        let other = MediaItem {
+            id: "m2".into(),
+            name: "Dune".into(),
+            item_type: "Movie".into(),
+            library_id: Some("lib".into()),
+            ..Default::default()
+        };
+        movie.is_favorite = false;
+        let state = state_with(&[movie, other]);
+        let post = |id: &str, body: Value| {
+            let state = state.clone();
+            let req = Request::post(format!("/items/{id}/favorite"));
+            async move { call(&state, req, body).await }
+        };
+        for bad in [
+            json!({}),
+            json!({ "value": "yes" }),
+            json!({ "value": true, "extra": 1 }),
+            json!([]),
+            json!(true),
+        ] {
+            assert_eq!(post("m1", bad.clone()).await.0, 400, "{bad}");
+        }
+        assert_eq!(post("missing", json!({ "value": true })).await.0, 404);
+        assert!(
+            !state
+                .db
+                .lock()
+                .unwrap()
+                .get_item("m1")
+                .unwrap()
+                .unwrap()
+                .is_favorite
+        );
+
+        let mut events = state.events.subscribe();
+        assert_eq!(post("m1", json!({ "value": true })).await.0, 200);
+        let item = state.db.lock().unwrap().get_item("m1").unwrap().unwrap();
+        assert!(item.is_favorite);
+        let ev = events.try_recv().unwrap();
+        assert_eq!(ev.kind, "item.updated");
+        assert_eq!(
+            (&ev.payload["item_id"], &ev.payload["favorite"]),
+            (&json!("m1"), &json!(true))
+        );
+        let list = call(
+            &state,
+            Request::get("/libraries/lib/items?favorites=true"),
+            json!({}),
+        )
+        .await;
+        assert_eq!((list.0, list.1.as_array().unwrap().len()), (200, 1));
+        assert_eq!(list.1[0]["id"], "m1");
+        assert_eq!(
+            call(
+                &state,
+                Request::get("/libraries/lib/items?favorites=false"),
+                json!({})
+            )
+            .await
+            .1
+            .as_array()
+            .unwrap()
+            .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn detail_and_segments_merge_jellyfin_with_inferred_and_sponsorblock() {
+        let chapter = |start: f64, name: &str| runefin_core::models::Chapter {
+            start_secs: start,
+            name: name.into(),
+        };
+        let item = MediaItem {
+            id: "e1".into(),
+            name: "Episode".into(),
+            item_type: "Episode".into(),
+            runtime_secs: 1440.0,
+            chapters: vec![chapter(100.0, "Opening"), chapter(190.0, "Episode")],
+            segments: vec![MediaSegment {
+                id: "sb-1".into(),
+                kind: "Sponsor".into(),
+                start_secs: 300.0,
+                end_secs: 330.0,
+                source: "sponsorblock".into(),
+            }],
+            ..Default::default()
+        };
+        let state = state_with(&[item]);
+        let (url, _) = stub(&[(
+            "/MediaSegments/e1",
+            r#"{"Items":[{"Id":"jf-recap","Type":"Recap","StartTicks":100000000,"EndTicks":200000000}]}"#,
+        )])
+        .await;
+        *state.jellyfin.write().await = Some(JellyfinClient::new(url, "fixture-key").unwrap());
+        *state.user_id.write().await = Some("me".into());
+        for path in ["/items/e1", "/items/e1/segments"] {
+            let (status, body) = call(&state, Request::get(path), json!({})).await;
+            assert_eq!(status, 200, "{path}");
+            let segs = if path == "/items/e1" {
+                body["item"]["segments"].clone()
+            } else {
+                body
+            };
+            let segs = segs.as_array().unwrap();
+            assert!(
+                segs.iter()
+                    .any(|s| s["kind"] == "Recap" && s["source"] == "jellyfin")
+            );
+            assert!(
+                segs.iter()
+                    .any(|s| s["kind"] == "Intro" && s["source"] == "chapter"),
+                "{path}: {segs:?}"
+            );
+            assert!(
+                segs.iter()
+                    .any(|s| s["id"] == "sb-1" && s["source"] == "sponsorblock")
+            );
+        }
     }
 
     #[test]

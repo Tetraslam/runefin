@@ -89,9 +89,24 @@ fn local(v: &Value) -> String {
 }
 
 fn progress(v: &Value) -> String {
-    v["download_progress"]
+    let percent = v["download_progress"]
         .as_f64()
-        .map_or_else(String::new, |p| format!("  {p:.1}%"))
+        .filter(|p| p.is_finite())
+        .map(|p| {
+            let text = format!("{p:.1}");
+            format!("{}%", text.strip_suffix(".0").unwrap_or(&text))
+        });
+    let eta = v["download_eta"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(|_| text(&v["download_eta"]));
+    let detail = match (percent, eta) {
+        (Some(p), Some(e)) => format!("{p} · {e}"),
+        (Some(p), None) => p,
+        (None, Some(e)) => e,
+        (None, None) => return String::new(),
+    };
+    format!("  {detail}")
 }
 
 fn heading(v: &Value) -> String {
@@ -239,4 +254,21 @@ pub(crate) fn seerr_requests(v: &Value) {
 
 pub(crate) fn seerr_cancel(v: &Value) {
     println!("cancelled request #{}", v["id"]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::progress;
+    use serde_json::json;
+
+    #[test]
+    fn download_fields_are_independently_optional() {
+        assert_eq!(progress(&json!({})), "");
+        assert_eq!(progress(&json!({"download_eta":"<1m left"})), "  <1m left");
+        assert_eq!(progress(&json!({"download_progress":0.0})), "  0%");
+        assert_eq!(
+            progress(&json!({"download_progress":42.5,"download_eta":"6m left"})),
+            "  42.5% · 6m left"
+        );
+    }
 }

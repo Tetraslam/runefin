@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -7,8 +7,8 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 
 use runefin_core::decider::decision_signature;
 use runefin_core::models::{
-    DownloadJob, HomePayload, ItemDetailPayload, LibraryView, MediaItem, QueueEntry, TrackDecision,
-    inferred_episode_number, sort_episodes,
+    DownloadJob, HomePayload, ItemDetailPayload, LibraryView, MediaItem, QueueEntry,
+    SeerrRequestItem, TrackDecision, inferred_episode_number, sort_episodes,
 };
 use runefin_core::sanitize_url_secrets;
 
@@ -1007,10 +1007,70 @@ impl Db {
         self.query_items(&sql, params![limit as i64])
     }
 
+    /// Favorited movies and series, newest additions first.
+    pub fn favorite_items(&self, limit: usize) -> Result<Vec<MediaItem>> {
+        let sql = format!(
+            "{ITEM_SELECT}
+             WHERE i.item_type IN ('Movie','Series') AND i.is_favorite = 1
+             ORDER BY COALESCE(i.date_created, '') DESC, i.name ASC, i.id
+             LIMIT ?1"
+        );
+        self.query_items(&sql, params![limit as i64])
+    }
+
+    /// Flips the favorite flag in both the indexed column and the stored payload.
+    /// Returns false when the item is not in the local catalog.
+    pub fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<bool> {
+        let Some(mut item) = self.get_item(item_id)? else {
+            return Ok(false);
+        };
+        item.is_favorite = favorite;
+        let json = catalog_json(&item)?;
+        self.conn.execute(
+            "UPDATE items SET is_favorite=?1, payload_json=?2 WHERE id=?3",
+            params![i32::from(favorite), json, item_id],
+        )?;
+        Ok(true)
+    }
+
+    /// Local catalog items behind a linked user's Seerr requests. Newest request wins
+    /// for duplicates; only unwatched movies and series are eligible.
+    pub(crate) fn request_shelf(&self, rows: &[SeerrRequestItem]) -> Result<Vec<MediaItem>> {
+        const LIMIT: usize = 12;
+        let mut ordered: Vec<&SeerrRequestItem> = rows.iter().collect();
+        ordered.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let keys: Vec<(&str, i64, Option<&str>)> = ordered
+            .iter()
+            .map(|row| {
+                (
+                    row.media_type.as_str(),
+                    row.tmdb_id,
+                    row.jellyfin_media_id.as_deref(),
+                )
+            })
+            .collect();
+        let mut seen = HashSet::new();
+        let ids: Vec<String> = self
+            .resolve_local_items(&keys)
+            .into_iter()
+            .flatten()
+            .map(|local| local.item_id)
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let items = self.load_in_order(&refs)?;
+        Ok(items
+            .into_iter()
+            .filter(|item| matches!(item.item_type.as_str(), "Movie" | "Series") && !item.played)
+            .take(LIMIT)
+            .collect())
+    }
+
     pub fn home_payload(&self, offline_mode: bool) -> Result<HomePayload> {
         let continue_watching = self.continue_watching(16)?;
         let next_up = self.next_up(16)?;
         let recently_added = self.recently_added(20)?;
+        let favorites = self.favorite_items(16)?;
         let hero = continue_watching
             .first()
             .cloned()
@@ -1031,6 +1091,7 @@ impl Db {
             libraries,
             last_sync_epoch_ms,
             offline_mode,
+            favorites,
             ..Default::default()
         })
     }
@@ -1039,6 +1100,7 @@ impl Db {
         &self,
         library_id: &str,
         unwatched_only: bool,
+        favorites_only: bool,
         sort: &str,
         filter: Option<&str>,
     ) -> Result<Vec<MediaItem>> {
@@ -1070,8 +1132,13 @@ impl Db {
         } else {
             ""
         };
+        let favorites_clause = if favorites_only {
+            " AND i.is_favorite = 1"
+        } else {
+            ""
+        };
         let sql = format!(
-            "{ITEM_SELECT} WHERE i.library_id=?1 AND {type_clause}{unwatched_clause} ORDER BY {order}, i.id"
+            "{ITEM_SELECT} WHERE i.library_id=?1 AND {type_clause}{unwatched_clause}{favorites_clause} ORDER BY {order}, i.id"
         );
         let mut items = self.query_items(&sql, params![library_id])?;
 
@@ -1837,7 +1904,10 @@ mod tests {
 
         let detail = db.item_detail("s1").unwrap().unwrap();
         let reads = [
-            ("m1", db.library_items("lib", false, "name", None).unwrap()),
+            (
+                "m1",
+                db.library_items("lib", false, false, "name", None).unwrap(),
+            ),
             ("m1", db.search("m1", 5).unwrap()),
             ("m1", db.items_by_person("Miyazaki").unwrap()),
             ("m1", db.items_by_studio("Ghibli").unwrap()),
@@ -2581,6 +2651,132 @@ mod tests {
         assert_eq!(db.find_item_by_tmdb("movie", 603), None);
         assert_eq!(db.verify_local_item_id("movie", "movie"), None);
         assert!(!tmdb_rows(&db).iter().any(|(id, _, _)| id == "movie"));
+    }
+
+    fn request_row(
+        id: i64,
+        media_type: &str,
+        tmdb_id: i64,
+        created_at: Option<&str>,
+    ) -> SeerrRequestItem {
+        SeerrRequestItem {
+            id,
+            media_type: media_type.into(),
+            tmdb_id,
+            title: format!("{media_type} #{tmdb_id}"),
+            year: None,
+            poster_path: None,
+            request_status: 1,
+            media_status: None,
+            requested_by: None,
+            requested_by_id: Some(7),
+            created_at: created_at.map(Into::into),
+            seasons: Vec::new(),
+            jellyfin_media_id: None,
+            download_progress: None,
+            download_eta: None,
+            can_remove: true,
+        }
+    }
+
+    #[test]
+    fn favorites_update_both_columns_and_filter_shelves() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut first = item("m1", "Movie");
+        first.library_id = Some("lib".into());
+        first.date_created = Some("2024-01-01".into());
+        let mut second = item("m2", "Movie");
+        second.library_id = Some("lib".into());
+        second.date_created = Some("2024-02-01".into());
+        let mut ep = item("e1", "Episode");
+        ep.library_id = Some("lib".into());
+        ep.date_created = Some("2024-03-01".into());
+        db.upsert_items_batch(&[first, second, ep]).unwrap();
+
+        assert!(db.set_favorite("m1", true).unwrap());
+        assert!(db.set_favorite("m1", true).unwrap());
+        // Brief column and full payload stay in agreement.
+        let stored = db.get_item("m1").unwrap().unwrap();
+        assert!(stored.is_favorite);
+        assert!(stored_payload(&db, "m1").contains("\"is_favorite\":true"));
+        assert_eq!(db.favorite_items(10).unwrap().len(), 1);
+        assert_eq!(ids(&db.favorite_items(10).unwrap()), ["m1"]);
+        assert_eq!(
+            ids(&db.library_items("lib", false, true, "name", None).unwrap()),
+            ["m1"]
+        );
+
+        db.set_favorite("m2", true).unwrap();
+        assert_eq!(
+            ids(&db
+                .library_items("lib", false, true, "recent", None)
+                .unwrap()),
+            ["m2", "m1"]
+        );
+        assert_eq!(
+            ids(&db.library_items("lib", true, true, "name", None).unwrap()),
+            ["m1", "m2"]
+        );
+        assert_eq!(ids(&db.favorite_items(10).unwrap()), ["m2", "m1"]);
+        assert_eq!(db.home_payload(false).unwrap().favorites.len(), 2);
+
+        db.set_favorite("m2", false).unwrap();
+        assert_eq!(ids(&db.favorite_items(10).unwrap()), ["m1"]);
+        assert!(!db.load_in_order(&["m2"]).unwrap()[0].is_favorite);
+        assert!(!db.set_favorite("missing", true).unwrap());
+    }
+
+    #[test]
+    fn request_shelf_matches_unwatched_local_items_newest_first_deduped() {
+        let mut db = Db::open_in_memory().unwrap();
+        let with_tmdb = |id: &str, item_type: &str, tmdb: &str| {
+            let mut m = item(id, item_type);
+            m.provider_ids = [("Tmdb".into(), tmdb.into())].into();
+            m
+        };
+        let mut watched = with_tmdb("watched", "Movie", "20");
+        watched.played = true;
+        let mut fav = with_tmdb("fav", "Movie", "60");
+        fav.is_favorite = true;
+        db.upsert_items_batch(&[
+            with_tmdb("a", "Movie", "10"),
+            watched,
+            with_tmdb("c", "Movie", "30"),
+            with_tmdb("d", "Series", "40"),
+            fav,
+            item("ep", "Episode"),
+        ])
+        .unwrap();
+
+        let rows = vec![
+            request_row(1, "movie", 10, Some("2024-01-01T00:00:00Z")),
+            request_row(2, "movie", 20, Some("2024-01-06T00:00:00Z")),
+            request_row(3, "movie", 30, Some("2024-01-02T00:00:00Z")),
+            request_row(4, "movie", 30, Some("2024-01-05T00:00:00Z")),
+            request_row(5, "tv", 40, Some("2024-01-04T00:00:00Z")),
+            request_row(6, "movie", 999, Some("2024-01-07T00:00:00Z")),
+            request_row(7, "movie", 60, None),
+        ];
+        assert_eq!(
+            ids(&db.request_shelf(&rows).unwrap()),
+            ["c", "d", "a", "fav"]
+        );
+
+        let many: Vec<MediaItem> = (0..15)
+            .map(|n| with_tmdb(&format!("m{n:02}"), "Movie", &format!("{}", 100 + n)))
+            .collect();
+        db.upsert_items_batch(&many).unwrap();
+        let requests: Vec<SeerrRequestItem> = (0..15)
+            .map(|n| {
+                request_row(
+                    100 + n,
+                    "movie",
+                    100 + n,
+                    Some(&format!("2024-04-{:02}T00:00:00Z", n + 1)),
+                )
+            })
+            .collect();
+        assert_eq!(db.request_shelf(&requests).unwrap().len(), 12);
     }
 
     /// `cargo test --release -p runefind --lib db::tests::bench -- --ignored --nocapture`

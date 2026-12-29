@@ -52,8 +52,16 @@ pub(super) fn compact(item: &mut Value) {
     }
 }
 
-pub(super) fn shelf(items: &mut Value, unwatched: bool, sort: Option<&str>) -> Result<()> {
+pub(super) fn shelf(
+    items: &mut Value,
+    unwatched: bool,
+    favorites: bool,
+    sort: Option<&str>,
+) -> Result<()> {
     let rows = items.as_array_mut().context("missing home shelf")?;
+    if favorites {
+        rows.retain(|v| v["is_favorite"] == true);
+    }
     if unwatched {
         rows.retain(|v| v["played"] == false);
     }
@@ -79,6 +87,29 @@ pub(super) fn shelf(items: &mut Value, unwatched: bool, sort: Option<&str>) -> R
     Ok(())
 }
 
+pub(super) fn segments(rows: &[Value]) {
+    if rows.is_empty() {
+        println!("  no segments");
+        return;
+    }
+    println!(
+        "  {:12}  {:>8} -> {:<8}  {:>8}  source",
+        "kind", "start", "end", "duration"
+    );
+    for seg in rows {
+        let start = seg["start_secs"].as_f64().unwrap_or_default();
+        let end = seg["end_secs"].as_f64().unwrap_or_default();
+        println!(
+            "  {:12}  {:>8} -> {:<8}  {:>8}  {}",
+            seg["kind"].as_str().unwrap_or(""),
+            format_duration(start),
+            format_duration(end),
+            format_duration((end - start).max(0.0)),
+            seg["source"].as_str().unwrap_or("")
+        );
+    }
+}
+
 pub(super) fn decision(v: &Value) {
     let index = |key: &str, fallback: &str| {
         v[key]
@@ -100,11 +131,12 @@ mod tests {
     #[test]
     fn shelf_filter_and_sort_precede_paging_and_projection() {
         let mut items = json!([
-            {"id":"a","played":true,"production_year":2027},
-            {"id":"c","played":false,"production_year":2025,"path":"sensitive"},
-            {"id":"b","played":false,"production_year":2025}
+            {"id":"a","played":true,"is_favorite":true,"production_year":2027},
+            {"id":"d","played":false,"is_favorite":false,"production_year":2026},
+            {"id":"c","played":false,"is_favorite":true,"production_year":2025,"path":"sensitive"},
+            {"id":"b","played":false,"is_favorite":true,"production_year":2025}
         ]);
-        shelf(&mut items, true, Some("year")).unwrap();
+        shelf(&mut items, true, true, Some("year")).unwrap();
         Page {
             limit: Some(1),
             offset: 1,

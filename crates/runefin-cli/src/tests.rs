@@ -44,9 +44,13 @@ const LEAVES: &[(&str, &[&str])] = &[
     ("status", &[]),
     ("sync", &[]),
     ("home", &[]),
-    ("list", &["movies", "--unwatched", "--sort", "title"]),
+    (
+        "list",
+        &["movies", "--unwatched", "--favorites", "--sort", "title"],
+    ),
     ("search", &["blade", "runner", "--seerr", "--limit", "5"]),
     ("show", &["abc"]),
+    ("segments", &["abc"]),
     ("person", &["Denis", "Villeneuve"]),
     ("studio", &["Ghibli"]),
     (
@@ -135,6 +139,8 @@ const LEAVES: &[(&str, &[&str])] = &[
     ("favorite", &["abc", "--remove"]),
     ("stats", &[]),
     ("screenshot", &["--with-subs", "--zipline"]),
+    ("shader", &["anime4k-a"]),
+    ("tone-map", &["bt.2446a"]),
     ("bazarr search", &["abc"]),
     ("mal", &["--dry-run"]),
     ("admin overview", &[]),
@@ -228,6 +234,9 @@ fn verbs_reject_missing_arguments() {
         &["seek"],
         &["played"],
         &["favorite"],
+        &["segments"],
+        &["shader"],
+        &["tone-map"],
         &["open"],
         &["tracks"],
         &["bazarr"],
@@ -249,6 +258,34 @@ fn verbs_reject_missing_arguments() {
         &["seerr", "requests", "--take"],
     ] {
         rejects(args);
+    }
+}
+
+#[test]
+fn segments_takes_one_id_and_list_accepts_favorites() {
+    accepts(&["segments", "abc"]);
+    accepts(&["segments", "abc", "--json"]);
+    rejects(&["segments", "abc", "extra"]);
+    accepts(&["list", "movies", "--favorites"]);
+    accepts(&["list", "movies", "--favorites", "--json"]);
+    rejects(&["list", "movies", "--favorites=maybe"]);
+}
+
+#[test]
+fn shader_and_tone_map_validate_their_choices() {
+    for preset in ["reference", "anime4k-a", "anime4k-b", "anime4k-c"] {
+        accepts(&["shader", preset]);
+        accepts(&["shader", preset, "--json"]);
+    }
+    for curve in ["auto", "bt.2446a", "spline", "reinhard", "clip"] {
+        accepts(&["tone-map", curve]);
+        accepts(&["tone-map", curve, "--json"]);
+    }
+    for bad in ["bogus", "anime4k_a", "anime4k-d", ""] {
+        rejects(&["shader", bad]);
+    }
+    for bad in ["bogus", "bt2446a", "bt.2446-a", ""] {
+        rejects(&["tone-map", bad]);
     }
 }
 

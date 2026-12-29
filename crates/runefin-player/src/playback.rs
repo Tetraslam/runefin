@@ -83,6 +83,8 @@ impl Playback {
                 volume: s.volume,
                 muted: s.muted,
                 speed: s.speed,
+                shader_preset: s.shader_preset,
+                hdr_tone_mapping: s.hdr_tone_mapping,
                 ..Default::default()
             };
         }
@@ -120,6 +122,8 @@ impl Playback {
                 audio_device: std::mem::take(&mut s.audio_device),
                 volume: s.volume,
                 muted: s.muted,
+                shader_preset: s.shader_preset,
+                hdr_tone_mapping: s.hdr_tone_mapping,
                 ..Default::default()
             };
         }

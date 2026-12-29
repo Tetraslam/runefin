@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
-use runefin_core::config::Config;
+use runefin_core::config::{Config, ShaderPreset, ToneMapping};
 use runefin_core::models::{format_duration, format_runtime_short};
 
 mod api;
@@ -56,10 +56,18 @@ enum Commands {
         target: String,
         #[arg(long)]
         unwatched: bool,
+        /// Only show items marked as favorites
+        #[arg(long)]
+        favorites: bool,
         #[arg(long,value_parser=["title","recent","date","year","runtime"])]
         sort: Option<String>,
         #[command(flatten)]
         page: Page,
+    },
+    /// List detected intro, outro, recap, preview, and sponsor segments for an item
+    Segments {
+        #[arg(value_parser=nonblank)]
+        id: String,
     },
     /// Instant local FTS5 search (and optional live Seerr search)
     Search {
@@ -98,6 +106,16 @@ enum Commands {
         name: Vec<String>,
         #[command(flatten)]
         page: Page,
+    },
+    /// Switch the active playback video shader preset
+    Shader {
+        #[arg(value_parser=["reference","anime4k-a","anime4k-b","anime4k-c"])]
+        preset: String,
+    },
+    /// Switch the HDR tone-mapping curve
+    ToneMap {
+        #[arg(value_parser=["auto","bt.2446a","spline","reinhard","clip"])]
+        mode: String,
     },
     /// Filter movies/shows for a room watch-night (unwatched by you + named friends)
     RoomFilter {
@@ -688,6 +706,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::List {
             target,
             unwatched,
+            favorites,
             sort,
             page,
         } => {
@@ -700,7 +719,7 @@ async fn run(cli: Cli) -> Result<()> {
                     _ => "recently_added",
                 };
                 let mut arr = home[key].clone();
-                format::shelf(&mut arr, unwatched, sort.as_deref())?;
+                format::shelf(&mut arr, unwatched, favorites, sort.as_deref())?;
                 page.apply(&mut arr)?;
                 emit(j, &arr, print_items_table);
             } else {
@@ -721,16 +740,26 @@ async fn run(cli: Cli) -> Result<()> {
                     .and_then(|l| l["id"].as_str())
                     .map(ToString::to_string)
                     .with_context(|| format!("library '{target}' not found"))?;
-                let path = format!(
+                let mut path = format!(
                     "/libraries/{}/items?unwatched={}&sort={}",
                     urlencoding::encode(&lib_id),
                     unwatched,
                     sort.as_deref().unwrap_or("title")
                 );
+                if favorites {
+                    path.push_str("&favorites=true");
+                }
                 let mut items = api.get(&path).await?;
                 page.apply(&mut items)?;
                 emit(j, &items, print_items_table);
             }
+        }
+        Commands::Segments { id } => {
+            let res = api
+                .get(&format!("/items/{}/segments", urlencoding::encode(&id)))
+                .await?;
+            let rows = res.as_array().context("invalid segment list")?;
+            emit(j, &res, |_| format::segments(rows));
         }
         Commands::Search {
             query,
@@ -855,6 +884,23 @@ async fn run(cli: Cli) -> Result<()> {
                 .await?;
             page.apply(&mut res["items"])?;
             emit(j, &res, |v| print_items_table(&v["items"]));
+        }
+        Commands::Shader { preset } => {
+            let preset = match preset.as_str() {
+                "reference" => ShaderPreset::Reference,
+                "anime4k-a" => ShaderPreset::Anime4kA,
+                "anime4k-b" => ShaderPreset::Anime4kB,
+                "anime4k-c" => ShaderPreset::Anime4kC,
+                _ => anyhow::bail!("invalid shader preset"),
+            };
+            dispatch_simple(&api, j, json!({ "cmd": "shader", "preset": preset })).await?;
+        }
+        Commands::ToneMap { mode } => {
+            let mode = ToneMapping::ALL
+                .into_iter()
+                .find(|curve| curve.mpv_value() == mode)
+                .context("invalid tone-mapping mode")?;
+            dispatch_simple(&api, j, json!({ "cmd": "tone_map", "mode": mode })).await?;
         }
         Commands::RoomFilter {
             unwatched_by,

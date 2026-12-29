@@ -19,6 +19,8 @@ use crate::AppState;
 
 type Result<T> = std::result::Result<T, SeerrError>;
 type Slot<T> = Arc<OnceCell<(Instant, T)>>;
+const SESSION_TTL: u64 = 900;
+const REQUEST_TTL: u64 = 30;
 
 struct Reads<K, V, const LIMIT: usize, const SECONDS: u64>(Mutex<HashMap<K, Slot<V>>>);
 
@@ -81,11 +83,60 @@ impl<K: Eq + Hash + Clone, V: Clone, const N: usize, const S: u64> Reads<K, V, N
 #[derive(Default)]
 pub(crate) struct Cache {
     generation: Arc<AtomicUsize>,
-    auth: Reads<(), Arc<Session>, 1, 900>,
+    auth: Reads<(), Arc<Session>, 1, SESSION_TTL>,
+    warming: AtomicBool,
     pub mutations: Mutex<HashSet<String>>,
 }
 
 impl Cache {
+    /// Home never waits for authentication or a request page. Serve the last
+    /// completed page while revalidating it against the current account.
+    pub fn home_requests(&self, state: &Arc<AppState>) -> Vec<SeerrRequestItem> {
+        let (rows, fresh) = self.cached_requests().unwrap_or_default();
+        if !fresh && !self.warming.swap(true, Ordering::AcqRel) {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let result = crate::seerr_api::refresh_requests(&state, false).await;
+                state.seerr.warming.store(false, Ordering::Release);
+                if result.is_ok()
+                    && state
+                        .seerr
+                        .cached_requests()
+                        .is_some_and(|(rows, fresh)| fresh && !rows.is_empty())
+                {
+                    state.emit("home.updated", serde_json::json!({}));
+                }
+            });
+        }
+        rows
+    }
+
+    fn cached_requests(&self) -> Option<(Vec<SeerrRequestItem>, bool)> {
+        let auth = self.auth.0.lock().unwrap();
+        let (started, session) = auth.get(&())?.get()?;
+        if !session.is_current()
+            || session.rejected.load(Ordering::Acquire)
+            || started.elapsed() >= Duration::from_secs(SESSION_TTL)
+        {
+            return None;
+        }
+        let Some(user) = *session.linked.get()? else {
+            return Some((Vec::new(), true));
+        };
+        let pages = session.requests.0.lock().unwrap();
+        let (when, rows) = pages
+            .iter()
+            .filter(|((filter, _), _)| filter == "all")
+            .filter_map(|(_, slot)| slot.get())
+            .max_by_key(|(when, _)| *when)?;
+        let mine = rows
+            .iter()
+            .filter(|r| r.requested_by_id == Some(user))
+            .cloned()
+            .collect();
+        Some((mine, when.elapsed() < Duration::from_secs(REQUEST_TTL)))
+    }
+
     pub fn generation(&self) -> usize {
         self.generation.load(Ordering::Acquire)
     }
@@ -127,6 +178,7 @@ impl Cache {
                 Ok(Arc::new(Session {
                     client,
                     user_id: user,
+                    linked: OnceCell::new(),
                     generation,
                     current: self.generation.clone(),
                     rejected: AtomicBool::default(),
@@ -148,12 +200,13 @@ impl Cache {
 pub(crate) struct Session {
     pub client: SeerrClient,
     pub user_id: String,
+    linked: OnceCell<Option<i64>>,
     generation: usize,
     current: Arc<AtomicUsize>,
     rejected: AtomicBool,
     discover: Reads<(), SeerrDiscoverPayload, 1, 300>,
     profiles: Reads<String, Vec<SeerrProfileOption>, 2, 600>,
-    requests: Reads<(String, u32), Vec<SeerrRequestItem>, 16, 30>,
+    requests: Reads<(String, u32), Vec<SeerrRequestItem>, 16, REQUEST_TTL>,
     search: Reads<(String, u32), Vec<SeerrSearchResult>, 128, 60>,
     detail: Reads<(String, i64), SeerrDetail, 128, 60>,
 }
@@ -221,12 +274,34 @@ impl Session {
         )
     }
 
-    pub async fn requests(&self, filter: &str, take: u32) -> Result<Vec<SeerrRequestItem>> {
+    pub async fn linked_user(&self) -> Option<i64> {
+        self.linked
+            .get_or_try_init(|| self.client.resolve_user_id_by_jellyfin_id(&self.user_id))
+            .await
+            .ok()
+            .copied()
+            .flatten()
+    }
+
+    pub async fn requests(
+        &self,
+        filter: &str,
+        take: u32,
+        refresh: bool,
+    ) -> Result<Vec<SeerrRequestItem>> {
+        if refresh {
+            // A progress update also changes filtered and shorter pages.
+            self.requests
+                .0
+                .lock()
+                .unwrap()
+                .retain(|_, slot| slot.get().is_none());
+        }
         self.checked(
             self.requests
                 .get(
                     (filter.into(), take),
-                    false,
+                    refresh,
                     self.client.list_requests(filter, take),
                 )
                 .await,
@@ -237,6 +312,56 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cold_home_does_not_wait_for_seerr_and_reset_discards_the_shelf() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        const USER: &str = "11112222333344445555666677778888";
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let blocked = gate.clone();
+        let app = Router::new()
+            .route("/api/v1/user", get(|| async {
+                Json(json!({"results":[{"id":7,"jellyfinUserId":USER}]}))
+            }))
+            .route("/api/v1/request", get(move || {
+                let blocked = blocked.clone();
+                async move {
+                    blocked.notified().await;
+                    let row = |id| json!({"id":id,"status":2,"type":"movie","requestedBy":{"id":id},
+                        "media":{"tmdbId":id,"status":5,"title":"Test","releaseDate":"2020-01-01","posterPath":"/test.jpg"}});
+                    Json(json!({"results":[row(6),row(7)]}))
+                }
+            }));
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", tcp.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(tcp, app).await.unwrap() });
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut cfg = runefin_core::Config::default();
+        cfg.ecosystem.seerr_url = Some(url.clone());
+        cfg.ecosystem.seerr_api_key = Some("fixture".into());
+        let state = AppState::isolated(cfg, crate::db::Db::open_in_memory().unwrap(), dir.clone());
+        *state.jellyfin.write().await =
+            Some(runefin_core::JellyfinClient::new(url, "fixture").unwrap());
+        *state.user_id.write().await = Some(USER.into());
+        let mut events = state.events.subscribe();
+        assert!(state.seerr.home_requests(&state).is_empty());
+        assert!(state.seerr.home_requests(&state).is_empty());
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while events.recv().await.unwrap().kind != "home.updated" {}
+        })
+        .await
+        .unwrap();
+        let mine = state.seerr.home_requests(&state);
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].requested_by_id, Some(7));
+        let _config = state.config.write().await;
+        state.reset_identity().await;
+        assert!(state.seerr.cached_requests().is_none());
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn ttl_refresh_and_invalidation_fence() {

@@ -112,7 +112,37 @@ async fn run_sync(state: &Arc<AppState>) -> Result<usize> {
         });
     }
 
+    // Requests that were waiting on a local match just arrived.
+    crate::seerr_api::emit_arrivals(state);
+
     Ok(total_items)
+}
+
+/// How often active Seerr requests are checked for download progress.
+const SEERR_WATCH_INTERVAL: Duration = Duration::from_secs(25);
+
+/// Polls Seerr for active requests and emits `seerr.updated` when download
+/// progress, ETA or media status changes. No network work happens while the
+/// linked account has no active request.
+pub async fn watch_seerr(state: Arc<AppState>) {
+    let mut ticker = tokio::time::interval(SEERR_WATCH_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        let active = {
+            let tracker = state
+                .active_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tracker.has_active()
+        };
+        if !active {
+            continue;
+        }
+        if let Err(error) = crate::seerr_api::refresh_requests(&state, true).await {
+            tracing::debug!(error = %error.message(), "Seerr active request refresh failed");
+        }
+    }
 }
 
 async fn flush_pending(state: &AppState, jf: &JellyfinClient, user_id: &str) -> Result<()> {

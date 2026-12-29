@@ -23,7 +23,9 @@ use tower::ServiceExt;
 use runefin_core::JellyfinClient;
 use runefin_core::config::Config;
 use runefin_core::decider::stream_signature;
-use runefin_core::models::{LibraryView, MediaItem, MediaStream, PersonCredit, TrackDecision};
+use runefin_core::models::{
+    Chapter, LibraryView, MediaItem, MediaStream, PersonCredit, TrackDecision,
+};
 use runefind::sync::{self, ArtworkMissing};
 use runefind::{AppState, api, db};
 
@@ -2825,4 +2827,422 @@ async fn seerr_image_route_rejects_encoded_traversal_before_network() {
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["code"], "invalid_image", "{path}");
     }
+}
+
+// ---- Batch 2: merged segments, previews, favorites and Seerr arrivals ----
+
+#[tokio::test]
+async fn item_detail_and_segments_merge_server_and_inferred_chapters() {
+    const WITH_SERVER: &str = "22222222222222222222222222222222";
+    const NO_SERVER: &str = "33333333333333333333333333333333";
+    let upstream = Upstream::start(Router::new().route(
+        "/MediaSegments/{id}",
+        get(|Path(id): Path<String>| async move {
+            if id != WITH_SERVER {
+                return axum::Json(json!({ "Items": [] }));
+            }
+            axum::Json(json!({
+                "Items": [
+                    {
+                        "Id": "srv-intro",
+                        "Type": "Intro",
+                        "StartTicks": 600_000_000_i64,
+                        "EndTicks": 1_500_000_000_i64,
+                    },
+                    {
+                        "Id": "srv-recap",
+                        "Type": "Recap",
+                        "StartTicks": 2_000_000_000_i64,
+                        "EndTicks": 2_300_000_000_i64,
+                    },
+                ]
+            }))
+        }),
+    ))
+    .await;
+    let state = make_test_state();
+    upstream.attach(&state).await;
+    let episode = |id: &str| MediaItem {
+        id: id.into(),
+        name: "Episode 1".into(),
+        item_type: "Episode".into(),
+        library_id: Some("lib-shows".into()),
+        library_name: Some("Shows".into()),
+        series_id: Some("ser-anime".into()),
+        series_name: Some("Anime".into()),
+        season_number: Some(1),
+        episode_number: Some(1),
+        runtime_secs: 1440.0,
+        genres: vec!["Anime".into()],
+        chapters: vec![
+            Chapter {
+                start_secs: 100.0,
+                name: "OP".into(),
+            },
+            Chapter {
+                start_secs: 190.0,
+                name: "Part A".into(),
+            },
+            Chapter {
+                start_secs: 1300.0,
+                name: "Ending".into(),
+            },
+        ],
+        streams: vec![MediaStream {
+            index: 1,
+            stream_type: "Audio".into(),
+            codec: "aac".into(),
+            language: Some("jpn".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    state
+        .db
+        .lock()
+        .unwrap()
+        .upsert_items_batch(&[episode(WITH_SERVER), episode(NO_SERVER)])
+        .unwrap();
+    let app = api::router(state.clone());
+
+    // Server kinds win; the unmatched inferred outro still fills the gap.
+    let (status, detail) = json_resp(&app, get_req(&format!("/items/{WITH_SERVER}"))).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let segments = detail["item"]["segments"].as_array().unwrap().clone();
+    let summary: Vec<(&str, f64, &str)> = segments
+        .iter()
+        .map(|s| {
+            (
+                s["kind"].as_str().unwrap(),
+                s["start_secs"].as_f64().unwrap(),
+                s["source"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("Intro", 60.0, "jellyfin"),
+            ("Recap", 200.0, "jellyfin"),
+            ("Outro", 1300.0, "chapter"),
+        ]
+    );
+    assert_eq!(segments.iter().filter(|s| s["kind"] == "Intro").count(), 1);
+    let (status, direct) =
+        json_resp(&app, get_req(&format!("/items/{WITH_SERVER}/segments"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(direct, Value::Array(segments));
+
+    // Without server segments the same chapter inference is returned by both routes.
+    let (status, detail) = json_resp(&app, get_req(&format!("/items/{NO_SERVER}"))).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let inferred = detail["item"]["segments"].as_array().unwrap().clone();
+    let summary: Vec<(&str, f64, f64, &str)> = inferred
+        .iter()
+        .map(|s| {
+            (
+                s["kind"].as_str().unwrap(),
+                s["start_secs"].as_f64().unwrap(),
+                s["end_secs"].as_f64().unwrap(),
+                s["source"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("Intro", 100.0, 190.0, "chapter"),
+            ("Outro", 1300.0, 1440.0, "chapter"),
+        ]
+    );
+    let (status, direct) = json_resp(&app, get_req(&format!("/items/{NO_SERVER}/segments"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(direct, Value::Array(inferred));
+    upstream.assert_header_auth_only();
+}
+
+#[tokio::test]
+async fn favorite_post_persists_and_filters_library_and_home() {
+    let favorite_path = format!("/Users/{ME}/FavoriteItems/mov1");
+    let upstream = Upstream::start(Router::new().route(
+        &favorite_path,
+        post(|| async { axum::Json(json!({})) }).delete(|| async { StatusCode::NO_CONTENT }),
+    ))
+    .await;
+    let state = make_test_state();
+    {
+        let mut config = state.config.write().await;
+        config.ecosystem.seerr_url = Some(upstream.url.clone());
+        config.ecosystem.seerr_api_key = Some("fixture".into());
+    }
+    let mut other = stored(&state, "mov1");
+    other.id = "mov2".into();
+    other.name = "Amélie".into();
+    other.provider_ids.clear();
+    state
+        .db
+        .lock()
+        .unwrap()
+        .upsert_items_batch(&[other])
+        .unwrap();
+    upstream.attach(&state).await;
+    let app = api::router(state.clone());
+
+    let (status, _) = json_resp(
+        &app,
+        post_req("/items/mov1/favorite", json!({ "value": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(stored(&state, "mov1").is_favorite);
+
+    let (status, favorites) =
+        json_resp(&app, get_req("/libraries/lib-movies/items?favorites=true")).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<&str> = favorites
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["mov1"]);
+    let (_, all) = json_resp(&app, get_req("/libraries/lib-movies/items")).await;
+    assert_eq!(all.as_array().unwrap().len(), 2);
+
+    let (status, home) = json_resp(&app, get_req("/home")).await;
+    assert_eq!(status, StatusCode::OK);
+    let shelf: Vec<&str> = home["favorites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(shelf, ["mov1"]);
+
+    // Setting false clears it again; the body is strict.
+    let (status, _) = json_resp(
+        &app,
+        post_req("/items/mov1/favorite", json!({ "value": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!stored(&state, "mov1").is_favorite);
+    let writes: Vec<_> = upstream
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("FavoriteItems"))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            format!("POST {favorite_path}"),
+            format!("DELETE {favorite_path}")
+        ]
+    );
+    let (_, favorites) =
+        json_resp(&app, get_req("/libraries/lib-movies/items?favorites=true")).await;
+    assert!(favorites.as_array().unwrap().is_empty());
+    for body in [json!({}), json!({ "value": true, "extra": 1 })] {
+        let (status, _) = json_resp(&app, post_req("/items/mov1/favorite", body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    let (status, _) = json_resp(
+        &app,
+        post_req("/items/missing/favorite", json!({ "value": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn preview_rejects_bad_input_and_unknown_items() {
+    let upstream = Upstream::start(Router::new()).await;
+    let state = make_test_state();
+    add_media_ids(&state);
+    upstream.attach(&state).await;
+    let app = api::router(state.clone());
+
+    let mut bad = vec![
+        "/items//preview?t=1".to_string(),
+        "/items/mov1/preview?t=1".to_string(),
+        "/items/11112222-3333-4444-5555-666677778888/preview?t=1".to_string(),
+        format!("/items/{MOVIE}/preview"),
+        format!("/items/{MOVIE}/preview?t="),
+    ];
+    for t in ["abc", "-1", "-0.0", "NaN", "inf", "-inf", "1e999"] {
+        bad.push(format!("/items/{MOVIE}/preview?t={t}"));
+    }
+    for uri in bad {
+        let (status, body) = json_resp(&app, get_req(&uri)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+    }
+    assert!(
+        upstream.lines().is_empty(),
+        "invalid preview input went upstream"
+    );
+
+    let unknown = "00000000000000000000000000000000";
+    let (status, body) = json_resp(&app, get_req(&format!("/items/{unknown}/preview?t=12"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body["error"].as_str().unwrap().contains("not found"));
+}
+
+#[tokio::test]
+async fn seerr_arrived_fires_once_when_unmatched_active_request_lands_locally() {
+    let linked = seerr_request_row(501, "movie", 604, 2, Some(3), Some(1), "tetraslam", &[]);
+    let other = seerr_request_row(502, "movie", 999, 2, Some(3), Some(2), "bob", &[]);
+    let stub = SeerrStub::start(vec![(
+        "GET /api/v1/request",
+        SeerrReply::json(json!({ "results": [linked, other.clone()] })),
+    )])
+    .await;
+    let state = seerr_state(&stub).await;
+    let app = api::router(state.clone());
+
+    // First observation: the linked request is active and has no local match yet.
+    let (status, rows) = json_resp(&app, get_req("/seerr/requests?filter=all&take=200")).await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+
+    // Available arrives before catalog sync sees the title. The pending arrival survives.
+    let available = seerr_request_row(501, "movie", 604, 5, Some(5), Some(1), "tetraslam", &[]);
+    stub.set(
+        "GET /api/v1/request",
+        SeerrReply::json(json!({ "results": [available, other] })),
+    );
+    let (status, _) = json_resp(&app, get_req("/seerr/requests?filter=available&take=200")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let local = |id: &str, name: &str, tmdb: &str, year: i32| MediaItem {
+        id: id.into(),
+        name: name.into(),
+        item_type: "Movie".into(),
+        provider_ids: [("Tmdb".to_string(), tmdb.to_string())].into(),
+        production_year: Some(year),
+        ..Default::default()
+    };
+    state
+        .db
+        .lock()
+        .unwrap()
+        .upsert_items_batch(&[
+            local("local-604", "The Matrix", "604", 1999),
+            local("local-999", "Other Account", "999", 2001),
+        ])
+        .unwrap();
+    let upstream = Upstream::start(Router::new().route(
+        "/Users/{id}/Views",
+        get(|| async { axum::Json(json!({ "Items": [] })) }),
+    ))
+    .await;
+    *state.jellyfin.write().await = Some(JellyfinClient::new(&upstream.url, TOKEN).unwrap());
+    let mut events = state.events.subscribe();
+    assert_eq!(sync::sync_all(state.clone()).await.unwrap(), 0);
+
+    let mut arrived = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if event.kind == "seerr.arrived" {
+            arrived.push(event.payload);
+        }
+    }
+    assert_eq!(
+        arrived,
+        [json!({
+            "item_id": "local-604",
+            "title": "The Matrix",
+            "media_type": "movie",
+            "year": 1999,
+        })]
+    );
+
+    // A second sync never repeats the arrival.
+    assert_eq!(sync::sync_all(state.clone()).await.unwrap(), 0);
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(event.kind, "seerr.arrived");
+    }
+    upstream.assert_header_auth_only();
+}
+
+#[tokio::test]
+async fn home_from_requests_lists_linked_user_unwatched_local_items() {
+    let linked = seerr_request_row(601, "movie", 604, 2, Some(3), Some(1), "tetraslam", &[]);
+    let watched = seerr_request_row(603, "movie", 606, 2, Some(3), Some(1), "tetraslam", &[]);
+    let other = seerr_request_row(602, "movie", 605, 2, Some(3), Some(2), "bob", &[]);
+    let stub = SeerrStub::start(vec![(
+        "GET /api/v1/request",
+        SeerrReply::json(json!({ "results": [linked, watched, other] })),
+    )])
+    .await;
+    let state = seerr_state(&stub).await;
+    let item = |id: &str, tmdb: &str, played: bool| {
+        let mut item = MediaItem {
+            id: id.into(),
+            name: format!("Local {tmdb}"),
+            item_type: "Movie".into(),
+            provider_ids: [("Tmdb".to_string(), tmdb.to_string())].into(),
+            ..Default::default()
+        };
+        item.played = played;
+        item
+    };
+    state
+        .db
+        .lock()
+        .unwrap()
+        .upsert_items_batch(&[
+            item("local-604", "604", false),
+            item("local-605", "605", false),
+            item("local-606", "606", true),
+        ])
+        .unwrap();
+    let app = api::router(state.clone());
+    let mut events = state.events.subscribe();
+
+    let (status, _) = json_resp(&app, get_req("/home")).await;
+    assert_eq!(status, StatusCode::OK);
+    // Cold home warms the linked request list in the background.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.kind == "home.updated" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("home request warm");
+
+    let (status, home) = json_resp(&app, get_req("/home")).await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    let ids: Vec<&str> = home["from_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["local-604"]);
+
+    // A warm cache serves Home without another upstream request list read.
+    let requests = stub.count("GET /api/v1/request");
+    let (status, _) = json_resp(&app, get_req("/home")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stub.count("GET /api/v1/request"), requests);
+}
+
+#[tokio::test]
+async fn watch_seerr_does_no_network_while_no_request_is_active() {
+    let stub = SeerrStub::start(vec![(
+        "GET /api/v1/request",
+        SeerrReply::json(json!({ "results": [] })),
+    )])
+    .await;
+    let state = seerr_state(&stub).await;
+    let before = stub.total();
+    let watcher = tokio::spawn(sync::watch_seerr(state.clone()));
+    // The first interval tick is immediate, so an idle watcher exercises the
+    // same guard as each subsequent 25-second tick.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(stub.total(), before, "inactive watcher called Seerr");
+    watcher.abort();
+    let _ = watcher.await;
 }
