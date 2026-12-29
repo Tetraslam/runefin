@@ -98,7 +98,7 @@ impl Default for PlaybackConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct EcosystemConfig {
     #[serde(default)]
     pub seerr_url: Option<String>,
@@ -112,6 +112,15 @@ pub struct EcosystemConfig {
     pub mal_sync_dir: Option<PathBuf>,
     #[serde(default)]
     pub zipline_cmd: Option<String>,
+}
+
+impl std::fmt::Debug for EcosystemConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EcosystemConfig")
+            .field("seerr_configured", &self.seerr_api_key.is_some())
+            .field("bazarr_configured", &self.bazarr_api_key.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for EcosystemConfig {
@@ -222,11 +231,30 @@ impl Config {
 
     pub fn save(&self) -> Result<()> {
         let dir = config_dir();
-        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        self.save_in(&dir)
+    }
+
+    fn save_in(&self, dir: &Path) -> Result<()> {
+        // A legacy key remains readable until its owner migrates it. Never silently drop
+        // it from disk, or copy it into a fresh plaintext file on a settings change.
+        let path = dir.join("config.json");
+        let has_key = |key: Option<&str>| key.is_some_and(|k| !k.trim().is_empty());
+        let stored_key = if path.try_exists()? {
+            let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)
+                .map_err(|_| anyhow::anyhow!("Could not check existing config for a Seerr key"))?;
+            has_key(stored["ecosystem"]["seerr_api_key"].as_str())
+        } else {
+            false
+        };
+        anyhow::ensure!(
+            !stored_key && !has_key(self.ecosystem.seerr_api_key.as_deref()),
+            "Move the Seerr key to SEERR_API_KEY or opa and remove it from config.json before saving"
+        );
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let raw = serde_json::to_string_pretty(self)?;
         let tmp = dir.join("config.json.tmp");
         std::fs::write(&tmp, raw)?;
-        std::fs::rename(&tmp, Self::path())?;
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
@@ -477,6 +505,28 @@ fn unquoted_end(b: &[u8], start: usize, encoded: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seerr_secrets_are_neither_copied_nor_silently_lost() {
+        let dir = std::env::temp_dir().join(format!("runefin-test-{}", uuid::Uuid::new_v4()));
+        let mut cfg = Config::default();
+        cfg.save_in(&dir).unwrap();
+        let path = dir.join("config.json");
+        cfg.ecosystem.seerr_api_key = Some("sentinel".into());
+        assert!(!format!("{cfg:?}").contains("sentinel"));
+        assert!(cfg.save_in(&dir).is_err());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("sentinel"));
+        let legacy = serde_json::to_vec(&cfg).unwrap();
+        std::fs::write(&path, &legacy).unwrap();
+        assert!(Config::default().save_in(&dir).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        std::fs::remove_dir_all(dir).unwrap();
+        check(
+            r#"{"JellyseerrApiKey":"sentinel"}"#,
+            r#"{"JellyseerrApiKey":"REDACTED"}"#,
+        );
+        check("X-Api-Key: sentinel", "X-Api-Key: REDACTED");
+    }
 
     #[track_caller]
     fn check(input: &str, expected: &str) {

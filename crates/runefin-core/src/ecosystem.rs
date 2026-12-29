@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::config::{EcosystemConfig, sanitize_url_secrets};
 use crate::models::{ClipExportResult, MediaItem, MediaSegment, MediaStream, SeerrSearchResult};
@@ -98,116 +98,24 @@ pub async fn fetch_sponsorblock_segments(video_id: &str) -> Vec<MediaSegment> {
         .collect()
 }
 
-/// Searches Seerr (`seerr.tetraslam.world`) for missing movies/shows.
+/// Deprecated explicit-key adapter kept for callers that have not migrated to
+/// [`crate::seerr::SeerrClient`] yet. It resolves only explicit Seerr credentials
+/// (config, `SEERR_API_KEY`, or `opa`) and never reads plugin configuration.
+#[deprecated(note = "use crate::seerr::SeerrClient::search")]
 pub async fn seerr_search(cfg: &EcosystemConfig, query: &str) -> Result<Vec<SeerrSearchResult>> {
-    let base = cfg
-        .seerr_url
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("seerr_url not configured"))?
-        .trim_end_matches('/');
-    let key = resolve_optional_key(
-        cfg.seerr_api_key.as_deref(),
-        "SEERR_API_KEY",
-        "op://Agents/SEERR_API_KEY/credential",
-    )
-    .ok_or_else(|| anyhow::anyhow!("no Seerr API key configured (SEERR_API_KEY or opa)"))?;
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
-    let url = format!("{base}/api/v1/search?query={}", urlencoding::encode(query));
-    let resp = client
-        .get(&url)
-        .header("X-Api-Key", key)
-        .send()
-        .await?
-        .error_for_status()?;
-    let val: Value = resp.json().await?;
-    let results = val
-        .get("results")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    Ok(results
-        .iter()
-        .filter_map(|r| {
-            let media_type = r.get("mediaType")?.as_str()?.to_string();
-            if media_type != "movie" && media_type != "tv" {
-                return None;
-            }
-            let id = r.get("id")?.as_i64()?;
-            let title = r
-                .get("title")
-                .or_else(|| r.get("name"))
-                .and_then(Value::as_str)?
-                .to_string();
-            let date = r
-                .get("releaseDate")
-                .or_else(|| r.get("firstAirDate"))
-                .and_then(Value::as_str)
-                .map(|d| d.chars().take(4).collect::<String>());
-            let status = r
-                .get("mediaInfo")
-                .and_then(|m| m.get("status"))
-                .and_then(Value::as_i64)
-                .map(|code| match code {
-                    2 => "Pending",
-                    3 => "Processing",
-                    4 => "Partially Available",
-                    5 => "Available",
-                    _ => "Unknown",
-                })
-                .map(ToString::to_string);
-            Some(SeerrSearchResult {
-                id,
-                media_type,
-                title,
-                year: date,
-                overview: r
-                    .get("overview")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-                poster_path: r
-                    .get("posterPath")
-                    .and_then(Value::as_str)
-                    .map(|p| format!("https://image.tmdb.org/t/p/w342{p}")),
-                status,
-            })
-        })
-        .collect())
+    let client = crate::seerr::SeerrClient::legacy(cfg).await?;
+    Ok(client.search(query, 1).await?)
 }
 
-pub async fn seerr_request(cfg: &EcosystemConfig, media_type: &str, tmdb_id: i64) -> Result<Value> {
-    let base = cfg
-        .seerr_url
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("seerr_url not configured"))?
-        .trim_end_matches('/');
-    let key = resolve_optional_key(
-        cfg.seerr_api_key.as_deref(),
-        "SEERR_API_KEY",
-        "op://Agents/SEERR_API_KEY/credential",
-    )
-    .ok_or_else(|| anyhow::anyhow!("no Seerr API key configured"))?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()?;
-    let mut payload = json!({
-        "mediaType": media_type,
-        "mediaId": tmdb_id,
-    });
-    if media_type == "tv" {
-        payload["seasons"] = json!("all");
-    }
-    let resp = client
-        .post(format!("{base}/api/v1/request"))
-        .header("X-Api-Key", key)
-        .json(&payload)
-        .send()
-        .await?
-        .error_for_status()?;
-    Ok(resp.json().await?)
+/// Deprecated identity-free request adapter. It has no Jellyfin account binding, so it
+/// always fails closed with `Unlinked` and never submits an owner request.
+#[deprecated(note = "use crate::seerr::SeerrClient::create_request with a bound account")]
+pub async fn seerr_request(
+    _cfg: &EcosystemConfig,
+    _media_type: &str,
+    _tmdb_id: i64,
+) -> Result<Value> {
+    Err(crate::seerr::SeerrError::Unlinked.into())
 }
 
 /// Runs `mal-sync` in Shresht's `~/Programming/mal-sync` repo.

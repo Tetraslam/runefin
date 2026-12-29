@@ -2342,6 +2342,7 @@ mod key_tests {
             overview: None,
             poster_path: None,
             status: status.map(Into::into),
+            ..Default::default()
         };
         rig.app.search_seerr = vec![
             seerr(1, None),

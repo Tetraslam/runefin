@@ -891,6 +891,55 @@ impl JellyfinClient {
             .collect())
     }
 
+    /// Reads the named enabled plugin's configuration and projects only the Seerr fields.
+    /// The raw configuration is never returned.
+    pub(crate) async fn fetch_plugin_config_by_name(&self, name: &str) -> Result<Option<Value>> {
+        let plugins = self.admin_list_plugins().await?;
+        let mut matching = plugins.iter().filter(|plugin| {
+            plugin.name.trim() == name
+                && matches!(
+                    plugin.status.trim().to_ascii_lowercase().as_str(),
+                    "" | "active" | "enabled"
+                )
+        });
+        let Some(plugin) = matching.next() else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            matching.next().is_none(),
+            "multiple enabled plugins named {name}"
+        );
+        let id = plugin.id.trim();
+        anyhow::ensure!(is_plugin_uuid(id), "plugin {name} has an invalid id");
+        let config = self
+            .get_json(&format!("/Plugins/{id}/Configuration"))
+            .await?;
+        let Some(map) = config.as_object() else {
+            return Ok(None);
+        };
+        if map.get("JellyseerrEnabled").and_then(Value::as_bool) != Some(true) {
+            return Ok(None);
+        }
+        let Some(api_key) = map
+            .get("JellyseerrApiKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        else {
+            return Ok(None);
+        };
+        let mappings = map
+            .get("JellyseerrUrlMappings")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        Ok(Some(json!({
+            "JellyseerrEnabled": true,
+            "JellyseerrApiKey": api_key,
+            "JellyseerrUrlMappings": mappings,
+        })))
+    }
+
     pub async fn admin_list_logs(&self) -> Result<Vec<ServerLogFile>> {
         let v = self.get_json("/System/Logs").await?;
         let arr = v.as_array().cloned().unwrap_or_default();
@@ -1019,6 +1068,16 @@ impl JellyfinClient {
         let _ = self.post_json(&path, None).await?;
         Ok(())
     }
+}
+
+/// Accepts compact or hyphenated UUIDs only, so a plugin id is safe to interpolate.
+fn is_plugin_uuid(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (bytes.len() == 32 || bytes.len() == 36)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit() || *byte == b'-')
+        && uuid::Uuid::parse_str(id).is_ok()
 }
 
 fn str_field(v: &Value, key: &str) -> String {

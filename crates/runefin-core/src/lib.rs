@@ -4,6 +4,7 @@ pub mod ecosystem;
 pub mod episodes;
 pub mod jellyfin;
 pub mod models;
+pub mod seerr;
 pub mod sessions;
 pub mod tracks;
 

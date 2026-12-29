@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 
 pub use crate::episodes::{inferred_episode_number, sort_episodes};
 
@@ -542,7 +543,8 @@ pub struct AdminOverview {
 
 // ---- Ecosystem Models ----
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SeerrSearchResult {
     pub id: i64,
     pub media_type: String,
@@ -551,6 +553,164 @@ pub struct SeerrSearchResult {
     pub overview: Option<String>,
     pub poster_path: Option<String>,
     pub status: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub vote_average: Option<f64>,
+    pub jellyfin_media_id: Option<String>,
+    pub media_status_code: Option<i32>,
+    pub request_status_code: Option<i32>,
+    pub is_in_library: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeerrAuthSource {
+    Config,
+    Env,
+    Opa,
+    JellyfinEnhanced,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeerrStatus {
+    pub configured: bool,
+    pub active: bool,
+    pub version: Option<String>,
+    pub source: Option<SeerrAuthSource>,
+    pub seerr_user_id: Option<i64>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeerrDiscoverPayload {
+    pub status: SeerrStatus,
+    pub trending: Vec<SeerrSearchResult>,
+    pub movies: Vec<SeerrSearchResult>,
+    pub tv: Vec<SeerrSearchResult>,
+    pub upcoming_movies: Vec<SeerrSearchResult>,
+    pub upcoming_tv: Vec<SeerrSearchResult>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeerrDetail {
+    pub id: i64,
+    pub media_type: String,
+    pub title: String,
+    pub tagline: Option<String>,
+    pub year: Option<String>,
+    pub overview: Option<String>,
+    pub runtime_mins: Option<i32>,
+    pub vote_average: Option<f64>,
+    pub status_text: Option<String>,
+    pub media_status: Option<i32>,
+    pub jellyfin_media_id: Option<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub genres: Vec<String>,
+    pub cast: Vec<String>,
+    pub directors: Vec<String>,
+    pub seasons: Vec<SeerrSeason>,
+    pub requests: Vec<SeerrRequestSummary>,
+    pub similar: Vec<SeerrSearchResult>,
+    pub download_progress: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeerrSeason {
+    pub season_number: i32,
+    pub name: String,
+    pub episode_count: i32,
+    pub air_date: Option<String>,
+    pub media_status: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeerrRequestSummary {
+    pub id: i64,
+    pub request_status: i32,
+    pub requested_by: Option<String>,
+    pub created_at: Option<String>,
+    pub seasons: Vec<i32>,
+    pub can_remove: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeerrRequestItem {
+    pub id: i64,
+    pub media_type: String,
+    pub tmdb_id: i64,
+    pub title: String,
+    pub year: Option<String>,
+    pub poster_path: Option<String>,
+    pub request_status: i32,
+    pub media_status: Option<i32>,
+    pub requested_by: Option<String>,
+    pub requested_by_id: Option<i64>,
+    pub created_at: Option<String>,
+    pub seasons: Vec<i32>,
+    pub jellyfin_media_id: Option<String>,
+    pub download_progress: Option<f64>,
+    pub can_remove: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeerrProfileOption {
+    pub server_id: i32,
+    pub profile_id: i32,
+    pub name: String,
+    #[serde(skip_serializing)]
+    pub root_folder: Option<String>,
+    pub is_default: bool,
+    pub is_4k: bool,
+}
+
+impl fmt::Debug for SeerrProfileOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SeerrProfileOption")
+            .field("server_id", &self.server_id)
+            .field("profile_id", &self.profile_id)
+            .field("name", &self.name)
+            .field(
+                "root_folder",
+                &self.root_folder.as_ref().map(|_| "<hidden>"),
+            )
+            .field("is_default", &self.is_default)
+            .field("is_4k", &self.is_4k)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeerrCreateRequest {
+    pub media_type: String,
+    pub tmdb_id: i64,
+    pub seasons: Option<Vec<i32>>,
+    pub server_id: Option<i32>,
+    pub profile_id: Option<i32>,
+    pub root_folder: Option<String>,
+}
+
+impl fmt::Debug for SeerrCreateRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SeerrCreateRequest")
+            .field("media_type", &self.media_type)
+            .field("tmdb_id", &self.tmdb_id)
+            .field("seasons", &self.seasons)
+            .field("server_id", &self.server_id)
+            .field("profile_id", &self.profile_id)
+            .field(
+                "root_folder",
+                &self.root_folder.as_ref().map(|_| "<hidden>"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -744,5 +904,60 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn seerr_read_dtos_default_missing_fields() {
+        let card: SeerrSearchResult = serde_json::from_value(json!({"id": 7})).unwrap();
+        assert_eq!(card.id, 7);
+        assert!(card.media_type.is_empty());
+        assert!(!card.is_in_library);
+        let detail: SeerrDetail = serde_json::from_value(json!({})).unwrap();
+        assert!(detail.seasons.is_empty());
+        let item: SeerrRequestItem =
+            serde_json::from_value(json!({"id": 3, "tmdb_id": 9})).unwrap();
+        assert_eq!((item.id, item.tmdb_id), (3, 9));
+        let payload: SeerrDiscoverPayload = serde_json::from_value(json!({})).unwrap();
+        assert!(!payload.status.configured);
+        let source: SeerrAuthSource = serde_json::from_value(json!("jellyfin_enhanced")).unwrap();
+        assert!(matches!(source, SeerrAuthSource::JellyfinEnhanced));
+        assert_eq!(serde_json::to_value(source).unwrap(), "jellyfin_enhanced");
+    }
+
+    #[test]
+    fn seerr_debug_hides_root_folder() {
+        let profile = SeerrProfileOption {
+            name: "Standard".into(),
+            root_folder: Some("/secret/root".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{profile:?}").contains("/secret/root"));
+        let create = SeerrCreateRequest {
+            media_type: "movie".into(),
+            tmdb_id: 1,
+            seasons: None,
+            server_id: None,
+            profile_id: None,
+            root_folder: Some("/secret/root".into()),
+        };
+        assert!(!format!("{create:?}").contains("/secret/root"));
+    }
+
+    #[test]
+    fn seerr_create_requires_identity_and_rejects_unknown() {
+        assert!(
+            serde_json::from_value::<SeerrCreateRequest>(json!({"media_type": "movie"})).is_err()
+        );
+        assert!(serde_json::from_value::<SeerrCreateRequest>(json!({"tmdb_id": 1})).is_err());
+        assert!(
+            serde_json::from_value::<SeerrCreateRequest>(
+                json!({"media_type": "movie", "tmdb_id": 1, "user_id": 4})
+            )
+            .is_err()
+        );
+        let req: SeerrCreateRequest =
+            serde_json::from_value(json!({"media_type": "movie", "tmdb_id": 1})).unwrap();
+        assert!(req.seasons.is_none() && req.server_id.is_none() && req.profile_id.is_none());
+        assert!(req.root_folder.is_none());
     }
 }
