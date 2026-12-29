@@ -1763,6 +1763,7 @@ dependencies = [
 [[package]]
 name = "rune-ui"
 version = "0.1.0"
+source = "git+https://github.com/Tetraslam/rune-ui?rev=69844f405dae5a57858ed7abc59c35b84e7ed60e#69844f405dae5a57858ed7abc59c35b84e7ed60e"
 dependencies = [
  "rune",
  "rune-headless",

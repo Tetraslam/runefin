@@ -20,8 +20,8 @@ runefin-core = { path = "crates/runefin-core" }
 runefin-player = { path = "crates/runefin-player" }
 runefind = { path = "crates/runefind" }
 
-# Pin to the exact Rune rev used by ~/Programming/rune-ui
-rune-ui = { path = "../rune-ui/crates/rune-ui" }
+# Pin to the exact pre-v2 rune-ui rev and matching Rune rev until rune-ui v2 stabilizes
+rune-ui = { git = "https://github.com/Tetraslam/rune-ui", rev = "69844f405dae5a57858ed7abc59c35b84e7ed60e" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["native-surface", "tooling", "png", "jpeg", "webp", "embedded-fonts", "desktop-shell", "virtual-list", "text-edit", "text-selection", "layer-effects", "animated", "icons", "svg", "svg-raster", "a11y-tree", "accessibility", "retained-paint", "partial-damage", "cpu-boot", "wayland-csd-frame", "wayland-csd-title", "x11"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["extra-widgets"] }
 
