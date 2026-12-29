@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::fs::OpenOptions;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -130,7 +130,8 @@ struct EglHandles {
     dpy: ffi::EGLDisplay,
     initialized: bool,
     ctx: ffi::EGLContext,
-    drm_file: std::fs::File,
+    /// Kept alive for the lifetime of `gbm` and `dpy`; dropped last.
+    _drm_file: std::fs::File,
 }
 
 impl Drop for EglHandles {
@@ -187,7 +188,7 @@ impl EglGbmContext {
             dpy: ffi::EGL_NO_DISPLAY,
             initialized: false,
             ctx: ffi::EGL_NO_CONTEXT,
-            drm_file,
+            _drm_file: drm_file,
         };
 
         let dpy = unsafe {
@@ -298,10 +299,6 @@ impl EglGbmContext {
         })
     }
 
-    pub fn drm_fd(&self) -> RawFd {
-        self.handles.drm_file.as_raw_fd()
-    }
-
     pub fn export_fence(&self) -> Option<OwnedFd> {
         if let (Some(create_sync), Some(destroy_sync), Some(dup_fd)) = (
             self.procs.create_sync_khr,
@@ -378,6 +375,50 @@ pub struct DmabufPool {
     pub info: PoolInfo,
 }
 
+/// Intel CCS (Color Control Surface) compressed modifiers (`Y_TILED_*_CCS*` and `4_TILED_*_CCS*`).
+/// Multi-plane CCS/CCS_CC surfaces written by headless Mesa Iris EGL and sampled by Vulkan ANV
+/// can suffer unresolved aux-plane corruption (magenta/green tile shattering) and `_iris_batch_flush`
+/// aborts on Mesa 26.3+. Prefer 1-plane uncompressed hardware tiling (`4_TILED`, `X_TILED`, `Y_TILED`)
+/// and linear fallback instead of passing CCS modifiers to `gbm_bo_create_with_modifiers2`.
+pub(crate) const fn is_intel_ccs_modifier(modifier: u64) -> bool {
+    const DRM_FORMAT_MOD_VENDOR_INTEL: u64 = 0x01;
+    let vendor = modifier >> 56;
+    let code = modifier & 0x00ff_ffff_ffff_ffff;
+    vendor == DRM_FORMAT_MOD_VENDOR_INTEL && matches!(code, 4..=8 | 10..=17)
+}
+
+/// Filters and orders candidate DRM modifiers for cross-API EGL -> Vulkan DMA-BUF allocation:
+/// 1. Uncompressed tiled modifiers first (excluding Intel CCS/CCS_CC multi-plane compression)
+/// 2. `DRM_FORMAT_MOD_LINEAR` next
+/// 3. Never mixes CCS modifiers into the same `gbm_bo_create_with_modifiers2` call when uncompressed
+///    modifiers exist, because GBM preferentially allocates CCS if present in the array.
+pub(crate) fn preferred_modifiers(mods: &[u64]) -> Vec<u64> {
+    let mut uncompressed: Vec<u64> = mods
+        .iter()
+        .copied()
+        .filter(|&m| m != DRM_FORMAT_MOD_INVALID && !is_intel_ccs_modifier(m))
+        .collect();
+    if uncompressed.is_empty() {
+        return mods
+            .iter()
+            .copied()
+            .filter(|&m| m != DRM_FORMAT_MOD_INVALID)
+            .collect();
+    }
+    uncompressed.sort_by_key(|&m| {
+        if m == DRM_FORMAT_MOD_LINEAR {
+            2u8
+        } else if m == 0x0100_0000_0000_0009 {
+            // I915_FORMAT_MOD_4_TILED: native 1-plane uncompressed tiling on Intel MTL/ARL/LNL.
+            0u8
+        } else {
+            1u8
+        }
+    });
+    uncompressed.dedup();
+    uncompressed
+}
+
 impl DmabufPool {
     pub fn new(
         ctx: &EglGbmContext,
@@ -423,9 +464,34 @@ impl DmabufPool {
                     mods = intersected;
                 }
             }
-            mods.sort_by_key(|&m| if m == DRM_FORMAT_MOD_LINEAR { 1 } else { 0 });
+            let mods = preferred_modifiers(&mods);
 
-            match Self::allocate_slots(ctx, size, fourcc, fourcc_name, internal_format, &mods) {
+            // Try uncompressed tiled modifiers before falling back to linear.
+            let tiled: Vec<u64> = mods
+                .iter()
+                .copied()
+                .filter(|&m| m != DRM_FORMAT_MOD_LINEAR)
+                .collect();
+            if !tiled.is_empty()
+                && let Ok(pool) =
+                    Self::allocate_slots(ctx, size, fourcc, fourcc_name, internal_format, &tiled)
+            {
+                return Ok(pool);
+            }
+
+            let linear_or_all: Vec<u64> = if mods.contains(&DRM_FORMAT_MOD_LINEAR) {
+                vec![DRM_FORMAT_MOD_LINEAR]
+            } else {
+                mods
+            };
+            match Self::allocate_slots(
+                ctx,
+                size,
+                fourcc,
+                fourcc_name,
+                internal_format,
+                &linear_or_all,
+            ) {
                 Ok(pool) => return Ok(pool),
                 Err(e) => last_err = format!("{fourcc_name}: {e}"),
             }
@@ -478,6 +544,10 @@ impl DmabufPool {
     /// Safe while Rune still holds frames: those keep their own `DmabufBuffer` fds, and their
     /// leases release into this pool's tracker, never a replacement pool's.
     pub fn destroy(&mut self, ctx: &EglGbmContext) {
+        if !self.slots.is_empty() {
+            // Drain pending GL draws against these FBOs before releasing their EGLImages/BOs.
+            unsafe { ffi::glFinish() };
+        }
         for s in self.slots.drain(..) {
             destroy_slot(ctx, s);
         }

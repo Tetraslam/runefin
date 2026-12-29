@@ -256,6 +256,23 @@ impl Drop for RenderBackend {
     }
 }
 
+/// Chooses the `libmpv` hardware decoder list for Rune's active GL/Vulkan GPU.
+///
+/// On Intel/AMD iGPU render nodes, always use `vaapi-copy`:
+/// - Direct `vaapi` fails on Intel Arrow Lake-P (`iHD`) 10-bit HEVC P010 with
+///   `Failed to end picture decode issue: 23 (internal decoding error)` and triggers
+///   Mesa Iris `_iris_batch_flush` aborts.
+/// - Omitting `nvdec-copy` / `auto-copy` keeps a sleeping NVIDIA dGPU suspended on
+///   battery instead of loading `libcuda.so.1` and hitting `NV_ERR_NO_MEMORY`.
+/// - Unsupported codecs still fall back cleanly to software CPU decode inside `libmpv`.
+pub(crate) fn select_hwdec(gl_renderer: &str) -> &'static str {
+    if gl_renderer.to_ascii_lowercase().contains("nvidia") {
+        "nvdec-copy,vaapi-copy"
+    } else {
+        "vaapi-copy"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_engine(
     surface: NativeSurface,
@@ -364,8 +381,11 @@ fn run_engine(
     mpv_set_opt(mpv, "sub-shadow-offset", "1.0")?;
 
     if let RenderBackend::Dmabuf { ref egl, .. } = backend {
-        mpv_set_opt(mpv, "vaapi-device", &egl.render_node)?;
-        mpv_set_opt(mpv, "hwdec", "vaapi,vaapi-copy,nvdec-copy,auto-copy")?;
+        let hwdec = select_hwdec(&egl.gl_renderer);
+        if !egl.gl_renderer.to_ascii_lowercase().contains("nvidia") {
+            mpv_set_opt(mpv, "vaapi-device", &egl.render_node)?;
+        }
+        mpv_set_opt(mpv, "hwdec", hwdec)?;
     } else {
         mpv_set_opt(mpv, "hwdec", "no")?;
     }
@@ -406,14 +426,10 @@ fn run_engine(
     let mut advanced: c_int = 0;
 
     let rc = match &backend {
-        RenderBackend::Dmabuf { egl, .. } => {
-            let mut drm_params = ffi::mpv_opengl_drm_params_v2 {
-                fd: -1,
-                crtc_id: 0,
-                connector_id: 0,
-                atomic_request_ptr: std::ptr::null_mut(),
-                render_fd: egl.drm_fd(),
-            };
+        RenderBackend::Dmabuf { .. } => {
+            // `vaapi-copy` / `nvdec-copy` upload decoded planes via OpenGL textures and do not
+            // need `MPV_RENDER_PARAM_DRM_DISPLAY_V2` (which otherwise opens a redundant EGL
+            // VA-API interop display and logs `drmprime-overlay` Bad file descriptor errors).
             let mut params = [
                 ffi::mpv_render_param {
                     r#type: ffi::MPV_RENDER_PARAM_API_TYPE,
@@ -422,10 +438,6 @@ fn run_engine(
                 ffi::mpv_render_param {
                     r#type: ffi::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
                     data: (&mut gl_init as *mut ffi::mpv_opengl_init_params).cast(),
-                },
-                ffi::mpv_render_param {
-                    r#type: ffi::MPV_RENDER_PARAM_DRM_DISPLAY_V2,
-                    data: (&mut drm_params as *mut ffi::mpv_opengl_drm_params_v2).cast(),
                 },
                 ffi::mpv_render_param {
                     r#type: ffi::MPV_RENDER_PARAM_ADVANCED_CONTROL,

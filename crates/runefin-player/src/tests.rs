@@ -5,9 +5,48 @@ use std::time::{Duration, Instant};
 
 use rune::native_surface::linux::{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR};
 
-use crate::dmabuf_pool::{DmabufPool, EglGbmContext, SLOT_COUNT, SlotLease, SlotTracker};
+use crate::dmabuf_pool::{
+    DmabufPool, EglGbmContext, SLOT_COUNT, SlotLease, SlotTracker, is_intel_ccs_modifier,
+    preferred_modifiers,
+};
 use crate::ffi;
 use crate::playback::LoadGate;
+use crate::select_hwdec;
+
+// ---- hardware decode & modifier safety ----
+
+#[test]
+fn select_hwdec_matches_active_gpu_without_waking_dgpu_or_direct_vaapi() {
+    assert_eq!(select_hwdec("Mesa Intel(R) Graphics (ARL)"), "vaapi-copy");
+    assert_eq!(select_hwdec("AMD Radeon 890M"), "vaapi-copy");
+    assert_eq!(
+        select_hwdec("NVIDIA GeForce RTX 5070 Ti Laptop GPU"),
+        "nvdec-copy,vaapi-copy"
+    );
+}
+
+#[test]
+fn preferred_modifiers_excludes_intel_ccs_and_prefers_4_tiled() {
+    const X_TILED: u64 = 0x0100_0000_0000_0001;
+    const FOUR_TILED: u64 = 0x0100_0000_0000_0009;
+    const MTL_RC_CCS: u64 = 0x0100_0000_0000_000d;
+    const MTL_RC_CCS_CC: u64 = 0x0100_0000_0000_000f;
+
+    assert!(!is_intel_ccs_modifier(DRM_FORMAT_MOD_LINEAR));
+    assert!(!is_intel_ccs_modifier(X_TILED));
+    assert!(!is_intel_ccs_modifier(FOUR_TILED));
+    assert!(is_intel_ccs_modifier(MTL_RC_CCS));
+    assert!(is_intel_ccs_modifier(MTL_RC_CCS_CC));
+
+    let chosen = preferred_modifiers(&[
+        DRM_FORMAT_MOD_LINEAR,
+        X_TILED,
+        FOUR_TILED,
+        MTL_RC_CCS,
+        MTL_RC_CCS_CC,
+    ]);
+    assert_eq!(chosen, vec![FOUR_TILED, X_TILED, DRM_FORMAT_MOD_LINEAR]);
+}
 
 // ---- load gate ----
 
