@@ -29,6 +29,14 @@ pub fn mount(s: &App, p: Paint, layer: &mut Vec<El>) {
         Dialog::AudioOutput => (audio_output_panel(s, p), ModalWidth::Medium.px()),
         Dialog::TrackPicker => (track_picker_panel(s, p), ModalWidth::Medium.px()),
         Dialog::Shortcuts => (shortcuts_panel(s, p), SHORTCUTS_WIDTH),
+        Dialog::SeerrRequest { .. } => (
+            col()
+                .key("seerr-request-dlg")
+                .padding(24.)
+                .child(text("Request via Seerr").color(p.text()))
+                .child(cancel_btn(p)),
+            560.,
+        ),
     };
     // Rune hands focus back to whatever had it. A clicked "New user" never did, so name it.
     let focus_return = (*dialog == Dialog::CreateUser).then_some("admin-new-user");

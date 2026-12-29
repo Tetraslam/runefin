@@ -13,9 +13,52 @@ use runefin_core::config::Config;
 use runefin_core::models::{
     AdminOverview, AudioDeviceInfo, ClipExportRequest, ClipExportResult, DownloadJob,
     ExternalSubtitle, HomePayload, ItemDetailPayload, MediaItem, MediaSegment, PersonPayload,
-    PlaybackSnapshot, QueueEntry, RemoteSearchResult, RemoteSession, SeerrSearchResult,
-    SyncPlayGroup, TrackDecision,
+    PlaybackSnapshot, QueueEntry, RemoteSearchResult, RemoteSession, SeerrCreateRequest,
+    SeerrDetail, SeerrDiscoverPayload, SeerrProfileOption, SeerrRequestItem, SeerrRequestSummary,
+    SeerrSearchResult, SeerrStatus, SyncPlayGroup, TrackDecision,
 };
+
+/// Sizes the daemon's TMDB image proxy accepts. Others never reach the network.
+const SEERR_IMAGE_SIZES: [&str; 5] = ["w185", "w342", "w500", "w780", "w1280"];
+
+const TMDB_IMAGE_PREFIX: &str = "https://image.tmdb.org/t/p/";
+type DetailWithProfiles = (SeerrDetail, Vec<SeerrProfileOption>, Option<String>);
+
+/// A single safe ASCII TMDB image basename.
+fn safe_seerr_filename(file: &str) -> Option<&str> {
+    if file.is_empty() || file.len() > 128 || file.contains("..") {
+        return None;
+    }
+    let (stem, ext) = file.rsplit_once('.')?;
+    if stem.is_empty() || !matches!(ext, "jpg" | "jpeg" | "png" | "webp") {
+        return None;
+    }
+    stem.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        .then_some(file)
+}
+
+/// Extracts a basename from `/abc.jpg` or a trusted `image.tmdb.org` URL.
+/// Anything else, including other hosts, schemes, queries or extra segments, is rejected so the
+/// app can only ask the loopback daemon for a validated filename.
+pub fn tmdb_filename(raw: &str) -> Option<String> {
+    if let Some(name) = raw.strip_prefix('/') {
+        if name.contains('/') {
+            return None;
+        }
+        return safe_seerr_filename(name).map(str::to_owned);
+    }
+    let rest = raw.strip_prefix(TMDB_IMAGE_PREFIX)?;
+    let (size, name) = rest.split_once('/')?;
+    if !matches!(
+        size,
+        "original" | "w45" | "w92" | "w154" | "w185" | "w300" | "w342" | "w500" | "w780" | "w1280"
+    ) || name.contains('/')
+    {
+        return None;
+    }
+    safe_seerr_filename(name).map(str::to_owned)
+}
 
 /// ffmpeg, Zipline uploads, full syncs and MyAnimeList runs outlast the default timeout.
 const SLOW: Duration = Duration::from_secs(600);
@@ -97,9 +140,37 @@ pub enum DaemonReq {
         width: u32,
     },
     ExportClip(ClipExportRequest),
-    SeerrRequest {
+    FetchSeerrStatus,
+    FetchSeerrDiscover {
+        refresh: bool,
+        r#gen: u64,
+    },
+    FetchSeerrSearch {
+        query: String,
+        page: u32,
+        r#gen: u64,
+    },
+    FetchSeerrDetail {
         media_type: String,
         tmdb_id: i64,
+        r#gen: u64,
+    },
+    FetchSeerrRequests {
+        filter: String,
+        take: u32,
+        r#gen: u64,
+    },
+    FetchSeerrImage {
+        cache_key: String,
+        size: String,
+        filename: String,
+    },
+    SeerrSubmitRequest {
+        req: SeerrCreateRequest,
+        attempt: u64,
+    },
+    SeerrCancelRequest {
+        request_id: i64,
     },
     FetchSyncPlay,
     SyncPlayCreate(String),
@@ -177,7 +248,43 @@ pub enum DaemonResp {
         query: String,
         local: Vec<MediaItem>,
         seerr: Vec<SeerrSearchResult>,
+        seerr_error: Option<String>,
     },
+    SeerrStatus(Result<SeerrStatus, String>),
+    SeerrDiscover {
+        r#gen: u64,
+        result: Result<SeerrDiscoverPayload, String>,
+    },
+    SeerrLocal {
+        r#gen: u64,
+        local: Vec<MediaItem>,
+    },
+    SeerrSearch {
+        r#gen: u64,
+        result: Result<Vec<SeerrSearchResult>, String>,
+    },
+    SeerrDetail {
+        media_type: String,
+        tmdb_id: i64,
+        r#gen: u64,
+        result: Result<Box<DetailWithProfiles>, String>,
+    },
+    SeerrRequests {
+        r#gen: u64,
+        result: Result<Vec<SeerrRequestItem>, String>,
+    },
+    SeerrRequestSubmitted {
+        media_type: String,
+        tmdb_id: i64,
+        attempt: u64,
+        result: Result<SeerrRequestSummary, String>,
+    },
+    SeerrRequestCancelled {
+        request_id: i64,
+        result: Result<(), String>,
+    },
+    /// A Seerr mutation landed (here or elsewhere); shelves, detail and requests should refetch.
+    SeerrUpdated,
     ReadyToPlay {
         item: MediaItem,
         decision: TrackDecision,
@@ -378,6 +485,7 @@ fn parse_event(block: &str) -> Option<UiEvent> {
         "sync.updated" => refresh("refresh_home"),
         "download.progress" | "download.removed" => refresh("refresh_downloads"),
         "queue.updated" => refresh("refresh_queue"),
+        "seerr.updated" => DaemonResp::SeerrUpdated,
         _ => return None,
     }))
 }
@@ -510,6 +618,41 @@ fn season_toast(season: i32, reply: &Value) -> DaemonResp {
     )
 }
 
+/// Downloads a loopback artwork URL and warms the same decode and ambient tint as the views.
+async fn artwork_reply(
+    http: &reqwest::Client,
+    url: &str,
+    cache_key: String,
+    images: &Arc<ImageCache>,
+) -> DaemonResp {
+    if let Ok(r) = http.get(url).send().await
+        && r.status().is_success()
+        && let Ok(bytes) = r.bytes().await
+        && !bytes.is_empty()
+    {
+        let arc: Arc<[u8]> = Arc::from(&bytes[..]);
+        let img = images.load(arc);
+        img.warm();
+        // Wait for the same decode the view uses, off the network workers.
+        let sample = img.clone();
+        let Ok(Some(ambient_tint)) = tokio::task::spawn_blocking(move || {
+            sample.wait().ok()?;
+            Some(crate::ambient::extract_image_tint(&sample))
+        })
+        .await
+        else {
+            return DaemonResp::ArtworkFailed(cache_key);
+        };
+        DaemonResp::ArtworkLoaded {
+            cache_key,
+            image: img,
+            ambient_tint,
+        }
+    } else {
+        DaemonResp::ArtworkFailed(cache_key)
+    }
+}
+
 async fn handle_req(
     req: DaemonReq,
     http: &reqwest::Client,
@@ -611,7 +754,7 @@ async fn handle_req(
             // the second batch arrives so the highlighted item stays put.
             let q = urlencoding::encode(&query);
             let url = format!("{base}/search?q={q}&limit=30&seerr=false");
-            let remote = format!("{base}/seerr/search?q={q}");
+            let remote = format!("{base}/search?q={q}&seerr=true");
             let local: Vec<MediaItem> = fetch::<Value>(http.get(url))
                 .await
                 .ok()
@@ -621,14 +764,161 @@ async fn handle_req(
                 query: query.clone(),
                 local: local.clone(),
                 seerr: Vec::new(),
+                seerr_error: None,
             });
-            if seerr && let Ok(seerr) = fetch(http.get(remote)).await {
+            if seerr {
+                let (found, seerr_error) = match fetch::<Value>(http.get(remote)).await {
+                    Ok(mut v) => {
+                        let found = serde_json::from_value(v["seerr"].take()).unwrap_or_default();
+                        let why = v["seerr_error"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        (found, why)
+                    }
+                    Err(e) => (Vec::new(), Some(e)),
+                };
                 send(DaemonResp::SearchResults {
                     query,
                     local,
-                    seerr,
+                    seerr: found,
+                    seerr_error,
                 });
             }
+        }
+        DaemonReq::FetchSeerrStatus => {
+            let result = fetch::<SeerrStatus>(http.get(format!("{base}/seerr/status"))).await;
+            send(DaemonResp::SeerrStatus(result));
+        }
+        DaemonReq::FetchSeerrDiscover { refresh, r#gen } => {
+            let url = if refresh {
+                format!("{base}/seerr/discover?refresh=1")
+            } else {
+                format!("{base}/seerr/discover")
+            };
+            let result = fetch::<SeerrDiscoverPayload>(http.get(url)).await;
+            send(DaemonResp::SeerrDiscover { r#gen, result });
+        }
+        DaemonReq::FetchSeerrSearch { query, page, r#gen } => {
+            let q = urlencoding::encode(&query);
+            // Publish local archive matches before waiting on Seerr, like the palette search.
+            let local = fetch::<Value>(http.get(format!("{base}/search?q={q}&seerr=false")))
+                .await
+                .ok()
+                .and_then(|mut v| serde_json::from_value(v["local"].take()).ok())
+                .unwrap_or_default();
+            send(DaemonResp::SeerrLocal { r#gen, local });
+            let result = fetch::<Vec<SeerrSearchResult>>(
+                http.get(format!("{base}/seerr/search?q={q}&page={page}")),
+            )
+            .await;
+            send(DaemonResp::SeerrSearch { r#gen, result });
+        }
+        DaemonReq::FetchSeerrDetail {
+            media_type,
+            tmdb_id,
+            r#gen,
+        } => {
+            let url = format!(
+                "{base}/seerr/detail/{}/{tmdb_id}",
+                urlencoding::encode(&media_type)
+            );
+            let result = fetch::<Value>(http.get(url)).await.and_then(|mut v| {
+                let profiles = match v.get_mut("profiles").map(Value::take) {
+                    Some(raw) if !raw.is_null() => {
+                        serde_json::from_value::<Vec<SeerrProfileOption>>(raw)
+                            .map_err(|_| "runefind sent unreadable Seerr profiles".to_string())?
+                    }
+                    _ => Vec::new(),
+                };
+                let profiles_error = v["profiles_error"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let detail = serde_json::from_value::<SeerrDetail>(v)
+                    .map_err(|_| "runefind sent an unreadable Seerr detail".to_string())?;
+                if detail.id != tmdb_id || detail.media_type != media_type {
+                    return Err("runefind returned a different title".into());
+                }
+                Ok(Box::new((detail, profiles, profiles_error)))
+            });
+            send(DaemonResp::SeerrDetail {
+                media_type,
+                tmdb_id,
+                r#gen,
+                result,
+            });
+        }
+        DaemonReq::FetchSeerrRequests {
+            filter,
+            take,
+            r#gen,
+        } => {
+            let url = format!(
+                "{base}/seerr/requests?filter={}&take={take}",
+                urlencoding::encode(&filter)
+            );
+            let result = fetch::<Vec<SeerrRequestItem>>(http.get(url)).await;
+            send(DaemonResp::SeerrRequests { r#gen, result });
+        }
+        DaemonReq::FetchSeerrImage {
+            cache_key,
+            size,
+            filename,
+        } => {
+            if SEERR_IMAGE_SIZES.contains(&size.as_str())
+                && safe_seerr_filename(&filename).is_some()
+            {
+                let url = format!(
+                    "{base}/seerr/image/{}/{}",
+                    urlencoding::encode(&size),
+                    urlencoding::encode(&filename)
+                );
+                send(artwork_reply(http, &url, cache_key, images).await);
+            } else {
+                send(DaemonResp::ArtworkFailed(cache_key));
+            }
+        }
+        DaemonReq::SeerrSubmitRequest { req, attempt } => {
+            let (media_type, tmdb_id) = (req.media_type.clone(), req.tmdb_id);
+            let mut body = json!({
+                "media_type": media_type, "tmdb_id": tmdb_id,
+                "server_id": req.server_id, "profile_id": req.profile_id
+            });
+            if let Some(seasons) = req.seasons {
+                body["seasons"] = json!(seasons);
+            }
+            let result = fetch::<SeerrRequestSummary>(
+                http.post(format!("{base}/seerr/request")).json(&body),
+            )
+            .await
+            .and_then(|receipt| {
+                if receipt.id > 0 && (1..=5).contains(&receipt.request_status) {
+                    Ok(receipt)
+                } else {
+                    Err("runefind did not confirm the request".into())
+                }
+            });
+            send(DaemonResp::SeerrRequestSubmitted {
+                media_type,
+                tmdb_id,
+                attempt,
+                result,
+            });
+        }
+        DaemonReq::SeerrCancelRequest { request_id } => {
+            let result = fetch::<Value>(http.delete(format!("{base}/seerr/request/{request_id}")))
+                .await
+                .and_then(|receipt| {
+                    if receipt["id"] == request_id && receipt["cancelled"] == true {
+                        Ok(())
+                    } else {
+                        Err("runefind did not confirm cancellation".into())
+                    }
+                });
+            send(DaemonResp::SeerrRequestCancelled { request_id, result });
         }
         DaemonReq::Prewarm(id) => {
             let _ = http
@@ -954,30 +1244,7 @@ async fn handle_req(
                 urlencoding::encode(&item_id),
                 urlencoding::encode(&kind)
             );
-            if let Ok(r) = http.get(&url).send().await
-                && r.status().is_success()
-                && let Ok(bytes) = r.bytes().await
-                && !bytes.is_empty()
-            {
-                let arc: Arc<[u8]> = Arc::from(&bytes[..]);
-                let img = images.load(arc);
-                img.warm();
-                // Wait for the same decode the view uses, off the network workers.
-                let sample = img.clone();
-                let ambient_tint = tokio::task::spawn_blocking(move || {
-                    crate::ambient::extract_image_tint(&sample)
-                })
-                .await
-                .ok()
-                .flatten();
-                send(DaemonResp::ArtworkLoaded {
-                    cache_key,
-                    image: img,
-                    ambient_tint,
-                });
-            } else {
-                send(DaemonResp::ArtworkFailed(cache_key));
-            }
+            send(artwork_reply(http, &url, cache_key, images).await);
         }
         DaemonReq::ExportClip(clip) => {
             let req = http
@@ -987,18 +1254,6 @@ async fn handle_req(
             send(match fetch::<ClipExportResult>(req).await {
                 Ok(res) => DaemonResp::ClipExported(res),
                 Err(e) => failed("clip export failed", e),
-            });
-        }
-        DaemonReq::SeerrRequest {
-            media_type,
-            tmdb_id,
-        } => {
-            let req = http
-                .post(format!("{base}/seerr/request"))
-                .json(&json!({ "media_type": media_type, "tmdb_id": tmdb_id }));
-            send(match call(req).await {
-                Ok(_) => done("requested via Seerr", Some("sent to Sonarr/Radarr".into())),
-                Err(e) => failed("Seerr request failed", e),
             });
         }
         DaemonReq::BazarrSearch(id) => {
@@ -1314,8 +1569,16 @@ mod tests {
                     json!({"local":[item]}),
                 ),
                 (
-                    "/seerr/search?q=kung%20fu",
-                    json!([{"id":1,"media_type":"movie","title":"Kung Fu"}]),
+                    "/search?q=kung%20fu&seerr=true",
+                    json!({"local":[item],"seerr":[{"id":1,"media_type":"movie","title":"Kung Fu"}]}),
+                ),
+                (
+                    "/search?q=offline&limit=30&seerr=false",
+                    json!({"local":[item]}),
+                ),
+                (
+                    "/search?q=offline&seerr=true",
+                    json!({"seerr_error":"Unavailable"}),
                 ),
             ] {
                 let (socket, _) = listener.accept().await.unwrap();
@@ -1327,10 +1590,10 @@ mod tests {
                     line.clear();
                     assert!(reader.read_line(&mut line).await.unwrap() > 0);
                 }
-                if path.starts_with("/seerr/") {
+                if path.contains("seerr=true") {
                     assert!(
-                        matches!(rx.try_recv(), Ok(DaemonResp::SearchResults { local, seerr, .. })
-                        if local[0].id == "movie" && seerr.is_empty())
+                        matches!(rx.try_recv(), Ok(DaemonResp::SearchResults { local, seerr, seerr_error, .. })
+                        if local[0].id == "movie" && seerr.is_empty() && seerr_error.is_none())
                     );
                 }
                 let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}");
@@ -1350,9 +1613,18 @@ mod tests {
             };
             handle_req(search, &http, &base, &tx, &wake, &images).await;
             assert!(
-                matches!(rx.try_recv(), Ok(DaemonResp::SearchResults { local, seerr, .. })
-                if local[0].id == "movie" && seerr[0].id == 1)
+                matches!(rx.try_recv(), Ok(DaemonResp::SearchResults { local, seerr, seerr_error, .. })
+                if local[0].id == "movie" && seerr[0].id == 1 && seerr_error.is_none())
             );
+            let search = DaemonReq::Search {
+                query: "offline".into(),
+                seerr: true,
+            };
+            handle_req(search, &http, &base, &tx, &wake, &images).await;
+            assert!(matches!(rx.try_recv(),
+                Ok(DaemonResp::SearchResults { local, seerr, seerr_error, .. })
+                if local[0].id == "movie" && seerr.is_empty() && seerr_error.as_deref() == Some("Unavailable")
+            ));
         };
         tokio::join!(serve, run);
     }
@@ -1376,6 +1648,13 @@ mod tests {
         assert!(matches!(
             event("sessions.updated", json!({ "sessions": 2 })),
             Some(UiEvent::SessionsChanged)
+        ));
+        assert!(matches!(
+            event(
+                "seerr.updated",
+                json!({ "action": "created", "request_id": 4 })
+            ),
+            Some(UiEvent::Send(DaemonResp::SeerrUpdated))
         ));
         assert!(event("item.updated", json!({})).is_none());
         assert!(event("playback.state", json!({})).is_none());
@@ -1466,6 +1745,373 @@ mod tests {
         );
         assert_eq!(text("{}"), None);
         assert_eq!(text(""), None);
+    }
+
+    #[test]
+    fn tmdb_filenames_come_only_from_safe_basenames_or_trusted_urls() {
+        for (raw, want) in [
+            ("/abc.jpg", Some("abc.jpg")),
+            ("/poster_1-v2.png", Some("poster_1-v2.png")),
+            ("https://image.tmdb.org/t/p/w342/abc.jpg", Some("abc.jpg")),
+            (
+                "https://image.tmdb.org/t/p/w1280/back_drop-1.webp",
+                Some("back_drop-1.webp"),
+            ),
+            ("/abc.jpeg", Some("abc.jpeg")),
+        ] {
+            assert_eq!(tmdb_filename(raw).as_deref(), want, "{raw}");
+        }
+        for raw in [
+            "",
+            "abc.jpg",
+            "//image.tmdb.org/t/p/w342/abc.jpg",
+            "/a/abc.jpg",
+            "/../abc.jpg",
+            "/a..jpg",
+            "/abc.jpg?x=1",
+            "/abc.jpg#x",
+            "/abc%2ejpg",
+            "/abc.svg",
+            "/abc.jpg.exe",
+            "/.jpg",
+            "/caf\u{e9}.jpg",
+            "/abc.jpg\n",
+            "/abc.jpg\\x",
+            "http://image.tmdb.org/t/p/w342/abc.jpg",
+            "https://evil.example/t/p/w342/abc.jpg",
+            "https://image.tmdb.org.evil.example/t/p/w342/abc.jpg",
+            "https://image.tmdb.org@evil.example/t/p/w342/abc.jpg",
+            "https://user@image.tmdb.org/t/p/w342/abc.jpg",
+            "https://image.tmdb.org:443/t/p/w342/abc.jpg",
+            "https://image.tmdb.org/t/p/w342/abc.jpg?x=1",
+            "https://image.tmdb.org/t/p/w342/abc.jpg#x",
+            "https://image.tmdb.org/t/p/w342/a/abc.jpg",
+            "https://image.tmdb.org/t/p/evil/abc.jpg",
+            "https://image.tmdb.org/t/p/w342/../abc.jpg",
+            "https://image.tmdb.org/t/p/w342/%2e%2e/abc.jpg",
+            "https://image.tmdb.org/t/p/original/abc",
+            "https://IMAGE.TMDB.ORG/t/p/w342/abc.jpg",
+        ] {
+            assert_eq!(tmdb_filename(raw), None, "{raw}");
+        }
+        let long = format!("/{}.jpg", "a".repeat(125));
+        assert_eq!(tmdb_filename(&long), None);
+    }
+
+    #[tokio::test]
+    async fn invalid_seerr_images_never_reach_the_network() {
+        let (tx, rx) = mpsc::channel();
+        let wake: Waker = Arc::new(|| {});
+        let images = Arc::new(ImageCache::new(wake.clone()));
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        for (size, filename) in [
+            ("w999", "abc.jpg"),
+            ("w342", "../abc.jpg"),
+            ("w342", "a/b.jpg"),
+            ("w342", "abc%2ejpg"),
+            ("w342", "abc.jpg?x=1"),
+            ("w342", "evil.example/a.jpg"),
+        ] {
+            handle_req(
+                DaemonReq::FetchSeerrImage {
+                    cache_key: "k".into(),
+                    size: size.into(),
+                    filename: filename.into(),
+                },
+                &http,
+                "http://127.0.0.1:1",
+                &tx,
+                &wake,
+                &images,
+            )
+            .await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::ArtworkFailed(key)) if key == "k"
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn seerr_reads_and_mutations_use_daemon_routes() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let wake: Waker = Arc::new(|| {});
+        let images = Arc::new(ImageCache::new(wake.clone()));
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let serve = async {
+            for (method, path, status, body) in [
+                (
+                    "GET",
+                    "/seerr/status",
+                    200,
+                    json!({"configured": true, "active": true, "seerr_user_id": 1}),
+                ),
+                (
+                    "GET",
+                    "/seerr/discover?refresh=1",
+                    200,
+                    json!({"status": {"configured": true, "active": true}, "trending": []}),
+                ),
+                (
+                    "GET",
+                    "/search?q=dune&seerr=false",
+                    200,
+                    json!({"local": [MediaItem { id: "local-dune".into(), ..Default::default() }], "seerr": []}),
+                ),
+                (
+                    "GET",
+                    "/seerr/search?q=dune&page=2",
+                    200,
+                    json!([{"id": 1, "media_type": "movie", "title": "Dune"}]),
+                ),
+                (
+                    "GET",
+                    "/seerr/detail/movie/438631",
+                    200,
+                    json!({
+                        "id": 438631,
+                        "media_type": "movie",
+                        "title": "Dune",
+                        "profiles": [{"server_id": 0, "profile_id": 8, "name": "Standard", "is_default": true}],
+                        "profiles_error": "radarr offline"
+                    }),
+                ),
+                (
+                    "GET",
+                    "/seerr/requests?filter=all&take=50",
+                    200,
+                    json!([{"id": 7, "media_type": "movie", "tmdb_id": 1, "title": "Dune", "request_status": 1, "seasons": [1, 2], "can_remove": true}]),
+                ),
+                (
+                    "POST",
+                    "/seerr/request",
+                    201,
+                    json!({"id": 8, "request_status": 1, "requested_by": "tetraslam", "seasons": [1, 2], "can_remove": true}),
+                ),
+                (
+                    "DELETE",
+                    "/seerr/request/8",
+                    200,
+                    json!({"id": 8, "cancelled": true}),
+                ),
+                (
+                    "POST",
+                    "/seerr/request",
+                    409,
+                    json!({"error": "Seerr request conflicts with current state", "code": "conflict"}),
+                ),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("{method} {path} HTTP/1.1\r\n"));
+                let mut length = 0usize;
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                if length > 0 {
+                    let mut payload = vec![0u8; length];
+                    reader.read_exact(&mut payload).await.unwrap();
+                    let payload: Value = serde_json::from_slice(&payload).unwrap();
+                    assert_eq!(payload["tmdb_id"], 438631);
+                    assert!(payload.get("root_folder").is_none());
+                    assert!(payload.get("seasons").is_none());
+                }
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.to_string().len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let run = async {
+            handle_req(
+                DaemonReq::FetchSeerrStatus,
+                &http,
+                &base,
+                &tx,
+                &wake,
+                &images,
+            )
+            .await;
+            assert!(
+                matches!(rx.try_recv(), Ok(DaemonResp::SeerrStatus(Ok(s))) if s.active && s.seerr_user_id == Some(1))
+            );
+            handle_req(
+                DaemonReq::FetchSeerrDiscover {
+                    refresh: true,
+                    r#gen: 5,
+                },
+                &http,
+                &base,
+                &tx,
+                &wake,
+                &images,
+            )
+            .await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::SeerrDiscover { r#gen: 5, result: Ok(p) }) if p.status.active
+            ));
+            handle_req(
+                DaemonReq::FetchSeerrSearch {
+                    query: "dune".into(),
+                    page: 2,
+                    r#gen: 6,
+                },
+                &http,
+                &base,
+                &tx,
+                &wake,
+                &images,
+            )
+            .await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::SeerrLocal { r#gen: 6, local }) if local[0].id == "local-dune"
+            ));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::SeerrSearch { r#gen: 6, result: Ok(rows) }) if rows[0].id == 1
+            ));
+            handle_req(
+                DaemonReq::FetchSeerrDetail {
+                    media_type: "movie".into(),
+                    tmdb_id: 438631,
+                    r#gen: 7,
+                },
+                &http,
+                &base,
+                &tx,
+                &wake,
+                &images,
+            )
+            .await;
+            match rx.try_recv() {
+                Ok(DaemonResp::SeerrDetail {
+                    media_type,
+                    tmdb_id,
+                    r#gen: 7,
+                    result: Ok(payload),
+                }) => {
+                    let (detail, profiles, profiles_error) = *payload;
+                    assert_eq!((media_type.as_str(), tmdb_id), ("movie", 438631));
+                    assert_eq!(detail.title, "Dune");
+                    assert_eq!(profiles.len(), 1);
+                    assert_eq!(profiles[0].profile_id, 8);
+                    assert_eq!(profiles_error.as_deref(), Some("radarr offline"));
+                }
+                other => panic!("unexpected detail reply: {other:?}"),
+            }
+            handle_req(
+                DaemonReq::FetchSeerrRequests {
+                    filter: "all".into(),
+                    take: 50,
+                    r#gen: 8,
+                },
+                &http,
+                &base,
+                &tx,
+                &wake,
+                &images,
+            )
+            .await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::SeerrRequests { r#gen: 8, result: Ok(rows) })
+                if rows[0].id == 7 && rows[0].can_remove && rows[0].seasons == [1, 2]
+            ));
+            handle_req(
+                DaemonReq::SeerrSubmitRequest {
+                    req: SeerrCreateRequest {
+                        media_type: "movie".into(),
+                        tmdb_id: 438631,
+                        seasons: None,
+                        server_id: None,
+                        profile_id: None,
+                        root_folder: None,
+                    },
+                    attempt: 3,
+                },
+                &http,
+                &base,
+                &tx,
+                &wake,
+                &images,
+            )
+            .await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::SeerrRequestSubmitted {
+                    media_type,
+                    tmdb_id: 438631,
+                    attempt: 3,
+                    result: Ok(summary)
+                }) if media_type == "movie" && summary.id == 8 && summary.can_remove
+            ));
+            handle_req(
+                DaemonReq::SeerrCancelRequest { request_id: 8 },
+                &http,
+                &base,
+                &tx,
+                &wake,
+                &images,
+            )
+            .await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::SeerrRequestCancelled {
+                    request_id: 8,
+                    result: Ok(())
+                })
+            ));
+            handle_req(
+                DaemonReq::SeerrSubmitRequest {
+                    req: SeerrCreateRequest {
+                        media_type: "movie".into(),
+                        tmdb_id: 438631,
+                        seasons: None,
+                        server_id: None,
+                        profile_id: None,
+                        root_folder: None,
+                    },
+                    attempt: 4,
+                },
+                &http,
+                &base,
+                &tx,
+                &wake,
+                &images,
+            )
+            .await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::SeerrRequestSubmitted {
+                    attempt: 4,
+                    result: Err(e),
+                    ..
+                }) if e == "Seerr request conflicts with current state"
+            ));
+        };
+        tokio::join!(serve, run);
     }
 
     #[test]

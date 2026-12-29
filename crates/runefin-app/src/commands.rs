@@ -3,10 +3,12 @@ use std::collections::HashSet;
 use rune::{El, Tx, text};
 use rune_ui::{DirectionTheme, Paint, PaletteItem, icons};
 
+#[cfg(test)]
+use runefin_core::models::SeerrSearchResult;
 use runefin_core::models::{HomePayload, MediaItem};
 
 use crate::client::DaemonReq;
-use crate::state::{AdminTab, App, Dialog, Route};
+use crate::state::{AdminTab, App, Dialog, DiscoverTab, Route, local_id, requestable};
 use crate::theme::{RunefinTheme, clean_display_title};
 
 /// Fit the list, not just its enclosing clip, so Rune can reveal every selected row.
@@ -84,28 +86,46 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
             ));
         }
 
-        // 2. Seerr titles missing from the archive. Only a title nobody has asked for can be
-        // requested; the rest just say where they stand.
+        // 2. Seerr titles. A verified local match opens its Detail page; a missing title nobody
+        // has asked for opens the request sheet; the rest just say where they stand.
         for sr in s.search_seerr.iter().take(6) {
             let year = sr.year.as_deref().unwrap_or("?");
-            let (prefix, state) = match sr.status.as_deref() {
-                Some(status) if !requestable(status) => ("seerr-status", status),
-                _ => ("seerr", "Request"),
-            };
-            out.push(ranked(
-                PaletteItem::new(
-                    format!("{prefix}:{}:{}", sr.media_type, sr.id),
-                    format!("Seerr · {} ({year}) [{state}]", sr.title),
+            let local = local_id(sr);
+            let (prefix, state, group, icon) = if local.is_some() {
+                ("seerr-open", "Open", "Open via Seerr", &icons::FILE)
+            } else if requestable(sr) {
+                ("seerr", "Request", "Request via Seerr", &icons::PLUS)
+            } else {
+                (
+                    "seerr-status",
+                    sr.status.as_deref().unwrap_or("Requested"),
                     "Request via Seerr",
+                    &icons::PLUS,
                 )
-                .icon(&icons::PLUS),
-            ));
+            };
+            // A verified local hit already has an Open row ahead of this one.
+            if local.is_some_and(|id| seen.contains(&format!("open:{id}"))) {
+                continue;
+            }
+            let key = format!("{prefix}:{}:{}", sr.media_type, sr.id);
+            if seen.insert(key.clone()) {
+                out.push(ranked(
+                    PaletteItem::new(
+                        key,
+                        format!("Seerr · {} ({year}) [{state}]", sr.title),
+                        group,
+                    )
+                    .icon(icon),
+                ));
+            }
         }
     }
 
     // 3. Navigation
     out.extend([
         PaletteItem::new("nav:home", "Go to Home", "Navigate").icon(&icons::ARCHIVE),
+        PaletteItem::new("nav:discover", "Go to Discover & Requests", "Navigate")
+            .icon(&icons::SPARKLES),
         PaletteItem::new("nav:queue", "Go to Tonight's Queue", "Navigate").icon(&icons::INBOX),
         PaletteItem::new("nav:downloads", "Go to Offline Downloads", "Navigate")
             .icon(&icons::DOWNLOAD),
@@ -336,10 +356,24 @@ fn hit_detail(it: &MediaItem) -> String {
     parts.join(" · ")
 }
 
-fn requestable(status: &str) -> bool {
-    !["available", "pending", "processing"]
+/// Revalidate a palette Seerr row against the current results before acting on it.
+fn run_seerr(app: &mut App, media_type: &str, tmdb_id: i64, tx: &mut Tx) {
+    let Some(sr) = app
+        .search_seerr
         .iter()
-        .any(|held| status.to_ascii_lowercase().contains(held))
+        .find(|sr| sr.id == tmdb_id && sr.media_type.eq_ignore_ascii_case(media_type))
+        .cloned()
+    else {
+        app.toast("title is no longer in these results", None, tx);
+        return;
+    };
+    if let Some(id) = local_id(&sr) {
+        app.navigate(Route::Detail(id.to_string()));
+    } else if requestable(&sr) {
+        app.open_seerr_request_sheet(&sr.media_type, sr.id);
+    } else {
+        app.toast("already requested or in your archive", None, tx);
+    }
 }
 
 pub fn run(app: &mut App, id: &str, tx: &mut Tx) {
@@ -349,22 +383,24 @@ pub fn run(app: &mut App, id: &str, tx: &mut Tx) {
         app.play_item(item_id.to_string(), None);
     } else if let Some(item_id) = id.strip_prefix("open:") {
         app.navigate(Route::Detail(item_id.to_string()));
-    } else if id.starts_with("seerr-status:") {
-        app.toast("already requested or in your archive", None, tx);
-    } else if let Some(theme) = id.strip_prefix("theme:").and_then(DirectionTheme::from_id) {
-        app.theme = RunefinTheme::Direction(theme);
-        tx.instant();
-    } else if let Some(rest) = id.strip_prefix("seerr:")
+    } else if let Some(rest) = id
+        .strip_prefix("seerr-open:")
+        .or_else(|| id.strip_prefix("seerr:"))
+        .or_else(|| id.strip_prefix("seerr-status:"))
         && let Some((media_type, tid_str)) = rest.split_once(':')
         && let Ok(tmdb_id) = tid_str.parse::<i64>()
     {
-        app.send(DaemonReq::SeerrRequest {
-            media_type: media_type.to_string(),
-            tmdb_id,
-        });
+        run_seerr(app, media_type, tmdb_id, tx);
+    } else if let Some(theme) = id.strip_prefix("theme:").and_then(DirectionTheme::from_id) {
+        app.theme = RunefinTheme::Direction(theme);
+        tx.instant();
     } else {
         match id {
             "nav:home" => app.navigate(Route::Home),
+            "nav:discover" => {
+                app.navigate(Route::Discover);
+                app.set_discover_tab(DiscoverTab::Discover);
+            }
             "nav:queue" => app.navigate(Route::Queue),
             "nav:downloads" => app.navigate(Route::Downloads),
             "nav:syncplay" => app.navigate(Route::SyncPlay),
@@ -517,6 +553,44 @@ mod tests {
                 assert!(at("open:film") < at(row), "{query}: {ids:?}");
             }
         }
+    }
+
+    #[test]
+    fn seerr_requestable_reads_the_status_codes() {
+        let row = |media, request| SeerrSearchResult {
+            id: 1,
+            media_type: "tv".into(),
+            media_status_code: media,
+            request_status_code: request,
+            ..Default::default()
+        };
+        assert!(requestable(&row(None, None)));
+        assert!(requestable(&row(Some(4), None)), "partial opens the sheet");
+        assert!(!requestable(&row(Some(2), None)));
+        assert!(!requestable(&row(Some(3), None)));
+        assert!(!requestable(&row(Some(5), None)));
+        assert!(!requestable(&row(Some(42), None)));
+        assert!(!requestable(&row(None, Some(42))));
+        assert!(!requestable(&row(None, Some(1))));
+        assert!(!requestable(&row(None, Some(2))));
+        assert!(requestable(&row(None, Some(3))));
+        assert!(requestable(&row(None, Some(4))));
+        assert!(
+            requestable(&row(None, Some(5))),
+            "completed is not availability"
+        );
+        let mut local = row(None, None);
+        local.jellyfin_media_id = Some("jf".into());
+        assert!(!requestable(&local));
+        let mut linked = row(None, None);
+        linked.is_in_library = true;
+        assert!(!requestable(&linked));
+        let legacy = SeerrSearchResult {
+            status: Some("Partially Available".into()),
+            media_type: "movie".into(),
+            ..row(None, None)
+        };
+        assert!(!requestable(&legacy));
     }
 
     #[test]

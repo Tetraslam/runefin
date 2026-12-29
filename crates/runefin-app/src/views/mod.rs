@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod detail;
+pub mod discover;
 pub mod home;
 pub mod library;
 pub mod player;

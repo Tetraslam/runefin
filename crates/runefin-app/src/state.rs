@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
@@ -15,7 +15,8 @@ use runefin_core::config::Config;
 use runefin_core::models::{
     AdminOverview, AudioDeviceInfo, ClipExportRequest, DownloadJob, HomePayload, ItemDetailPayload,
     MediaItem, MediaSegment, PersonPayload, PlaybackSnapshot, QueueEntry, RemoteSearchResult,
-    SeerrSearchResult, SyncPlayGroup, TrackDecision,
+    SeerrCreateRequest, SeerrDetail, SeerrDiscoverPayload, SeerrProfileOption, SeerrRequestItem,
+    SeerrRequestSummary, SeerrSearchResult, SeerrStatus, SyncPlayGroup, TrackDecision,
 };
 use runefin_player::{LoadRequest, PlayerCmd, PlayerEngine};
 
@@ -95,6 +96,7 @@ pub enum Route {
     Player,
     Admin(AdminTab),
     Settings,
+    Discover,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +138,254 @@ pub enum Dialog {
     AudioOutput,
     TrackPicker,
     Shortcuts,
+    SeerrRequest { media_type: String, tmdb_id: i64 },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiscoverTab {
+    #[default]
+    Discover,
+    Requests,
+}
+
+#[allow(dead_code, reason = "used by Discover views in stage 2D")]
+impl DiscoverTab {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Discover => "discover",
+            Self::Requests => "requests",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Discover => "Discover",
+            Self::Requests => "Requests",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code, reason = "used by Discover views in stage 2D")]
+pub enum DiscoverKind {
+    #[default]
+    All,
+    Movies,
+    Shows,
+}
+
+#[allow(dead_code, reason = "used by Discover views in stage 2D")]
+impl DiscoverKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Movies => "Movies",
+            Self::Shows => "Shows",
+        }
+    }
+
+    fn accepts(self, media_type: &str) -> bool {
+        match seerr_kind(media_type) {
+            Some("movie") => matches!(self, Self::All | Self::Movies),
+            Some("tv") => matches!(self, Self::All | Self::Shows),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code, reason = "used by Discover views in stage 2D")]
+pub enum RequestFilter {
+    #[default]
+    All,
+    Active,
+    Available,
+    Mine,
+}
+
+#[allow(dead_code, reason = "used by Requests views in stage 2D")]
+impl RequestFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Active => "Active",
+            Self::Available => "Available",
+            Self::Mine => "Mine",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Active => "active",
+            Self::Available => "available",
+            Self::Mine => "mine",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiscoverFocus {
+    #[default]
+    Grid,
+    Peek,
+    Requests,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DiscoverShelf<'a> {
+    /// One of `0..=3`: Trending, Movies, Shows, Upcoming.
+    pub index: usize,
+    pub section: &'static str,
+    #[allow(dead_code, reason = "used by Discover views in stage 2D")]
+    pub title: &'static str,
+    pub items: Vec<&'a SeerrSearchResult>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscoverAction {
+    Play,
+    OpenLocal(String),
+    Request { media_type: String, tmdb_id: i64 },
+    RequestSeasons { media_type: String, tmdb_id: i64 },
+    ViewRequests { media_type: String, tmdb_id: i64 },
+    Refresh,
+    Retry,
+}
+
+#[allow(dead_code, reason = "used by Discover views in stage 2D")]
+impl DiscoverAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Play => "Play",
+            Self::OpenLocal(_) => "Open in Library",
+            Self::Request { media_type, .. } => {
+                if seerr_kind(media_type) == Some("tv") {
+                    "Request Show…"
+                } else {
+                    "Request Movie"
+                }
+            }
+            Self::RequestSeasons { .. } => "Request more seasons",
+            Self::ViewRequests { .. } => "View in Requests",
+            Self::Refresh => "Refresh",
+            Self::Retry => "Retry",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum DiscoverSelected<'a> {
+    Local(&'a MediaItem),
+    Remote(&'a SeerrSearchResult),
+}
+
+/// The draft behind `Dialog::SeerrRequest`. One App owns one sheet at a time; in-flight writes
+/// are reserved in `DiscoverState::pending_requests`, so closing and reopening never double-posts.
+#[derive(Default)]
+pub struct SeerrRequestSheetState {
+    pub server_id: Option<i32>,
+    pub profile_id: Option<i32>,
+    pub selected_seasons: BTreeSet<i32>,
+    pub submitting: bool,
+    pub error: Option<String>,
+    pub attempt: u64,
+    pub profiles: Vec<SeerrProfileOption>,
+    pub profiles_error: Option<String>,
+    pub detail: Option<SeerrDetail>,
+    /// Seasons were seeded from the first successful detail load and must not be reseeded.
+    pub seeded: bool,
+    pub detail_gen: u64,
+    pub open: bool,
+}
+
+#[allow(dead_code, reason = "used by the request sheet in stage 2D")]
+impl SeerrRequestSheetState {
+    pub fn profile(&self) -> Option<&SeerrProfileOption> {
+        let server = self.server_id?;
+        let profile = self.profile_id?;
+        self.profiles
+            .iter()
+            .find(|p| p.server_id == server && p.profile_id == profile)
+    }
+
+    pub fn select_profile(&mut self, server_id: i32, profile_id: i32) {
+        if !self.submitting
+            && self
+                .profiles
+                .iter()
+                .any(|p| p.server_id == server_id && p.profile_id == profile_id)
+        {
+            self.server_id = Some(server_id);
+            self.profile_id = Some(profile_id);
+        }
+    }
+
+    pub fn allowed_seasons(&self) -> BTreeSet<i32> {
+        self.detail
+            .as_ref()
+            .map(seerr_allowed_seasons)
+            .unwrap_or_default()
+    }
+
+    pub fn toggle_season(&mut self, season: i32) {
+        if self.submitting || !self.allowed_seasons().contains(&season) {
+            return;
+        }
+        if !self.selected_seasons.remove(&season) {
+            self.selected_seasons.insert(season);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct DiscoverState {
+    pub tab: DiscoverTab,
+    pub status: Option<SeerrStatus>,
+    pub status_error: Option<String>,
+    pub payload: Option<SeerrDiscoverPayload>,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub search: SearchBarState,
+    pub search_query_sent: String,
+    pub kind: DiscoverKind,
+    pub missing_only: bool,
+    pub search_local: Vec<MediaItem>,
+    pub search_results: Vec<SeerrSearchResult>,
+    pub search_error: Option<String>,
+    pub search_loading: bool,
+    /// 0 Trending, 1 Movies, 2 Shows, 3 Upcoming.
+    pub shelf: usize,
+    pub col: usize,
+    shelf_cursors: [usize; 4],
+    /// Local archive then Seerr results, as projected by `discover_selected_grid_item`.
+    pub grid_selected: usize,
+    pub peek_open: bool,
+    pub peek_subject: Option<(String, i64)>,
+    pub peek_detail: Option<SeerrDetail>,
+    pub peek_profiles: Vec<SeerrProfileOption>,
+    pub peek_profiles_error: Option<String>,
+    pub peek_error: Option<String>,
+    pub peek_action_btn: usize,
+    pub peek_trail: Vec<(String, i64)>,
+    pub requests: Vec<SeerrRequestItem>,
+    pub requests_error: Option<String>,
+    pub requests_loading: bool,
+    pub request_filter: RequestFilter,
+    pub request_selected: usize,
+    /// 0 inspects the request, 1 activates a verified local target.
+    pub request_action_btn: usize,
+    pub cancel_confirm: HashMap<i64, ConfirmState>,
+    pub focus: DiscoverFocus,
+    pub discover_gen: u64,
+    pub search_gen: u64,
+    pub detail_gen: u64,
+    pub requests_gen: u64,
+    pub pending_requests: HashSet<(String, i64)>,
+    pub(crate) pending_attempts: HashMap<(String, i64), u64>,
+    next_attempt: u64,
+    pub(crate) cancelling: HashSet<i64>,
+    pub(crate) last_request_filter: RequestFilter,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -172,6 +422,155 @@ pub struct AdminForms {
     pub log_content: String,
     pub mal_confirm: ConfirmState,
 }
+
+pub const DISCOVER_SCROLL: &str = "disc-scroll";
+pub const DISCOVER_REQUESTS_SCROLL: &str = "disc-requests-scroll";
+
+/// A verified local Jellyfin ID on a Seerr result, if the daemon matched one.
+pub fn local_id(sr: &SeerrSearchResult) -> Option<&str> {
+    sr.jellyfin_media_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+}
+
+/// Only a missing title with no active or available coverage can start a request. Codes win;
+/// the legacy status string is a fallback for rows that carry neither code.
+pub fn requestable(sr: &SeerrSearchResult) -> bool {
+    if sr.id <= 0
+        || !matches!(sr.media_type.as_str(), "movie" | "tv")
+        || sr.is_in_library
+        || local_id(sr).is_some()
+        || !matches!(sr.request_status_code, None | Some(3..=5))
+    {
+        return false;
+    }
+    match sr.media_status_code {
+        Some(1) => true,
+        Some(4) => sr.media_type == "tv",
+        Some(_) => false,
+        None => match sr.status.as_deref() {
+            None => true,
+            Some(status) => {
+                sr.media_type == "tv" && status.eq_ignore_ascii_case("partially available")
+            }
+        },
+    }
+}
+
+fn seerr_kind(media_type: &str) -> Option<&'static str> {
+    match media_type.trim().to_ascii_lowercase().as_str() {
+        "movie" => Some("movie"),
+        "tv" => Some("tv"),
+        _ => None,
+    }
+}
+
+fn seerr_kind_of_result(sr: &SeerrSearchResult) -> Option<&'static str> {
+    seerr_kind(&sr.media_type)
+}
+
+pub fn discover_shelf_section(index: usize) -> &'static str {
+    match index {
+        0 => "trending",
+        1 => "movies",
+        2 => "tv",
+        _ => "upcoming",
+    }
+}
+
+pub fn discover_shelf_title(index: usize) -> &'static str {
+    match index {
+        0 => "Trending Now",
+        1 => "Popular Movies",
+        2 => "Popular Series",
+        _ => "Upcoming",
+    }
+}
+
+/// The horizontal strip viewport key for a shelf.
+pub fn discover_shelf_viewport(section: &str) -> String {
+    format!("disc-shelf-scroll-{section}")
+}
+
+/// The vertical section target key for a shelf.
+pub fn discover_shelf_section_key(section: &str) -> String {
+    format!("disc-shelf-{section}")
+}
+
+pub fn discover_card_key(section: &str, item: &SeerrSearchResult, part: &str) -> String {
+    let kind = seerr_kind_of_result(item).unwrap_or("unknown");
+    format!("disc:{section}:{kind}:{}:{part}", item.id)
+}
+
+pub fn discover_local_card_key(item: &MediaItem, part: &str) -> String {
+    format!("disc:local:{}:{part}", item.id)
+}
+
+pub fn discover_result_card_key(item: &SeerrSearchResult, part: &str) -> String {
+    let kind = seerr_kind_of_result(item).unwrap_or("unknown");
+    format!("disc:results:{kind}:{}:{part}", item.id)
+}
+
+pub fn discover_request_key(request_id: i64, part: &str) -> String {
+    format!("req:{request_id}:{part}")
+}
+
+/// Regular seasons (>= 1) not yet available or covered by pending/active requests. Declined and
+/// failed history does not block, and any contradictory completion or unknown code stays locked.
+pub fn seerr_allowed_seasons(detail: &SeerrDetail) -> BTreeSet<i32> {
+    if !matches!(detail.media_status, None | Some(1..=5))
+        || detail.requests.iter().any(|r| {
+            !(1..=5).contains(&r.request_status)
+                || (matches!(r.request_status, 1 | 2) && r.seasons.is_empty())
+        })
+        || (matches!(detail.media_status, Some(2 | 3 | 5))
+            && detail.seasons.iter().all(|s| s.media_status.is_none())
+            && !detail
+                .requests
+                .iter()
+                .any(|r| matches!(r.request_status, 1 | 2)))
+    {
+        return BTreeSet::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut duplicates = BTreeSet::new();
+    for season in &detail.seasons {
+        if season.season_number >= 1 && !seen.insert(season.season_number) {
+            duplicates.insert(season.season_number);
+        }
+    }
+    let active = |status: i32, n: i32| {
+        detail
+            .requests
+            .iter()
+            .any(|r| r.request_status == status && r.seasons.contains(&n))
+    };
+    let completed = |n: i32| {
+        detail
+            .requests
+            .iter()
+            .any(|r| r.request_status == 5 && r.seasons.contains(&n))
+    };
+    let mut allowed = BTreeSet::new();
+    for season in &detail.seasons {
+        let n = season.season_number;
+        if n < 1 || duplicates.contains(&n) {
+            continue;
+        }
+        let covered = active(1, n) || active(2, n) || completed(n);
+        let selectable = match season.media_status {
+            Some(1) | None => !covered,
+            Some(5) | Some(4) | Some(3) | Some(2) => false,
+            _ => false,
+        };
+        if selectable {
+            allowed.insert(n);
+        }
+    }
+    allowed
+}
+
+pub type SeerrDetailReply = Box<(SeerrDetail, Vec<SeerrProfileOption>, Option<String>)>;
 
 pub struct App {
     pub config: Config,
@@ -242,6 +641,7 @@ pub struct App {
     pub studio: Option<PersonPayload>,
     pub search_local: Vec<MediaItem>,
     pub search_seerr: Vec<SeerrSearchResult>,
+    pub search_seerr_error: Option<String>,
     pub queue: Vec<QueueEntry>,
     pub downloads: Vec<DownloadJob>,
     pub syncplay_groups: Vec<SyncPlayGroup>,
@@ -253,6 +653,8 @@ pub struct App {
     pub room_results: Vec<MediaItem>,
     pub admin: Option<AdminOverview>,
     pub admin_forms: AdminForms,
+    pub discover: DiscoverState,
+    pub seerr_sheet: SeerrRequestSheetState,
 
     // Artwork cache (off-UI-thread decode via Rune ImageCache)
     pub images: Option<Arc<ImageCache>>,
@@ -360,6 +762,7 @@ impl App {
             studio: None,
             search_local: Vec::new(),
             search_seerr: Vec::new(),
+            search_seerr_error: None,
             queue: Vec::new(),
             downloads: Vec::new(),
             syncplay_groups: Vec::new(),
@@ -371,6 +774,8 @@ impl App {
             room_results: Vec::new(),
             admin: None,
             admin_forms: AdminForms::default(),
+            discover: DiscoverState::default(),
+            seerr_sheet: SeerrRequestSheetState::default(),
             images: None,
             artwork: HashMap::new(),
             artwork_inflight: HashSet::new(),
@@ -646,6 +1051,14 @@ impl App {
         if self.route == Route::Settings && next != Route::Settings {
             self.admin_forms.mal_confirm.disarm();
         }
+        if self.route == Route::Discover && next != Route::Discover {
+            self.discover.discover_gen = self.discover.discover_gen.wrapping_add(1);
+            self.discover.search_gen = self.discover.search_gen.wrapping_add(1);
+            self.discover.detail_gen = self.discover.detail_gen.wrapping_add(1);
+            self.discover.requests_gen = self.discover.requests_gen.wrapping_add(1);
+            self.seerr_sheet.detail_gen = self.seerr_sheet.detail_gen.wrapping_add(1);
+            self.disarm_discover_confirms();
+        }
         self.remember_cursor(&next);
         if self.route == Route::Player && self.playback.active && !self.pip_mode {
             if self.config.playback.pip_on_leave {
@@ -736,10 +1149,1679 @@ impl App {
                 }
             }
             Route::Admin(_) => self.send(DaemonReq::FetchAdminOverview),
-            Route::Player | Route::Settings => {}
+            Route::Discover => {
+                self.discover.error = None;
+                self.load_seerr_discover(false);
+                self.load_seerr_requests();
+                self.send(DaemonReq::FetchSeerrStatus);
+                if restore {
+                    self.refresh_discover_search();
+                    self.refresh_active_peek();
+                }
+            }
+            Route::Settings => self.send(DaemonReq::FetchSeerrStatus),
+            Route::Player => {}
         }
         if restore {
             self.reveal_selection(Duration::ZERO);
+        }
+    }
+
+    // ---- Discover & Seerr ----
+
+    pub fn load_seerr_discover(&mut self, refresh: bool) {
+        self.discover.discover_gen = self.discover.discover_gen.wrapping_add(1);
+        let r#gen = self.discover.discover_gen;
+        self.discover.loading = true;
+        self.discover.error = None;
+        self.send(DaemonReq::FetchSeerrDiscover { refresh, r#gen });
+    }
+
+    pub fn load_seerr_requests(&mut self) {
+        self.discover.requests_gen = self.discover.requests_gen.wrapping_add(1);
+        let r#gen = self.discover.requests_gen;
+        self.discover.requests_loading = true;
+        self.send(DaemonReq::FetchSeerrRequests {
+            filter: "all".into(),
+            take: 50,
+            r#gen,
+        });
+    }
+
+    fn refresh_discover_search(&mut self) {
+        let query = self.discover.search.query().trim().to_owned();
+        if !query.is_empty() && self.route == Route::Discover {
+            self.discover.search_gen = self.discover.search_gen.wrapping_add(1);
+            self.discover.search_loading = true;
+            self.discover.search_query_sent.clone_from(&query);
+            self.send(DaemonReq::FetchSeerrSearch {
+                query,
+                page: 1,
+                r#gen: self.discover.search_gen,
+            });
+        }
+    }
+
+    fn dispatch_discover_search(&mut self, query: &str) {
+        let query = query.trim().to_string();
+        self.discover.search_gen = self.discover.search_gen.wrapping_add(1);
+        let r#gen = self.discover.search_gen;
+        self.discover.search_query_sent = query.clone();
+        self.discover.search_local.clear();
+        self.discover.search_results.clear();
+        self.discover.search_error = None;
+        self.discover.grid_selected = 0;
+        self.discover.search_loading = !query.is_empty();
+        if !query.is_empty() {
+            self.send(DaemonReq::FetchSeerrSearch {
+                query,
+                page: 1,
+                r#gen,
+            });
+        }
+    }
+
+    /// Prefills the Discover editor with a literal query and starts one new search generation.
+    #[allow(
+        dead_code,
+        reason = "used by Library and collection bridges in stage 2D"
+    )]
+    pub fn open_discover_search(&mut self, query: &str) {
+        if self.route != Route::Discover {
+            self.navigate(Route::Discover);
+        }
+        self.discover.tab = DiscoverTab::Discover;
+        self.discover.peek_open = false;
+        self.discover.peek_trail.clear();
+        self.discover.search.open = true;
+        self.discover.search.edit = TextEdit::new(query);
+        self.discover.kind = DiscoverKind::All;
+        self.discover.missing_only = false;
+        self.discover.focus = DiscoverFocus::Grid;
+        self.discover.cancel_confirm.clear();
+        self.dispatch_discover_search(query);
+    }
+
+    pub fn clear_discover_search(&mut self) {
+        self.discover.search.open = false;
+        self.discover.search.edit = TextEdit::new("");
+        self.discover.search_query_sent.clear();
+        self.discover.search_gen = self.discover.search_gen.wrapping_add(1);
+        self.discover.search_local.clear();
+        self.discover.search_results.clear();
+        self.discover.search_error = None;
+        self.discover.search_loading = false;
+        self.discover.kind = DiscoverKind::All;
+        self.discover.missing_only = false;
+        self.discover.grid_selected = 0;
+        self.disarm_discover_confirms();
+    }
+
+    pub fn commit_discover_search(&mut self) {
+        let query = self.discover.search.query().trim().to_string();
+        if query.is_empty() {
+            if !self.discover.search_query_sent.is_empty()
+                || !self.discover.search_local.is_empty()
+                || !self.discover.search_results.is_empty()
+            {
+                self.dispatch_discover_search("");
+            }
+        } else if query != self.discover.search_query_sent
+            || (self.discover.search_error.is_some() && self.discover.search_results.is_empty())
+        {
+            self.dispatch_discover_search(&query);
+        }
+        self.discover.search.open = false;
+        self.discover.focus = DiscoverFocus::Grid;
+    }
+
+    pub fn set_discover_tab(&mut self, tab: DiscoverTab) {
+        if self.discover.tab == tab {
+            return;
+        }
+        self.discover.tab = tab;
+        self.disarm_discover_confirms();
+        match tab {
+            DiscoverTab::Requests => {
+                self.discover.focus = DiscoverFocus::Requests;
+                if self.route == Route::Discover && !self.discover.requests_loading {
+                    self.load_seerr_requests();
+                }
+            }
+            DiscoverTab::Discover => {
+                if self.discover.focus == DiscoverFocus::Requests {
+                    self.discover.focus = DiscoverFocus::Grid;
+                }
+            }
+        }
+    }
+
+    pub fn set_request_filter(&mut self, filter: RequestFilter) {
+        self.discover.request_filter = filter;
+        self.discover.last_request_filter = filter;
+        self.discover.request_selected = 0;
+        self.discover.focus = DiscoverFocus::Requests;
+        self.disarm_discover_confirms();
+    }
+
+    pub fn disarm_discover_confirms(&mut self) {
+        self.discover.request_action_btn = 0;
+        for state in self.discover.cancel_confirm.values_mut() {
+            state.disarm();
+        }
+        self.discover.cancel_confirm.clear();
+    }
+
+    pub fn discover_search_active(&self) -> bool {
+        !self.discover.search.query().trim().is_empty()
+    }
+
+    fn discover_missing_ok(&self, sr: &SeerrSearchResult) -> bool {
+        if !self.discover.missing_only {
+            return true;
+        }
+        if sr.is_in_library
+            || sr
+                .jellyfin_media_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+        {
+            return false;
+        }
+        sr.media_status_code != Some(5)
+    }
+
+    fn discover_result_visible(&self, sr: &SeerrSearchResult) -> bool {
+        seerr_kind_of_result(sr).is_some()
+            && sr.id > 0
+            && self.discover.kind.accepts(&sr.media_type)
+            && self.discover_missing_ok(sr)
+    }
+
+    fn discover_shelf_items(&self, index: usize) -> Vec<&SeerrSearchResult> {
+        let Some(payload) = &self.discover.payload else {
+            return Vec::new();
+        };
+        let raw: Vec<&SeerrSearchResult> = match index {
+            0 => payload.trending.iter().collect(),
+            1 => payload.movies.iter().collect(),
+            2 => payload.tv.iter().collect(),
+            _ => {
+                let mut out = Vec::new();
+                let mut i = 0;
+                loop {
+                    let mut any = false;
+                    if let Some(item) = payload.upcoming_movies.get(i) {
+                        out.push(item);
+                        any = true;
+                    }
+                    if let Some(item) = payload.upcoming_tv.get(i) {
+                        out.push(item);
+                        any = true;
+                    }
+                    if !any {
+                        break;
+                    }
+                    i += 1;
+                }
+                out
+            }
+        };
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for sr in raw {
+            let Some(kind) = seerr_kind_of_result(sr) else {
+                continue;
+            };
+            if sr.id <= 0 {
+                continue;
+            }
+            if !seen.insert((kind, sr.id)) {
+                continue;
+            }
+            if self.discover.kind.accepts(&sr.media_type) && self.discover_missing_ok(sr) {
+                items.push(sr);
+            }
+        }
+        items
+    }
+
+    /// Shelves that survive the current kind/missing filters, in display order. Empty while a
+    /// search query is active because results replace the shelves.
+    pub fn discover_visible_shelves(&self) -> Vec<DiscoverShelf<'_>> {
+        if self.discover_search_active() {
+            return Vec::new();
+        }
+        (0..=3)
+            .filter_map(|index| {
+                let items = self.discover_shelf_items(index);
+                (!items.is_empty()).then(|| DiscoverShelf {
+                    index,
+                    section: discover_shelf_section(index),
+                    title: discover_shelf_title(index),
+                    items,
+                })
+            })
+            .collect()
+    }
+
+    pub fn discover_filtered_results(&self) -> Vec<&SeerrSearchResult> {
+        let local = self.discover_filtered_local();
+        self.discover
+            .search_results
+            .iter()
+            .filter(|sr| {
+                self.discover_result_visible(sr)
+                    && !local_id(sr).is_some_and(|id| local.iter().any(|item| item.id == id))
+            })
+            .collect()
+    }
+
+    pub fn discover_filtered_local(&self) -> Vec<&MediaItem> {
+        if self.discover.missing_only {
+            return Vec::new();
+        }
+        self.discover
+            .search_local
+            .iter()
+            .filter(|item| {
+                if item.id.trim().is_empty() {
+                    return false;
+                }
+                let kind = item.item_type.to_ascii_lowercase();
+                match kind.as_str() {
+                    "movie" | "film" => {
+                        matches!(self.discover.kind, DiscoverKind::All | DiscoverKind::Movies)
+                    }
+                    "series" | "tv" | "show" => {
+                        matches!(self.discover.kind, DiscoverKind::All | DiscoverKind::Shows)
+                    }
+                    _ => false,
+                }
+            })
+            .collect()
+    }
+
+    fn request_active(row: &SeerrRequestItem) -> bool {
+        matches!(row.request_status, 1 | 2) && row.media_status != Some(5)
+    }
+
+    fn request_matches_filter(&self, row: &SeerrRequestItem, filter: RequestFilter) -> bool {
+        match filter {
+            RequestFilter::All => true,
+            RequestFilter::Active => Self::request_active(row),
+            RequestFilter::Available => row.media_status == Some(5),
+            RequestFilter::Mine => {
+                let Some(uid) = self.discover.status.as_ref().and_then(|s| s.seerr_user_id) else {
+                    return false;
+                };
+                row.requested_by_id == Some(uid)
+            }
+        }
+    }
+
+    /// Loaded requests in server order, narrowed to the active filter. Counts are only ever over
+    /// these loaded rows; nothing infers a global total.
+    pub fn discover_filtered_requests(&self) -> Vec<SeerrRequestItem> {
+        let filter = self.discover.request_filter;
+        self.discover
+            .requests
+            .iter()
+            .filter(|row| self.request_matches_filter(row, filter))
+            .cloned()
+            .collect()
+    }
+
+    pub fn discover_active_count(&self) -> usize {
+        self.discover
+            .requests
+            .iter()
+            .filter(|row| Self::request_active(row))
+            .count()
+    }
+
+    fn discover_request_count(&self, filter: RequestFilter) -> usize {
+        self.discover
+            .requests
+            .iter()
+            .filter(|row| self.request_matches_filter(row, filter))
+            .count()
+    }
+
+    pub fn discover_selected_result_request(&self) -> Option<SeerrRequestItem> {
+        self.discover
+            .requests
+            .iter()
+            .filter(|row| self.request_matches_filter(row, self.discover.request_filter))
+            .nth(self.discover.request_selected)
+            .cloned()
+    }
+
+    pub fn discover_selected_grid_item(&self) -> Option<DiscoverSelected<'_>> {
+        let local = self.discover_filtered_local();
+        let remote = self.discover_filtered_results();
+        let total = local.len() + remote.len();
+        if total == 0 {
+            return None;
+        }
+        let at = self.discover.grid_selected.min(total - 1);
+        if at < local.len() {
+            Some(DiscoverSelected::Local(local[at]))
+        } else {
+            Some(DiscoverSelected::Remote(remote[at - local.len()]))
+        }
+    }
+
+    fn discover_selected_shelf(&self) -> Option<DiscoverShelf<'_>> {
+        let shelves = self.discover_visible_shelves();
+        shelves
+            .iter()
+            .find(|s| s.index == self.discover.shelf)
+            .or_else(|| {
+                shelves
+                    .iter()
+                    .min_by_key(|s| s.index.abs_diff(self.discover.shelf))
+            })
+            .cloned()
+    }
+
+    pub fn discover_selected_shelf_item(&self) -> Option<&SeerrSearchResult> {
+        let shelf = self.discover_selected_shelf()?;
+        shelf
+            .items
+            .get(self.discover.col.min(shelf.items.len().saturating_sub(1)))
+            .copied()
+    }
+
+    fn discover_selected_subject(&self) -> Option<(String, i64)> {
+        if self.discover.tab == DiscoverTab::Requests {
+            let row = self.discover_selected_result_request()?;
+            let kind = seerr_kind(&row.media_type)?;
+            return (row.tmdb_id > 0).then(|| (kind.to_string(), row.tmdb_id));
+        }
+        if self.discover_search_active() {
+            let sr = match self.discover_selected_grid_item()? {
+                DiscoverSelected::Remote(sr) => sr,
+                DiscoverSelected::Local(item) => self
+                    .discover
+                    .search_results
+                    .iter()
+                    .find(|sr| local_id(sr) == Some(item.id.as_str()))?,
+            };
+            let kind = seerr_kind_of_result(sr)?;
+            return (sr.id > 0).then(|| (kind.to_string(), sr.id));
+        }
+        let sr = self.discover_selected_shelf_item()?;
+        let kind = seerr_kind_of_result(sr)?;
+        (sr.id > 0).then(|| (kind.to_string(), sr.id))
+    }
+
+    fn reconcile_discover_selection(&mut self) {
+        if !self.discover_search_active() {
+            let (index, len) = self
+                .discover_selected_shelf()
+                .map_or((0, 0), |s| (s.index, s.items.len()));
+            self.discover.shelf = index;
+            self.discover.col = self.discover.col.min(len.saturating_sub(1));
+        }
+        let total = self.discover_filtered_local().len() + self.discover_filtered_results().len();
+        self.discover.grid_selected = if total == 0 {
+            0
+        } else {
+            self.discover.grid_selected.min(total - 1)
+        };
+        let requests = self.discover_request_count(self.discover.request_filter);
+        self.discover.request_selected = if requests == 0 {
+            0
+        } else {
+            self.discover.request_selected.min(requests - 1)
+        };
+    }
+
+    /// Whether Peek has room to dock beside the grid, per the breakpoint ledger.
+    pub fn discover_peek_docked(&self) -> bool {
+        if !self.discover.peek_open || self.discover.peek_subject.is_none() {
+            return false;
+        }
+        let rail = if self.sidebar.open && self.win_w >= crate::COMPACT_W {
+            self.sidebar.width
+        } else {
+            0.0
+        };
+        let sheet = self.win_w - rail - 16.0;
+        self.win_w >= 1040.0 && sheet >= 756.0
+    }
+
+    pub fn discover_grid_cols(&self) -> usize {
+        let rail = if self.sidebar.open && self.win_w >= crate::COMPACT_W {
+            self.sidebar.width
+        } else {
+            0.0
+        };
+        let sheet = self.win_w - rail - 16.0;
+        let reserved = if self.discover_peek_docked() {
+            356.0
+        } else {
+            0.0
+        };
+        let inner = (sheet - reserved - 48.0).max(260.0);
+        ((inner / 176.0).floor() as usize).clamp(2, 7)
+    }
+
+    /// Actions for the open Peek subject, resolved from one ordered list. Rendering, focus and
+    /// dispatch all share this evidence so a stale action never fires.
+    pub fn discover_peek_actions(&self) -> Vec<DiscoverAction> {
+        let Some((media_type, tmdb_id)) = self.discover.peek_subject.clone() else {
+            return Vec::new();
+        };
+        let Some(kind) = seerr_kind(&media_type) else {
+            return Vec::new();
+        };
+        if let Some(detail) = &self.discover.peek_detail {
+            if detail.id != tmdb_id || seerr_kind(&detail.media_type) != Some(kind) {
+                // A late reply for another title never supplies this Peek's actions.
+                return Vec::new();
+            }
+            return discover_actions_for_detail(detail, kind, tmdb_id);
+        }
+        if self.discover.peek_error.is_some() {
+            vec![DiscoverAction::Retry]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn sync_discover_peek(&mut self) {
+        if !self.discover.peek_open {
+            return;
+        }
+        let Some(subject) = self.discover_selected_subject() else {
+            self.discover.peek_subject = None;
+            self.discover.peek_detail = None;
+            self.discover.peek_trail.clear();
+            return;
+        };
+        if self.discover.peek_subject.as_ref() == Some(&subject) {
+            return;
+        }
+        self.discover.peek_subject = Some(subject);
+        self.discover.peek_trail.clear();
+        self.fetch_discover_peek_detail();
+    }
+
+    fn open_discover_peek_root(&mut self, media_type: &str, tmdb_id: i64) {
+        let Some(kind) = seerr_kind(media_type) else {
+            return;
+        };
+        if tmdb_id <= 0 {
+            return;
+        }
+        let subject = (kind.to_string(), tmdb_id);
+        if self.discover.peek_subject.as_ref() == Some(&subject) {
+            self.discover.peek_action_btn = self
+                .discover
+                .peek_action_btn
+                .min(self.discover_peek_actions().len().saturating_sub(1));
+        } else {
+            self.discover.peek_subject = Some(subject);
+            self.discover.peek_trail.clear();
+            self.fetch_discover_peek_detail();
+        }
+        self.discover.peek_open = true;
+        self.discover.focus = DiscoverFocus::Peek;
+    }
+
+    /// Follows a related title inside Peek, keeping the previous subject on the trail.
+    #[allow(dead_code, reason = "used by Peek similar cards in stage 2D")]
+    pub fn show_discover_peek_subject(&mut self, media_type: &str, tmdb_id: i64) {
+        let Some(kind) = seerr_kind(media_type) else {
+            return;
+        };
+        if tmdb_id <= 0 {
+            return;
+        }
+        let subject = (kind.to_string(), tmdb_id);
+        if self.discover.peek_subject.as_ref() == Some(&subject) {
+            return;
+        }
+        if let Some(prev) = self.discover.peek_subject.take() {
+            self.discover.peek_trail.push(prev);
+        }
+        self.discover.peek_subject = Some(subject);
+        self.discover.peek_open = true;
+        self.discover.focus = DiscoverFocus::Peek;
+        self.fetch_discover_peek_detail();
+    }
+
+    fn fetch_discover_peek_detail(&mut self) {
+        let Some((media_type, tmdb_id)) = self.discover.peek_subject.clone() else {
+            return;
+        };
+        let Some(kind) = seerr_kind(&media_type) else {
+            return;
+        };
+        // Peek and the sheet share a wire response. Never issue the same generation to both.
+        self.discover.detail_gen = self
+            .discover
+            .detail_gen
+            .max(self.seerr_sheet.detail_gen)
+            .wrapping_add(1);
+        let r#gen = self.discover.detail_gen;
+        self.discover.peek_detail = None;
+        self.discover.peek_profiles.clear();
+        self.discover.peek_profiles_error = None;
+        self.discover.peek_error = None;
+        self.discover.peek_action_btn = 0;
+        self.send(DaemonReq::FetchSeerrDetail {
+            media_type: kind.to_string(),
+            tmdb_id,
+            r#gen,
+        });
+    }
+
+    pub fn toggle_discover_peek(&mut self) {
+        if self.discover.peek_open {
+            self.discover.peek_open = false;
+            if self.discover.focus == DiscoverFocus::Peek {
+                self.discover.focus = if self.discover.tab == DiscoverTab::Requests {
+                    DiscoverFocus::Requests
+                } else {
+                    DiscoverFocus::Grid
+                };
+            }
+            return;
+        }
+        self.discover.peek_open = true;
+        self.discover.focus = DiscoverFocus::Peek;
+        self.discover.peek_action_btn = 0;
+        if self.discover.tab == DiscoverTab::Requests {
+            if let Some(row) = self.discover_selected_result_request() {
+                self.open_discover_peek_root(&row.media_type, row.tmdb_id);
+            }
+        } else {
+            self.sync_discover_peek();
+        }
+    }
+
+    fn queue_reveal(
+        &mut self,
+        viewport: String,
+        target: String,
+        horizontal: bool,
+        lead: f32,
+        trail: f32,
+        align_start: bool,
+    ) {
+        self.push_reveal(ScrollReveal {
+            viewport,
+            target,
+            horizontal,
+            lead,
+            trail,
+            align_start,
+            not_before: Instant::now(),
+            tries: 3,
+        });
+    }
+
+    fn queue_discover_shelf_vertical(&mut self) -> Option<&'static str> {
+        let section = self.discover_selected_shelf()?.section;
+        self.queue_reveal(
+            DISCOVER_SCROLL.into(),
+            discover_shelf_section_key(section),
+            false,
+            30.0,
+            0.0,
+            true,
+        );
+        Some(section)
+    }
+
+    fn queue_discover_vertical(&mut self) {
+        if self.discover.tab == DiscoverTab::Requests {
+            if let Some(row) = self.discover_selected_result_request() {
+                self.queue_reveal(
+                    DISCOVER_REQUESTS_SCROLL.into(),
+                    discover_request_key(row.id, "row"),
+                    false,
+                    22.0,
+                    22.0,
+                    false,
+                );
+            }
+            return;
+        }
+        if self.discover.focus == DiscoverFocus::Peek {
+            return;
+        }
+        if self.discover_search_active() {
+            match self.discover_selected_grid_item() {
+                Some(DiscoverSelected::Local(item)) => self.queue_reveal(
+                    DISCOVER_SCROLL.into(),
+                    discover_local_card_key(item, "card"),
+                    false,
+                    22.0,
+                    22.0,
+                    false,
+                ),
+                Some(DiscoverSelected::Remote(item)) => self.queue_reveal(
+                    DISCOVER_SCROLL.into(),
+                    discover_result_card_key(item, "card"),
+                    false,
+                    22.0,
+                    22.0,
+                    false,
+                ),
+                None => {}
+            }
+        } else if self.queue_discover_shelf_vertical().is_some()
+            && self.discover.col > 0
+            && let Some(shelf) = self.discover_selected_shelf()
+            && let Some(item) = shelf
+                .items
+                .get(self.discover.col.min(shelf.items.len().saturating_sub(1)))
+        {
+            self.queue_reveal(
+                discover_shelf_viewport(shelf.section),
+                discover_card_key(shelf.section, item, "card"),
+                true,
+                28.0,
+                28.0,
+                false,
+            );
+        }
+    }
+
+    fn reveal_discover_selection(&mut self, _delay: Duration) {
+        self.queue_discover_vertical();
+        if self.discover.tab == DiscoverTab::Discover
+            && !self.discover_search_active()
+            && self.discover.focus != DiscoverFocus::Peek
+            && self.discover.col == 0
+            && let Some(shelf) = self.discover_selected_shelf()
+        {
+            self.scroll_target_pending = Some((discover_shelf_viewport(shelf.section), 0.0, 0.0));
+        }
+    }
+
+    fn queue_shelf_card_reveal(&mut self, tx: &mut Tx) {
+        let Some(shelf) = self.discover_selected_shelf() else {
+            return;
+        };
+        let viewport = discover_shelf_viewport(shelf.section);
+        let at = self.discover.col.min(shelf.items.len().saturating_sub(1));
+        if at == 0 {
+            self.scroll_reveals
+                .retain(|r| r.viewport != viewport || !r.horizontal);
+            tx.scroll_to_with(viewport, 0.0, 0.0, motion::SNAPPY);
+            return;
+        }
+        if let Some(item) = shelf.items.get(at) {
+            self.queue_reveal(
+                viewport,
+                discover_card_key(shelf.section, item, "card"),
+                true,
+                28.0,
+                28.0,
+                false,
+            );
+        }
+    }
+
+    pub fn move_discover(&mut self, dx: isize, dy: isize, tx: &mut Tx) -> bool {
+        if self.route != Route::Discover || (dx == 0 && dy == 0) {
+            return false;
+        }
+        if self.discover.focus == DiscoverFocus::Peek {
+            return self.move_discover_peek(dx, dy);
+        }
+        if self.discover.tab == DiscoverTab::Requests {
+            return self.move_discover_requests(dx, dy);
+        }
+        if self.discover.focus == DiscoverFocus::Requests {
+            self.discover.focus = DiscoverFocus::Grid;
+        }
+        if self.discover_search_active() {
+            self.move_discover_grid(dx, dy)
+        } else {
+            self.move_discover_shelves(dx, dy, tx)
+        }
+    }
+
+    fn move_discover_peek(&mut self, dx: isize, dy: isize) -> bool {
+        let count = self.discover_peek_actions().len();
+        if dx < 0 && self.discover.peek_action_btn == 0 {
+            let docked = self.discover_peek_docked();
+            self.discover.focus = if self.discover.tab == DiscoverTab::Requests {
+                DiscoverFocus::Requests
+            } else {
+                DiscoverFocus::Grid
+            };
+            if !docked {
+                self.discover.peek_open = false;
+            }
+            return true;
+        }
+        if count > 0 {
+            let next = (self.discover.peek_action_btn as isize + dx + dy)
+                .clamp(0, (count - 1) as isize) as usize;
+            self.discover.peek_action_btn = next;
+            return true;
+        }
+        false
+    }
+
+    fn move_discover_requests(&mut self, dx: isize, dy: isize) -> bool {
+        let list = self.discover_filtered_requests();
+        if list.is_empty() {
+            return false;
+        }
+        let cur = self.discover.request_selected.min(list.len() - 1);
+        if dx != 0 {
+            self.disarm_discover_confirms();
+            if dx > 0
+                && list[cur]
+                    .jellyfin_media_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+            {
+                self.discover.request_action_btn = 1;
+            }
+            return true;
+        }
+        let next = (cur as isize + dy).clamp(0, (list.len() - 1) as isize) as usize;
+        if next == cur {
+            return true;
+        }
+        self.discover.request_selected = next;
+        self.disarm_discover_confirms();
+        self.queue_discover_vertical();
+        true
+    }
+
+    fn move_discover_grid(&mut self, dx: isize, dy: isize) -> bool {
+        let local_len = self.discover_filtered_local().len();
+        let remote_len = self.discover_filtered_results().len();
+        let total = local_len + remote_len;
+        if total == 0 {
+            return false;
+        }
+        let cols = self.discover_grid_cols().max(1);
+        let local_rows = local_len.div_ceil(cols);
+        let remote_rows = remote_len.div_ceil(cols);
+        let total_rows = local_rows + remote_rows;
+        let at = self.discover.grid_selected.min(total - 1);
+        let (row, col) = if at < local_len {
+            (at / cols, at % cols)
+        } else {
+            let j = at - local_len;
+            (local_rows + j / cols, j % cols)
+        };
+        let row_index = |r: usize, c: usize| -> Option<usize> {
+            if r < local_rows {
+                let start = r * cols;
+                let end = ((r + 1) * cols).min(local_len);
+                (start < end).then(|| start + c.min(end - start - 1))
+            } else {
+                let rr = r - local_rows;
+                let start = rr * cols;
+                let end = ((rr + 1) * cols).min(remote_len);
+                (start < end).then(|| local_len + start + c.min(end - start - 1))
+            }
+        };
+        let next = if dx != 0 {
+            let Some(lo) = row_index(row, 0) else {
+                return false;
+            };
+            let hi = if row < local_rows {
+                ((row + 1) * cols).min(local_len) - 1
+            } else {
+                let rr = row - local_rows;
+                local_len + ((rr + 1) * cols).min(remote_len) - 1
+            };
+            let candidate = (at as isize + dx).clamp(lo as isize, hi as isize) as usize;
+            if dx > 0 && at == hi && self.discover_peek_docked() {
+                self.discover.focus = DiscoverFocus::Peek;
+                self.discover.peek_action_btn = 0;
+                return true;
+            }
+            candidate
+        } else {
+            let target_row = (row as isize + dy).clamp(0, (total_rows - 1) as isize) as usize;
+            row_index(target_row, col).unwrap_or(at)
+        };
+        if next == at {
+            return true;
+        }
+        self.discover.grid_selected = next;
+        self.queue_discover_vertical();
+        self.sync_discover_peek();
+        true
+    }
+
+    fn move_discover_shelves(&mut self, dx: isize, dy: isize, tx: &mut Tx) -> bool {
+        let shelves = self.discover_visible_shelves();
+        if shelves.is_empty() {
+            return false;
+        }
+        let pos = shelves
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, shelf)| shelf.index.abs_diff(self.discover.shelf))
+            .map_or(0, |(i, _)| i);
+        let next = (pos as isize + dy).clamp(0, shelves.len() as isize - 1) as usize;
+        let index = shelves[next].index;
+        let last = shelves[next].items.len() - 1;
+        self.discover.shelf_cursors[shelves[pos].index] = self.discover.col;
+        self.discover.shelf = index;
+        self.discover.col = self.discover.shelf_cursors[index]
+            .saturating_add_signed(dx)
+            .min(last);
+        if dy != 0 {
+            self.queue_discover_shelf_vertical();
+        }
+        self.queue_shelf_card_reveal(tx);
+        self.sync_discover_peek();
+        true
+    }
+
+    pub fn activate_discover(&mut self, play: bool, tx: &mut Tx) -> bool {
+        if self.route != Route::Discover {
+            return false;
+        }
+        if self.discover.focus == DiscoverFocus::Peek {
+            return self.activate_discover_peek(play, tx);
+        }
+        if self.discover.tab == DiscoverTab::Requests {
+            let Some(row) = self.discover_selected_result_request() else {
+                return false;
+            };
+            if play || (self.discover.request_action_btn == 1 && row.jellyfin_media_id.is_some()) {
+                return self.activate_request_target(&row, tx);
+            }
+            // Enter inspects the typed subject in Peek.
+            self.open_discover_peek_root(&row.media_type, row.tmdb_id);
+            return true;
+        }
+        if self.discover_search_active() {
+            match self.discover_selected_grid_item() {
+                Some(DiscoverSelected::Local(item)) => {
+                    if play && item.item_type.eq_ignore_ascii_case("movie") {
+                        self.play_item(item.id.clone(), None);
+                    } else {
+                        self.navigate(Route::Detail(item.id.clone()));
+                    }
+                    true
+                }
+                Some(DiscoverSelected::Remote(sr)) => {
+                    self.activate_seerr_result(&sr.clone(), play, tx)
+                }
+                None => false,
+            }
+        } else {
+            let Some(sr) = self.discover_selected_shelf_item() else {
+                return false;
+            };
+            self.activate_seerr_result(&sr.clone(), play, tx)
+        }
+    }
+
+    fn activate_discover_peek(&mut self, play: bool, tx: &mut Tx) -> bool {
+        let actions = self.discover_peek_actions();
+        let action = if play {
+            actions
+                .iter()
+                .find(|a| matches!(a, DiscoverAction::Play | DiscoverAction::OpenLocal(_)))
+                .or_else(|| actions.get(self.discover.peek_action_btn))
+        } else {
+            actions.get(self.discover.peek_action_btn)
+        };
+        let Some(action) = action.cloned() else {
+            return false;
+        };
+        match action {
+            DiscoverAction::Play => {
+                let Some(local) = self
+                    .discover
+                    .peek_detail
+                    .as_ref()
+                    .and_then(|d| d.jellyfin_media_id.clone())
+                else {
+                    return false;
+                };
+                self.play_item(local, None);
+                true
+            }
+            DiscoverAction::OpenLocal(id) => {
+                self.navigate(Route::Detail(id));
+                true
+            }
+            DiscoverAction::Request {
+                media_type,
+                tmdb_id,
+            }
+            | DiscoverAction::RequestSeasons {
+                media_type,
+                tmdb_id,
+            } => {
+                self.open_seerr_request_sheet(&media_type, tmdb_id);
+                true
+            }
+            DiscoverAction::ViewRequests {
+                media_type,
+                tmdb_id,
+            } => self.view_seerr_in_requests(&media_type, tmdb_id, tx),
+            DiscoverAction::Refresh | DiscoverAction::Retry => {
+                self.fetch_discover_peek_detail();
+                true
+            }
+        }
+    }
+
+    fn activate_seerr_result(&mut self, sr: &SeerrSearchResult, play: bool, tx: &mut Tx) -> bool {
+        let Some(kind) = seerr_kind_of_result(sr) else {
+            return false;
+        };
+        if sr.id <= 0 {
+            return false;
+        }
+        if let Some(local) = sr
+            .jellyfin_media_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            if play && kind == "movie" {
+                self.play_item(local.to_string(), None);
+            } else {
+                self.navigate(Route::Detail(local.to_string()));
+            }
+            return true;
+        }
+        let active = matches!(sr.media_status_code, Some(2 | 3))
+            || matches!(sr.request_status_code, Some(1 | 2));
+        if active {
+            return self.view_seerr_in_requests(kind, sr.id, tx);
+        }
+        if requestable(sr) {
+            self.open_seerr_request_sheet(kind, sr.id);
+            return true;
+        }
+        self.open_discover_peek_root(kind, sr.id);
+        true
+    }
+
+    fn activate_request_target(&mut self, row: &SeerrRequestItem, _tx: &mut Tx) -> bool {
+        let Some(kind) = seerr_kind(&row.media_type) else {
+            return false;
+        };
+        if let Some(local) = row
+            .jellyfin_media_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            if kind == "movie" {
+                self.play_item(local.to_string(), None);
+            } else {
+                self.navigate(Route::Detail(local.to_string()));
+            }
+            return true;
+        }
+        if row.media_status == Some(5)
+            || row.request_status == 5
+            || (matches!(row.request_status, 1 | 2) && row.media_status != Some(5))
+        {
+            self.open_discover_peek_root(kind, row.tmdb_id);
+            return true;
+        }
+        if matches!(row.media_status, None | Some(1) | Some(4)) {
+            self.open_seerr_request_sheet(kind, row.tmdb_id);
+            return true;
+        }
+        self.open_discover_peek_root(kind, row.tmdb_id);
+        true
+    }
+
+    fn view_seerr_in_requests(&mut self, media_type: &str, tmdb_id: i64, tx: &mut Tx) -> bool {
+        let Some(kind) = seerr_kind(media_type) else {
+            return false;
+        };
+        self.discover.tab = DiscoverTab::Requests;
+        self.discover.focus = DiscoverFocus::Requests;
+        self.disarm_discover_confirms();
+        let matches =
+            |r: &SeerrRequestItem| r.tmdb_id == tmdb_id && seerr_kind(&r.media_type) == Some(kind);
+        let filtered = self.discover_filtered_requests();
+        if let Some(pos) = filtered.iter().position(matches) {
+            self.discover.request_selected = pos;
+            self.queue_discover_vertical();
+            return true;
+        }
+        if let Some(row) = self.discover.requests.iter().find(|r| matches(r)).cloned() {
+            if self.discover.request_filter != RequestFilter::All {
+                self.discover.request_filter = RequestFilter::All;
+                self.discover.last_request_filter = RequestFilter::All;
+            }
+            let filtered = self.discover_filtered_requests();
+            self.discover.request_selected =
+                filtered.iter().position(|r| r.id == row.id).unwrap_or(0);
+            self.queue_discover_vertical();
+            return true;
+        }
+        self.load_seerr_requests();
+        self.toast(
+            "title is not in the loaded requests yet",
+            Some("Refreshing requests…".into()),
+            tx,
+        );
+        true
+    }
+
+    pub fn discover_back(&mut self, tx: &mut Tx) -> bool {
+        if self.route != Route::Discover {
+            return false;
+        }
+        let _ = tx;
+        if self.discover.cancel_confirm.values().any(|s| s.is_armed()) {
+            self.disarm_discover_confirms();
+            return true;
+        }
+        if self.discover.tab == DiscoverTab::Discover {
+            let search_active = self.discover.search.is_active()
+                || !self.discover.search_query_sent.is_empty()
+                || self.discover.kind != DiscoverKind::All
+                || self.discover.missing_only;
+            if search_active {
+                self.clear_discover_search();
+                return true;
+            }
+        } else if self.discover.request_filter != RequestFilter::All {
+            self.set_request_filter(RequestFilter::All);
+            return true;
+        }
+        if self.discover.focus == DiscoverFocus::Peek {
+            if let Some(prev) = self.discover.peek_trail.pop() {
+                self.discover.peek_subject = Some(prev);
+                self.fetch_discover_peek_detail();
+                return true;
+            }
+            let docked = self.discover_peek_docked();
+            self.discover.focus = if self.discover.tab == DiscoverTab::Requests {
+                DiscoverFocus::Requests
+            } else {
+                DiscoverFocus::Grid
+            };
+            if !docked {
+                self.discover.peek_open = false;
+            }
+            return true;
+        }
+        if self.discover.tab == DiscoverTab::Discover
+            && self.discover.peek_open
+            && !self.discover_peek_docked()
+        {
+            self.discover.peek_open = false;
+            return true;
+        }
+        false
+    }
+
+    // ---- Seerr request sheet ----
+
+    pub fn open_seerr_request_sheet(&mut self, media_type: &str, tmdb_id: i64) {
+        let Some(kind) = seerr_kind(media_type) else {
+            return;
+        };
+        if tmdb_id <= 0 {
+            return;
+        }
+        let key = (kind.to_string(), tmdb_id);
+        let pending = self.discover.pending_requests.contains(&key);
+        let previous_gen = self.seerr_sheet.detail_gen.max(self.discover.detail_gen);
+        let sheet = SeerrRequestSheetState {
+            // A reopened sheet observes the reservation but does not own its completion.
+            attempt: 0,
+            detail_gen: previous_gen.wrapping_add(1),
+            open: true,
+            submitting: pending,
+            ..Default::default()
+        };
+        self.seerr_sheet = sheet;
+        self.dialog = Some(Dialog::SeerrRequest {
+            media_type: kind.to_string(),
+            tmdb_id,
+        });
+        self.send(DaemonReq::FetchSeerrDetail {
+            media_type: kind.to_string(),
+            tmdb_id,
+            r#gen: self.seerr_sheet.detail_gen,
+        });
+    }
+
+    pub fn refresh_seerr_sheet_detail(&mut self) {
+        if !self.seerr_sheet.open {
+            return;
+        }
+        let Some(Dialog::SeerrRequest {
+            media_type,
+            tmdb_id,
+        }) = self.dialog.clone()
+        else {
+            return;
+        };
+        let Some(kind) = seerr_kind(&media_type) else {
+            return;
+        };
+        self.seerr_sheet.detail_gen = self
+            .seerr_sheet
+            .detail_gen
+            .max(self.discover.detail_gen)
+            .wrapping_add(1);
+        let r#gen = self.seerr_sheet.detail_gen;
+        self.send(DaemonReq::FetchSeerrDetail {
+            media_type: kind.to_string(),
+            tmdb_id,
+            r#gen,
+        });
+    }
+
+    fn apply_sheet_detail(&mut self, result: Result<SeerrDetailReply, String>) {
+        match result {
+            Ok(boxed) => {
+                let (detail, profiles, profiles_error) = *boxed;
+                let is_tv = matches!(
+                    &self.dialog,
+                    Some(Dialog::SeerrRequest { media_type, .. })
+                        if seerr_kind(media_type) == Some("tv")
+                );
+                let was_load_failed =
+                    self.seerr_sheet.error.is_some() && self.seerr_sheet.detail.is_none();
+                let eligible = if is_tv {
+                    seerr_allowed_seasons(&detail)
+                } else {
+                    BTreeSet::new()
+                };
+                let keep = self
+                    .seerr_sheet
+                    .server_id
+                    .zip(self.seerr_sheet.profile_id)
+                    .filter(|(s, p)| {
+                        profiles
+                            .iter()
+                            .any(|o| o.server_id == *s && o.profile_id == *p)
+                    });
+                let picked = keep.or_else(|| {
+                    let defaults: Vec<_> = profiles.iter().filter(|p| p.is_default).collect();
+                    (defaults.len() == 1).then(|| (defaults[0].server_id, defaults[0].profile_id))
+                });
+                self.seerr_sheet.server_id = picked.map(|p| p.0);
+                self.seerr_sheet.profile_id = picked.map(|p| p.1);
+                if !self.seerr_sheet.seeded {
+                    self.seerr_sheet.selected_seasons = eligible.clone();
+                    self.seerr_sheet.seeded = true;
+                } else {
+                    self.seerr_sheet
+                        .selected_seasons
+                        .retain(|n| eligible.contains(n));
+                }
+                self.seerr_sheet.profiles = profiles;
+                self.seerr_sheet.profiles_error = profiles_error;
+                self.seerr_sheet.detail = Some(detail);
+                if was_load_failed {
+                    self.seerr_sheet.error = None;
+                }
+            }
+            Err(reason) => {
+                self.seerr_sheet.detail = None;
+                self.seerr_sheet.profiles.clear();
+                self.seerr_sheet.profiles_error = None;
+                self.seerr_sheet.error = Some(reason);
+            }
+        }
+    }
+
+    #[allow(dead_code, reason = "used by the request sheet in stage 2D")]
+    pub fn submit_seerr_request(&mut self, _tx: &mut Tx) {
+        let Some(Dialog::SeerrRequest {
+            media_type,
+            tmdb_id,
+        }) = self.dialog.clone()
+        else {
+            return;
+        };
+        let Some(kind) = seerr_kind(&media_type) else {
+            return;
+        };
+        if tmdb_id <= 0 {
+            return;
+        }
+        let key = (kind.to_string(), tmdb_id);
+        if self.discover.pending_requests.contains(&key) || self.seerr_sheet.submitting {
+            return;
+        }
+        let Some(detail) = self.seerr_sheet.detail.as_ref() else {
+            self.seerr_sheet.error = Some("Details are not loaded yet.".into());
+            return;
+        };
+        if detail.id != tmdb_id
+            || seerr_kind(&detail.media_type) != Some(kind)
+            || self.seerr_sheet.profiles_error.is_some()
+        {
+            self.seerr_sheet.error = Some("Refresh the title and quality profiles.".into());
+            return;
+        }
+        if self
+            .discover
+            .status
+            .as_ref()
+            .is_some_and(|s| !s.active || s.seerr_user_id.is_none())
+        {
+            self.seerr_sheet.error =
+                Some("Connect a linked Seerr account to request this title.".into());
+            return;
+        }
+        let Some(profile) = self
+            .seerr_sheet
+            .profile()
+            .filter(|p| p.server_id >= 0 && p.profile_id > 0)
+        else {
+            self.seerr_sheet.error = Some("Choose a quality profile.".into());
+            return;
+        };
+        let (server_id, profile_id) = (profile.server_id, profile.profile_id);
+        if kind == "movie" {
+            if detail.media_status == Some(5) || detail.jellyfin_media_id.is_some() {
+                self.seerr_sheet.error = Some("This movie is already available.".into());
+                return;
+            }
+            if !matches!(detail.media_status, None | Some(1))
+                || detail
+                    .requests
+                    .iter()
+                    .any(|r| !matches!(r.request_status, 3..=5))
+            {
+                self.seerr_sheet.error = Some("This movie is already requested.".into());
+                return;
+            }
+        }
+        let seasons = if kind == "tv" {
+            let eligible = seerr_allowed_seasons(detail);
+            let chosen: BTreeSet<i32> = self
+                .seerr_sheet
+                .selected_seasons
+                .iter()
+                .copied()
+                .filter(|n| *n > 0 && eligible.contains(n))
+                .collect();
+            if chosen.is_empty() {
+                self.seerr_sheet.error = Some("Select a season.".into());
+                return;
+            }
+            if chosen.len() != self.seerr_sheet.selected_seasons.len() {
+                self.seerr_sheet.selected_seasons = chosen;
+                self.seerr_sheet.error =
+                    Some("Some selected seasons are no longer available.".into());
+                return;
+            }
+            Some(chosen.into_iter().collect::<Vec<_>>())
+        } else {
+            None
+        };
+        let req = SeerrCreateRequest {
+            media_type: kind.to_string(),
+            tmdb_id,
+            seasons,
+            server_id: Some(server_id),
+            profile_id: Some(profile_id),
+            root_folder: None,
+        };
+        self.discover.next_attempt = self.discover.next_attempt.wrapping_add(1);
+        let attempt = self.discover.next_attempt;
+        self.seerr_sheet.attempt = attempt;
+        self.seerr_sheet.submitting = true;
+        self.seerr_sheet.error = None;
+        self.discover.pending_requests.insert(key.clone());
+        self.discover.pending_attempts.insert(key, attempt);
+        self.send(DaemonReq::SeerrSubmitRequest { req, attempt });
+    }
+
+    #[allow(dead_code, reason = "used by request rows in stage 2D")]
+    pub fn cancel_seerr_request(&mut self, request_id: i64) {
+        if self.discover.cancelling.contains(&request_id)
+            || self.discover.requests_error.is_some()
+            || self.discover.status_error.is_some()
+            || self.discover.requests_loading
+            || !self.discover.status.as_ref().is_some_and(|s| s.active)
+        {
+            return;
+        }
+        let Some(row) = self
+            .discover
+            .requests
+            .iter()
+            .find(|r| r.id == request_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(linked) = self.discover.status.as_ref().and_then(|s| s.seerr_user_id) else {
+            return;
+        };
+        if !row.can_remove
+            || row.media_status == Some(5)
+            || !matches!(row.request_status, 1 | 2)
+            || row.requested_by_id != Some(linked)
+        {
+            return;
+        }
+        self.discover.cancel_confirm.remove(&request_id);
+        self.discover.cancelling.insert(request_id);
+        self.send(DaemonReq::SeerrCancelRequest { request_id });
+    }
+
+    fn refresh_active_peek(&mut self) {
+        if self.discover.peek_open && self.discover.peek_subject.is_some() {
+            self.fetch_discover_peek_detail();
+        }
+    }
+
+    // ---- Seerr artwork ----
+
+    #[allow(dead_code, reason = "used by Discover cards in stage 2D")]
+    pub fn request_seerr_art(&mut self, raw_path: Option<&str>, size: &str) {
+        let Some((filename, key)) = seerr_image_key(raw_path, size) else {
+            return;
+        };
+        if self.artwork.contains_key(&key) || self.artwork_inflight.contains(&key) {
+            return;
+        }
+        self.artwork_inflight.insert(key.clone());
+        self.send(DaemonReq::FetchSeerrImage {
+            cache_key: key,
+            size: size.to_string(),
+            filename,
+        });
+    }
+
+    #[allow(dead_code, reason = "used by Discover cards in stage 2D")]
+    pub fn get_seerr_art(&self, raw_path: Option<&str>, size: &str) -> Option<&Image> {
+        let (_, key) = seerr_image_key(raw_path, size)?;
+        self.artwork.get(&key)
+    }
+
+    #[allow(dead_code, reason = "used by Discover cards in stage 2D")]
+    pub fn seerr_ambient_tint(&self, raw_path: Option<&str>, size: &str) -> Option<Color> {
+        let (_, key) = seerr_image_key(raw_path, size)?;
+        self.ambient_tints.get(&key).copied()
+    }
+
+    fn handle_seerr_status(&mut self, result: Result<SeerrStatus, String>) {
+        match result {
+            Ok(status) => {
+                let owner = self.discover.status.as_ref().and_then(|s| s.seerr_user_id);
+                if owner != status.seerr_user_id {
+                    self.disarm_discover_confirms();
+                }
+                self.discover.status = Some(status);
+                self.discover.status_error = None;
+            }
+            Err(reason) => self.discover.status_error = Some(reason),
+        }
+    }
+
+    fn handle_seerr_discover(&mut self, r#gen: u64, result: Result<SeerrDiscoverPayload, String>) {
+        if r#gen != self.discover.discover_gen {
+            return;
+        }
+        self.discover.loading = false;
+        match result {
+            Ok(payload) => {
+                self.handle_seerr_status(Ok(payload.status.clone()));
+                self.discover.payload = Some(payload);
+                self.discover.error = None;
+                self.reconcile_discover_selection();
+                if self.discover.peek_open {
+                    self.sync_discover_peek();
+                }
+            }
+            Err(reason) => self.discover.error = Some(reason),
+        }
+    }
+
+    fn handle_seerr_local(&mut self, r#gen: u64, local: Vec<MediaItem>) {
+        if r#gen != self.discover.search_gen {
+            return;
+        }
+        self.discover.search_local = local;
+        self.reconcile_discover_selection();
+    }
+
+    fn handle_seerr_search(&mut self, r#gen: u64, result: Result<Vec<SeerrSearchResult>, String>) {
+        if r#gen != self.discover.search_gen {
+            return;
+        }
+        self.discover.search_loading = false;
+        match result {
+            Ok(rows) => {
+                self.discover.search_results = rows;
+                self.discover.search_error = None;
+                self.reconcile_discover_selection();
+                if self.discover.peek_open {
+                    self.sync_discover_peek();
+                }
+            }
+            Err(reason) => {
+                self.discover.search_results.clear();
+                self.discover.search_error = Some(reason);
+                self.reconcile_discover_selection();
+            }
+        }
+    }
+
+    fn handle_seerr_detail(
+        &mut self,
+        media_type: String,
+        tmdb_id: i64,
+        r#gen: u64,
+        result: Result<SeerrDetailReply, String>,
+    ) {
+        let kind = seerr_kind(&media_type);
+        let sheet_matches = self.seerr_sheet.open
+            && r#gen == self.seerr_sheet.detail_gen
+            && matches!(
+                &self.dialog,
+                Some(Dialog::SeerrRequest { media_type: m, tmdb_id: t })
+                    if seerr_kind(m) == kind && *t == tmdb_id
+            );
+        if sheet_matches {
+            self.apply_sheet_detail(result);
+            return;
+        }
+        let peek_matches = r#gen == self.discover.detail_gen
+            && self
+                .discover
+                .peek_subject
+                .as_ref()
+                .is_some_and(|(m, t)| seerr_kind(m) == kind && *t == tmdb_id);
+        if !peek_matches {
+            return;
+        }
+        match result {
+            Ok(boxed) => {
+                let (detail, profiles, profiles_error) = *boxed;
+                self.discover.peek_detail = Some(detail);
+                self.discover.peek_profiles = profiles;
+                self.discover.peek_profiles_error = profiles_error;
+                self.discover.peek_error = None;
+            }
+            Err(reason) => {
+                self.discover.peek_detail = None;
+                self.discover.peek_profiles.clear();
+                self.discover.peek_profiles_error = None;
+                self.discover.peek_error = Some(reason);
+            }
+        }
+        let count = self.discover_peek_actions().len();
+        self.discover.peek_action_btn = if count == 0 {
+            0
+        } else {
+            self.discover.peek_action_btn.min(count - 1)
+        };
+    }
+
+    fn handle_seerr_requests(&mut self, r#gen: u64, result: Result<Vec<SeerrRequestItem>, String>) {
+        if r#gen != self.discover.requests_gen {
+            return;
+        }
+        self.discover.requests_loading = false;
+        match result {
+            Ok(rows) => {
+                let old_selected_id = self.discover_selected_result_request().map(|row| row.id);
+                let old_rows: HashMap<i64, SeerrRequestItem> = self
+                    .discover
+                    .requests
+                    .iter()
+                    .map(|row| (row.id, row.clone()))
+                    .collect();
+                let keep: HashSet<i64> = rows
+                    .iter()
+                    .filter_map(|row| {
+                        old_rows.get(&row.id).and_then(|old| {
+                            (old.tmdb_id == row.tmdb_id
+                                && old.media_type == row.media_type
+                                && old.request_status == row.request_status
+                                && old.media_status == row.media_status
+                                && old.requested_by_id == row.requested_by_id
+                                && old.can_remove == row.can_remove
+                                && old.jellyfin_media_id == row.jellyfin_media_id)
+                                .then_some(row.id)
+                        })
+                    })
+                    .collect();
+                self.discover.cancel_confirm.retain(|id, state| {
+                    if keep.contains(id) {
+                        true
+                    } else {
+                        state.disarm();
+                        false
+                    }
+                });
+                let present: HashSet<i64> = rows.iter().map(|row| row.id).collect();
+                self.discover.cancelling.retain(|id| present.contains(id));
+                self.discover.requests = rows;
+                self.discover.requests_error = None;
+                let filtered = self.discover_filtered_requests();
+                if let Some(pos) =
+                    old_selected_id.and_then(|id| filtered.iter().position(|row| row.id == id))
+                {
+                    self.discover.request_selected = pos;
+                } else if filtered.is_empty() {
+                    self.discover.request_selected = 0;
+                } else {
+                    self.discover.request_selected =
+                        self.discover.request_selected.min(filtered.len() - 1);
+                }
+            }
+            Err(reason) => {
+                self.disarm_discover_confirms();
+                self.discover.requests_error = Some(reason);
+            }
+        }
+    }
+
+    fn handle_seerr_submitted(
+        &mut self,
+        media_type: String,
+        tmdb_id: i64,
+        attempt: u64,
+        result: Result<SeerrRequestSummary, String>,
+        tx: &mut Tx,
+    ) {
+        let Some(kind) = seerr_kind(&media_type) else {
+            return;
+        };
+        let key = (kind.to_string(), tmdb_id);
+        match self.discover.pending_attempts.get(&key).copied() {
+            Some(current) if current != attempt => return,
+            Some(_) => {}
+            None if self.discover.pending_requests.contains(&key) => {}
+            None => return,
+        }
+        self.discover.pending_requests.remove(&key);
+        self.discover.pending_attempts.remove(&key);
+        let same_title = self.seerr_sheet.open
+            && matches!(
+                &self.dialog,
+                Some(Dialog::SeerrRequest { media_type: m, tmdb_id: t })
+                    if seerr_kind(m) == Some(kind) && *t == tmdb_id
+            );
+        let sheet_matches = same_title && self.seerr_sheet.attempt == attempt;
+        if same_title {
+            self.seerr_sheet.submitting = false;
+        }
+        match result {
+            Ok(_summary) => {
+                if sheet_matches {
+                    let attempt_counter = self.seerr_sheet.attempt;
+                    self.seerr_sheet = SeerrRequestSheetState {
+                        attempt: attempt_counter,
+                        detail_gen: self.seerr_sheet.detail_gen.wrapping_add(1),
+                        ..Default::default()
+                    };
+                    self.dialog = None;
+                }
+                self.toast("Request submitted", None, tx);
+                self.handle_seerr_updated();
+            }
+            Err(reason) => {
+                if sheet_matches {
+                    self.seerr_sheet.error = Some(reason.clone());
+                } else {
+                    self.toast("Request failed", Some(reason.clone()), tx);
+                }
+                let lower = reason.to_ascii_lowercase();
+                if lower.contains("already") || lower.contains("conflict") || reason.contains("409")
+                {
+                    self.load_seerr_requests();
+                    self.load_seerr_discover(true);
+                    self.refresh_active_peek();
+                    if sheet_matches {
+                        self.refresh_seerr_sheet_detail();
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_seerr_cancelled(&mut self, request_id: i64, result: Result<(), String>, tx: &mut Tx) {
+        self.discover.cancelling.remove(&request_id);
+        self.discover.cancel_confirm.remove(&request_id);
+        match result {
+            Ok(()) => {
+                self.discover.requests.retain(|row| row.id != request_id);
+                let filtered = self.discover_filtered_requests();
+                if filtered.is_empty() {
+                    self.discover.request_selected = 0;
+                } else {
+                    self.discover.request_selected =
+                        self.discover.request_selected.min(filtered.len() - 1);
+                }
+                self.toast("Request cancelled", None, tx);
+                self.handle_seerr_updated();
+            }
+            Err(reason) => {
+                self.toast("Couldn't cancel request", Some(reason), tx);
+                self.load_seerr_requests();
+            }
+        }
+    }
+
+    fn handle_seerr_updated(&mut self) {
+        self.refresh_discover_search();
+        self.load_seerr_discover(true);
+        self.load_seerr_requests();
+        self.refresh_active_peek();
+        if matches!(self.dialog, Some(Dialog::SeerrRequest { .. })) && self.seerr_sheet.open {
+            self.refresh_seerr_sheet_detail();
         }
     }
 
@@ -1215,6 +3297,7 @@ impl App {
                     ..base
                 });
             }
+            Route::Discover => self.reveal_discover_selection(delay),
             _ => {}
         }
     }
@@ -1308,7 +3391,8 @@ impl App {
                 } else {
                     (0.0, to)
                 };
-                if (to - offset).abs() <= 2.0 * pos.viewport[axis] {
+                let smooth = reveal.viewport.starts_with("disc");
+                if smooth || (to - offset).abs() <= 2.0 * pos.viewport[axis] {
                     tx.scroll_to_with(reveal.viewport, x, y, motion::SNAPPY);
                 } else {
                     tx.scroll_to_glide(reveal.viewport, x, y, glide);
@@ -1598,6 +3682,48 @@ impl App {
         if self.route == Route::Settings && self.admin_forms.mal_confirm.tick(tx.clock()) {
             changed = true;
         }
+        if self.route == Route::Discover {
+            let now = tx.clock();
+            for state in self.discover.cancel_confirm.values_mut() {
+                if state.tick(now) {
+                    changed = true;
+                }
+            }
+        }
+        if self.discover.request_filter != self.discover.last_request_filter {
+            self.discover.last_request_filter = self.discover.request_filter;
+            self.discover.request_selected = 0;
+            self.disarm_discover_confirms();
+            changed = true;
+        }
+        if self.route == Route::Discover {
+            let query = self.discover.search.query().trim().to_string();
+            if query != self.discover.search_query_sent {
+                self.dispatch_discover_search(&query);
+                changed = true;
+            }
+            let count = self.discover_request_count(self.discover.request_filter);
+            let clamped = if count == 0 {
+                0
+            } else {
+                self.discover.request_selected.min(count - 1)
+            };
+            if self.discover.request_selected != clamped {
+                self.discover.request_selected = clamped;
+                changed = true;
+            }
+        }
+        let sheet_visible = matches!(self.dialog, Some(Dialog::SeerrRequest { .. }));
+        if self.seerr_sheet.open && !sheet_visible {
+            let attempt = self.seerr_sheet.attempt;
+            let detail_gen = self.seerr_sheet.detail_gen.wrapping_add(1);
+            self.seerr_sheet = SeerrRequestSheetState {
+                attempt,
+                detail_gen,
+                ..Default::default()
+            };
+            changed = true;
+        }
         if matches!(self.route, Route::Admin(_)) {
             let now = tx.clock();
             for map in [
@@ -1641,6 +3767,7 @@ impl App {
                 self.palette_query_sent = q.clone();
                 self.search_local.clear();
                 self.search_seerr.clear();
+                self.search_seerr_error = None;
                 if q.chars().count() >= 2 {
                     self.send(DaemonReq::Search {
                         query: q,
@@ -1653,6 +3780,7 @@ impl App {
             self.palette_query_sent.clear();
             self.search_local.clear();
             self.search_seerr.clear();
+            self.search_seerr_error = None;
         }
 
         // Clear expired fleeting line-rewind HUD banner.
@@ -1781,13 +3909,42 @@ impl App {
                     query,
                     local,
                     seerr,
+                    seerr_error,
                 } => {
                     if !self.palette.is_open() || query != self.palette_query_sent {
                         continue;
                     }
                     self.search_local = local;
                     self.search_seerr = seerr;
+                    self.search_seerr_error = seerr_error;
                 }
+                DaemonResp::SeerrStatus(result) => self.handle_seerr_status(result),
+                DaemonResp::SeerrDiscover { r#gen, result } => {
+                    self.handle_seerr_discover(r#gen, result)
+                }
+                DaemonResp::SeerrLocal { r#gen, local } => self.handle_seerr_local(r#gen, local),
+                DaemonResp::SeerrSearch { r#gen, result } => {
+                    self.handle_seerr_search(r#gen, result)
+                }
+                DaemonResp::SeerrDetail {
+                    media_type,
+                    tmdb_id,
+                    r#gen,
+                    result,
+                } => self.handle_seerr_detail(media_type, tmdb_id, r#gen, result),
+                DaemonResp::SeerrRequests { r#gen, result } => {
+                    self.handle_seerr_requests(r#gen, result)
+                }
+                DaemonResp::SeerrRequestSubmitted {
+                    media_type,
+                    tmdb_id,
+                    attempt,
+                    result,
+                } => self.handle_seerr_submitted(media_type, tmdb_id, attempt, result, tx),
+                DaemonResp::SeerrRequestCancelled { request_id, result } => {
+                    self.handle_seerr_cancelled(request_id, result, tx)
+                }
+                DaemonResp::SeerrUpdated => self.handle_seerr_updated(),
                 DaemonResp::PlayFailed { play_gen, reason } => {
                     if play_gen == self.play_gen {
                         self.dismiss_up_next();
@@ -2477,6 +4634,77 @@ impl App {
     }
 }
 
+fn discover_actions_for_detail(
+    detail: &SeerrDetail,
+    kind: &'static str,
+    tmdb_id: i64,
+) -> Vec<DiscoverAction> {
+    let local = detail
+        .jellyfin_media_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty());
+    if let Some(local) = local {
+        let mut actions = Vec::new();
+        if kind == "movie" {
+            actions.push(DiscoverAction::Play);
+            actions.push(DiscoverAction::OpenLocal(local.to_string()));
+        } else {
+            actions.push(DiscoverAction::OpenLocal(local.to_string()));
+            if !seerr_allowed_seasons(detail).is_empty() {
+                actions.push(DiscoverAction::RequestSeasons {
+                    media_type: kind.to_string(),
+                    tmdb_id,
+                });
+            }
+        }
+        return actions;
+    }
+    let active = matches!(detail.media_status, Some(2 | 3))
+        || detail
+            .requests
+            .iter()
+            .any(|r| matches!(r.request_status, 1 | 2));
+    if detail.media_status == Some(5) {
+        return vec![DiscoverAction::Refresh];
+    }
+    if active {
+        return vec![DiscoverAction::ViewRequests {
+            media_type: kind.to_string(),
+            tmdb_id,
+        }];
+    }
+    let completed = detail.requests.iter().any(|r| r.request_status == 5);
+    if matches!(detail.media_status, Some(1) | None | Some(4)) && !completed {
+        if kind == "tv" && detail.media_status == Some(4) {
+            if seerr_allowed_seasons(detail).is_empty() {
+                return vec![DiscoverAction::Refresh];
+            }
+            return vec![DiscoverAction::RequestSeasons {
+                media_type: kind.to_string(),
+                tmdb_id,
+            }];
+        }
+        return vec![DiscoverAction::Request {
+            media_type: kind.to_string(),
+            tmdb_id,
+        }];
+    }
+    vec![DiscoverAction::Refresh]
+}
+
+fn seerr_image_size_ok(size: &str) -> bool {
+    matches!(size, "w185" | "w342" | "w500" | "w780" | "w1280")
+}
+
+fn seerr_image_key(raw_path: Option<&str>, size: &str) -> Option<(String, String)> {
+    if !seerr_image_size_ok(size) {
+        return None;
+    }
+    let filename = crate::client::tmdb_filename(raw_path?)?;
+    let key = format!("seerr:{size}:{filename}");
+    Some((filename, key))
+}
+
 /// Whether `next` continues `current`. Specials do not lead into a season, and a second file of
 /// the same episode is not a new one.
 fn follows(current: &MediaItem, next: &MediaItem) -> bool {
@@ -2657,6 +4885,7 @@ mod tests {
                         ..Default::default()
                     }],
                     seerr: vec![],
+                    seerr_error: None,
                 })
                 .unwrap();
         }
@@ -3177,6 +5406,404 @@ mod tests {
         app.tick_up_next(&mut tx);
         assert!(app.up_next_countdown.is_none());
         assert!(!app.play_up_next());
+    }
+
+    fn seerr_sr(id: i64, kind: &str, title: &str) -> SeerrSearchResult {
+        SeerrSearchResult {
+            id,
+            media_type: kind.into(),
+            title: title.into(),
+            ..Default::default()
+        }
+    }
+
+    fn seerr_season(n: i32, status: Option<i32>) -> runefin_core::models::SeerrSeason {
+        runefin_core::models::SeerrSeason {
+            season_number: n,
+            name: format!("Season {n}"),
+            episode_count: 8,
+            media_status: status,
+            ..Default::default()
+        }
+    }
+
+    fn seerr_profile_default() -> SeerrProfileOption {
+        SeerrProfileOption {
+            server_id: 0,
+            profile_id: 8,
+            name: "Standard".into(),
+            is_default: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn discover_retains_each_shelf_and_routes_verified_targets() {
+        let (mut app, requests, _) = connected();
+        let mut tx = Tx::default();
+        app.route = Route::Discover;
+        let mut movie = seerr_sr(9, "movie", "First");
+        movie.jellyfin_media_id = Some("verified".into());
+        app.discover.payload = Some(SeerrDiscoverPayload {
+            trending: vec![movie.clone(), movie, seerr_sr(9, "tv", "Second")],
+            tv: vec![seerr_sr(4, "tv", "Third")],
+            ..Default::default()
+        });
+        assert_eq!(app.discover_visible_shelves()[0].items.len(), 2);
+        app.move_discover(1, 0, &mut tx);
+        app.move_discover(0, 1, &mut tx);
+        assert_eq!((app.discover.shelf, app.discover.col), (2, 0));
+        app.move_discover(0, -1, &mut tx);
+        assert_eq!((app.discover.shelf, app.discover.col), (0, 1));
+        app.activate_discover(false, &mut tx);
+        assert_eq!(
+            app.dialog.take(),
+            Some(Dialog::SeerrRequest {
+                media_type: "tv".into(),
+                tmdb_id: 9
+            })
+        );
+        app.move_discover(-1, 0, &mut tx);
+        app.activate_discover(true, &mut tx);
+        assert!(requests.try_iter().any(
+            |r| matches!(r, DaemonReq::DecideTracksAndPlay { item_id, .. } if item_id == "verified")
+        ));
+    }
+
+    #[test]
+    fn peek_and_sheet_replies_for_the_same_title_are_independent() {
+        let (mut app, requests, responses) = connected();
+        app.route = Route::Discover;
+        app.open_discover_peek_root("movie", 7);
+        app.open_seerr_request_sheet("movie", 7);
+        let peek = app.discover.detail_gen;
+        let sheet = app.seerr_sheet.detail_gen;
+        assert_ne!(peek, sheet);
+        for (r#gen, reason) in [(sheet, "sheet"), (peek, "peek")] {
+            responses
+                .send(DaemonResp::SeerrDetail {
+                    media_type: "movie".into(),
+                    tmdb_id: 7,
+                    r#gen,
+                    result: Err(reason.into()),
+                })
+                .unwrap();
+        }
+        app.poll(&mut Tx::default());
+        assert_eq!(app.discover.peek_error.as_deref(), Some("peek"));
+        assert_eq!(app.seerr_sheet.error.as_deref(), Some("sheet"));
+        requests.try_iter().for_each(drop);
+        responses.send(DaemonResp::SeerrUpdated).unwrap();
+        app.poll(&mut Tx::default());
+        assert_eq!(
+            requests
+                .try_iter()
+                .filter(|r| matches!(r, DaemonReq::FetchSeerrDetail { .. }))
+                .count(),
+            2
+        );
+        assert_ne!(app.discover.detail_gen, app.seerr_sheet.detail_gen);
+    }
+
+    #[test]
+    fn seerr_submission_is_single_flight_across_reopen() {
+        let (mut app, requests, responses) = connected();
+        let mut tx = Tx::default();
+        app.route = Route::Discover;
+        app.open_seerr_request_sheet("tv", 1399);
+        let detail_gen = app.seerr_sheet.detail_gen;
+        let detail = SeerrDetail {
+            id: 1399,
+            media_type: "tv".into(),
+            title: "Severance".into(),
+            media_status: Some(1),
+            seasons: vec![
+                seerr_season(0, None),
+                seerr_season(1, Some(5)),
+                seerr_season(2, Some(1)),
+                seerr_season(3, Some(1)),
+                seerr_season(4, Some(4)),
+            ],
+            requests: vec![SeerrRequestSummary {
+                id: 7,
+                request_status: 2,
+                seasons: vec![2],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        responses
+            .send(DaemonResp::SeerrDetail {
+                media_type: "tv".into(),
+                tmdb_id: 1399,
+                r#gen: detail_gen,
+                result: Ok(Box::new((detail, vec![seerr_profile_default()], None))),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.seerr_sheet.selected_seasons, BTreeSet::from([3]));
+        assert_eq!(
+            (app.seerr_sheet.server_id, app.seerr_sheet.profile_id),
+            (Some(0), Some(8))
+        );
+        requests.try_iter().for_each(drop);
+
+        app.submit_seerr_request(&mut tx);
+        let mut attempt = 0;
+        let mut posts = 0;
+        for req in requests.try_iter() {
+            if let DaemonReq::SeerrSubmitRequest { req, attempt: a } = req {
+                posts += 1;
+                attempt = a;
+                assert_eq!(req.media_type, "tv");
+                assert_eq!(req.tmdb_id, 1399);
+                assert_eq!(req.seasons, Some(vec![3]));
+                assert_eq!(req.server_id, Some(0));
+                assert_eq!(req.profile_id, Some(8));
+                assert!(req.root_folder.is_none());
+            }
+        }
+        assert_eq!(posts, 1);
+        assert!(app.seerr_sheet.submitting);
+        assert!(app.discover.pending_requests.contains(&("tv".into(), 1399)));
+
+        // A second press while in flight sends nothing.
+        app.submit_seerr_request(&mut tx);
+        assert!(
+            !requests
+                .try_iter()
+                .any(|r| matches!(r, DaemonReq::SeerrSubmitRequest { .. }))
+        );
+
+        // Closing and reopening the same title keeps the reservation across the dismissal.
+        app.dialog = None;
+        app.poll(&mut tx);
+        assert!(!app.seerr_sheet.submitting);
+        app.open_seerr_request_sheet("tv", 1399);
+        assert!(app.seerr_sheet.submitting);
+        requests.try_iter().for_each(drop);
+        app.submit_seerr_request(&mut tx);
+        assert!(
+            !requests
+                .try_iter()
+                .any(|r| matches!(r, DaemonReq::SeerrSubmitRequest { .. }))
+        );
+
+        // A completion for an older attempt cannot release the live reservation.
+        responses
+            .send(DaemonResp::SeerrRequestSubmitted {
+                media_type: "tv".into(),
+                tmdb_id: 1399,
+                attempt: attempt + 9,
+                result: Ok(SeerrRequestSummary::default()),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(app.discover.pending_requests.contains(&("tv".into(), 1399)));
+
+        responses
+            .send(DaemonResp::SeerrRequestSubmitted {
+                media_type: "tv".into(),
+                tmdb_id: 1399,
+                attempt,
+                result: Ok(SeerrRequestSummary {
+                    id: 12,
+                    request_status: 1,
+                    ..Default::default()
+                }),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(!app.discover.pending_requests.contains(&("tv".into(), 1399)));
+        assert!(!app.seerr_sheet.submitting);
+        assert!(
+            matches!(app.dialog, Some(Dialog::SeerrRequest { tmdb_id: 1399, .. })),
+            "an older completion must not dismiss a reopened sheet"
+        );
+        assert_eq!(app.toasts.len(), 1, "one accepted toast");
+    }
+
+    #[test]
+    fn stale_seerr_replies_never_replace_newer_state() {
+        let (mut app, _requests, responses) = connected();
+        let mut tx = Tx::default();
+        app.route = Route::Discover;
+
+        app.discover.discover_gen = 0;
+        app.load_seerr_discover(false);
+        let old_discover = app.discover.discover_gen;
+        app.load_seerr_discover(true);
+        let new_discover = app.discover.discover_gen;
+        let payload = |title: &str| SeerrDiscoverPayload {
+            trending: vec![seerr_sr(1, "movie", title)],
+            ..Default::default()
+        };
+        responses
+            .send(DaemonResp::SeerrDiscover {
+                r#gen: old_discover,
+                result: Ok(payload("old")),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(app.discover.payload.is_none());
+        responses
+            .send(DaemonResp::SeerrDiscover {
+                r#gen: new_discover,
+                result: Ok(payload("new")),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(
+            app.discover.payload.as_ref().unwrap().trending[0].title,
+            "new"
+        );
+
+        app.open_discover_search("a");
+        let old_search = app.discover.search_gen;
+        app.open_discover_search("b");
+        let new_search = app.discover.search_gen;
+        responses
+            .send(DaemonResp::SeerrLocal {
+                r#gen: old_search,
+                local: vec![MediaItem {
+                    id: "old".into(),
+                    name: "Old".into(),
+                    item_type: "Movie".into(),
+                    ..Default::default()
+                }],
+            })
+            .unwrap();
+        responses
+            .send(DaemonResp::SeerrSearch {
+                r#gen: old_search,
+                result: Ok(vec![seerr_sr(1, "movie", "old")]),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(app.discover.search_local.is_empty());
+        assert!(app.discover.search_results.is_empty());
+        responses
+            .send(DaemonResp::SeerrLocal {
+                r#gen: new_search,
+                local: vec![MediaItem {
+                    id: "new".into(),
+                    name: "New".into(),
+                    item_type: "Movie".into(),
+                    ..Default::default()
+                }],
+            })
+            .unwrap();
+        responses
+            .send(DaemonResp::SeerrSearch {
+                r#gen: new_search,
+                result: Ok(vec![seerr_sr(2, "movie", "new")]),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.discover.search_local[0].id, "new");
+        assert_eq!(app.discover.search_results[0].title, "new");
+
+        app.discover.peek_open = true;
+        app.discover.peek_subject = Some(("movie".into(), 5));
+        app.fetch_discover_peek_detail();
+        let old_detail = app.discover.detail_gen;
+        app.fetch_discover_peek_detail();
+        let new_detail = app.discover.detail_gen;
+        let detail = |title: &str| SeerrDetail {
+            id: 5,
+            media_type: "movie".into(),
+            title: title.into(),
+            media_status: Some(1),
+            ..Default::default()
+        };
+        responses
+            .send(DaemonResp::SeerrDetail {
+                media_type: "movie".into(),
+                tmdb_id: 5,
+                r#gen: old_detail,
+                result: Ok(Box::new((detail("old"), Vec::new(), None))),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(app.discover.peek_detail.is_none());
+        responses
+            .send(DaemonResp::SeerrDetail {
+                media_type: "movie".into(),
+                tmdb_id: 5,
+                r#gen: new_detail,
+                result: Ok(Box::new((detail("new"), Vec::new(), None))),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.discover.peek_detail.as_ref().unwrap().title, "new");
+
+        app.open_seerr_request_sheet("movie", 10);
+        let old_sheet = app.seerr_sheet.detail_gen;
+        app.open_seerr_request_sheet("movie", 20);
+        let new_sheet = app.seerr_sheet.detail_gen;
+        let sheet_detail = |id: i64| SeerrDetail {
+            id,
+            media_type: "movie".into(),
+            title: format!("Film {id}"),
+            media_status: Some(1),
+            ..Default::default()
+        };
+        responses
+            .send(DaemonResp::SeerrDetail {
+                media_type: "movie".into(),
+                tmdb_id: 10,
+                r#gen: old_sheet,
+                result: Ok(Box::new((
+                    sheet_detail(10),
+                    vec![seerr_profile_default()],
+                    None,
+                ))),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(app.seerr_sheet.detail.is_none());
+        responses
+            .send(DaemonResp::SeerrDetail {
+                media_type: "movie".into(),
+                tmdb_id: 20,
+                r#gen: new_sheet,
+                result: Ok(Box::new((
+                    sheet_detail(20),
+                    vec![seerr_profile_default()],
+                    None,
+                ))),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.seerr_sheet.detail.as_ref().unwrap().id, 20);
+
+        app.load_seerr_requests();
+        let old_requests = app.discover.requests_gen;
+        app.load_seerr_requests();
+        let new_requests = app.discover.requests_gen;
+        let row = |id: i64| SeerrRequestItem {
+            id,
+            media_type: "movie".into(),
+            tmdb_id: id,
+            title: format!("Row {id}"),
+            ..Default::default()
+        };
+        responses
+            .send(DaemonResp::SeerrRequests {
+                r#gen: old_requests,
+                result: Ok(vec![row(1)]),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(app.discover.requests.is_empty());
+        responses
+            .send(DaemonResp::SeerrRequests {
+                r#gen: new_requests,
+                result: Ok(vec![row(2)]),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.discover.requests[0].id, 2);
     }
 
     #[test]

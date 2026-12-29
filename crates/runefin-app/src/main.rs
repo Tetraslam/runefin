@@ -18,7 +18,7 @@ use runefin_core::models::MediaItem;
 use runefin_player::PlayerCmd;
 
 use crate::client::DaemonReq;
-use state::{AdminTab, App, Dialog, PlayerPopover, Route};
+use state::{AdminTab, App, Dialog, DiscoverFocus, DiscoverTab, PlayerPopover, Route};
 use theme::{hint_pair, sans};
 
 fn setup(app: &mut App, waker: Waker) {
@@ -70,11 +70,41 @@ fn may_repeat(s: &App, ev: &KeyEvent) -> bool {
 /// Runs before a focused control sees the key, for keys a focused control must not steal.
 fn on_key_preview(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
-    if s.palette.is_open() || s.dialog.is_some() || tx.text_focused() || !plain {
+    if s.palette.is_open() || s.dialog.is_some() || !plain {
+        return false;
+    }
+    // While typing in Discover, Enter or Down commits the query and moves to the results without
+    // activating the first card; Escape clears the search instead of leaving the route.
+    if tx.text_focused() {
+        if s.route == Route::Discover {
+            s.chord.cancel();
+            match &ev.key {
+                Key::Escape => {
+                    s.clear_discover_search();
+                    s.discover.search.clear_and_close(tx);
+                    s.discover.focus = DiscoverFocus::Grid;
+                    return true;
+                }
+                Key::Down => {
+                    commit_discover(s, tx);
+                    return true;
+                }
+                Key::Enter if !tx.key_repeat() => {
+                    commit_discover(s, tx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         return false;
     }
     // Space is always play/pause in the cinema, even with a HUD button focused.
     if s.route == Route::Player && letter(ev) == Some(' ') {
+        return on_key(s, ev, tx);
+    }
+    // Discover Space plays a local target or opens the eligible request sheet, even while
+    // something else sits in PiP. A focused control still owns its own Space.
+    if s.route == Route::Discover && letter(ev) == Some(' ') && tx.focused().is_none() {
         return on_key(s, ev, tx);
     }
     if s.route == Route::Home
@@ -93,6 +123,23 @@ fn on_key_preview(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return on_key(s, ev, tx);
     }
     false
+}
+
+/// Commit the Discover query and hand focus to the results.
+fn commit_discover(s: &mut App, tx: &mut Tx) {
+    s.commit_discover_search();
+    s.discover.search.open = false;
+    s.discover.focus = DiscoverFocus::Grid;
+    tx.blur();
+}
+
+/// `/` on Discover: land on the Discover tab, leave Peek, and focus the mounted search field.
+fn focus_discover_search(s: &mut App, tx: &mut Tx) -> bool {
+    s.set_discover_tab(DiscoverTab::Discover);
+    s.discover.peek_open = false;
+    s.discover.focus = DiscoverFocus::Grid;
+    s.discover.search.open_and_focus("disc-search-input", tx);
+    true
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -141,6 +188,10 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if ev.key == Key::Escape {
             if s.search_bar.is_active() && matches!(s.route, Route::Library(_)) {
                 clear_library_filter(s, tx);
+            } else if s.route == Route::Discover {
+                s.clear_discover_search();
+                s.discover.search.clear_and_close(tx);
+                s.discover.focus = DiscoverFocus::Grid;
             } else {
                 tx.blur();
             }
@@ -168,6 +219,11 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if tx.key_repeat() {
             return true;
+        }
+        // `/` cancels the chord and focuses Discover search.
+        if s.route == Route::Discover && letter(ev) == Some('/') {
+            s.chord.cancel();
+            return focus_discover_search(s, tx);
         }
         if let Some(ch) = s.chord.consume(ev) {
             go_to(s, ch.to_ascii_lowercase(), tx);
@@ -203,24 +259,32 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Some('l') => move_cursor(s, 1, 0, tx),
         Some('h') => move_cursor(s, -1, 0, tx),
         Some(' ') => play_or_pause(s, tx),
+        Some('v') if s.route == Route::Discover => {
+            s.toggle_discover_peek();
+            true
+        }
         Some('v') if matches!(s.route, Route::Library(_)) => {
             s.toggle_peek();
             true
         }
-        Some('d') if s.route != Route::Downloads => match target_id(s, tx) {
-            Some(id) => {
-                s.send(DaemonReq::DownloadAdd(id));
-                true
+        Some('d') if s.route != Route::Downloads && s.route != Route::Discover => {
+            match target_id(s, tx) {
+                Some(id) => {
+                    s.send(DaemonReq::DownloadAdd(id));
+                    true
+                }
+                None => false,
             }
-            None => false,
-        },
-        Some('q') if s.route != Route::Queue => match target_id(s, tx) {
-            Some(id) => {
-                s.send(DaemonReq::QueueAdd(id));
-                true
+        }
+        Some('q') if s.route != Route::Queue && s.route != Route::Discover => {
+            match target_id(s, tx) {
+                Some(id) => {
+                    s.send(DaemonReq::QueueAdd(id));
+                    true
+                }
+                None => false,
             }
-            None => false,
-        },
+        }
         Some('[') => step_tab(s, -1),
         Some(']') => step_tab(s, 1),
         Some('p') if s.playback.active => {
@@ -231,6 +295,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.arm_chord(tx);
             true
         }
+        Some('/') if s.route == Route::Discover => focus_discover_search(s, tx),
         Some('/') if matches!(s.route, Route::Library(_)) => {
             s.focus_library_filter(tx);
             true
@@ -271,6 +336,10 @@ fn go_to(s: &mut App, suffix: char, tx: &mut Tx) {
     };
     match suffix {
         'h' => s.navigate(Route::Home),
+        'r' => {
+            s.navigate(Route::Discover);
+            s.set_discover_tab(DiscoverTab::Discover);
+        }
         'm' => library(s, "movies", "movies", tx),
         's' => library(s, "shows", "shows", tx),
         'y' => library(s, "youtube", "youtube", tx),
@@ -301,6 +370,10 @@ fn step_back(s: &mut App, tx: &mut Tx) -> bool {
     }
     if s.peek_focus && matches!(s.route, Route::Library(_)) {
         s.peek_focus = false;
+        return true;
+    }
+    // Discover layers: applied query/editor, then Peek focus, then Back.
+    if s.route == Route::Discover && s.discover_back(tx) {
         return true;
     }
     if s.route == Route::Home {
@@ -506,6 +579,7 @@ fn move_cursor(s: &mut App, dx: isize, dy: isize, tx: &mut Tx) -> bool {
             step_focus(tx, "route-content", dx + dy);
             true
         }
+        Route::Discover => s.move_discover(dx, dy, tx),
         Route::Person(_) | Route::Studio(_) => move_collection(s, dx, dy, tx),
         route => {
             if matches!(route, Route::Detail(_)) && !detail_ready(s) {
@@ -576,11 +650,19 @@ fn detail_ready(s: &App) -> bool {
     matches!((&s.route, &s.detail), (Route::Detail(id), Some(d)) if d.item.id == *id)
 }
 
-/// `[` and `]`: seasons on Detail, tabs on Admin.
+/// `[` and `]`: seasons on Detail, tabs on Admin, Discover/Requests on Discover.
 fn step_tab(s: &mut App, by: isize) -> bool {
     match s.route {
         Route::Detail(_) if detail_ready(s) => {
             s.set_season(by);
+            true
+        }
+        Route::Discover => {
+            s.set_discover_tab(if by < 0 {
+                DiscoverTab::Discover
+            } else {
+                DiscoverTab::Requests
+            });
             true
         }
         Route::Admin(tab) => {
@@ -616,6 +698,11 @@ fn space_pauses(s: &App, target: Option<&str>) -> bool {
 }
 
 fn play_or_pause(s: &mut App, tx: &mut Tx) -> bool {
+    // On Discover, Space plays a verified local target or opens the eligible request sheet, even
+    // while an unrelated title sits in PiP.
+    if s.route == Route::Discover {
+        return s.activate_discover(true, tx);
+    }
     let target = target_id(s, tx);
     if space_pauses(s, target.as_deref()) {
         if let Some(ref pl) = s.player {
@@ -629,6 +716,13 @@ fn play_or_pause(s: &mut App, tx: &mut Tx) -> bool {
 }
 
 fn activate(s: &mut App, tx: &mut Tx) -> bool {
+    if s.route == Route::Discover {
+        let done = s.activate_discover(false, tx);
+        if s.dialog.is_some() {
+            tx.instant();
+        }
+        return done;
+    }
     if matches!(s.route, Route::Detail(_)) && !detail_ready(s) {
         return false;
     }
@@ -734,6 +828,17 @@ fn nav_items(s: &App, p: Paint, win_w: f32) -> Vec<El> {
     }
 
     items.push(nav_group(p, "grp-screening", "Screening"));
+    items.push(
+        NavItem::new("nav-discover", &icons::SPARKLES, "Discover")
+            .trailing_opt(count_trailing(s.discover_active_count(), p))
+            .selected(s.route == Route::Discover)
+            .shell(shell)
+            .on_press(|app: &mut App| {
+                app.navigate(Route::Discover);
+                app.set_discover_tab(DiscoverTab::Discover);
+            })
+            .build(p),
+    );
     items.push(
         NavItem::new("nav-queue", &icons::INBOX, "Queue")
             .trailing_opt(count_trailing(s.queue.len(), p))
@@ -973,9 +1078,60 @@ fn enter_and_space(s: &App, enter: &'static str, hints: &mut Vec<(&'static str, 
     }
 }
 
+fn discover_hints(s: &App) -> Option<(&'static str, bool)> {
+    if s.discover.focus == DiscoverFocus::Peek {
+        let actions = s.discover_peek_actions();
+        let action = actions.get(s.discover.peek_action_btn)?;
+        return Some((
+            action.label(),
+            actions.contains(&state::DiscoverAction::Play),
+        ));
+    }
+    if s.discover.tab == DiscoverTab::Requests {
+        let row = s.discover_selected_result_request()?;
+        let play = row.jellyfin_media_id.is_some() && row.media_type == "movie";
+        return Some((
+            if s.discover.request_action_btn == 0 {
+                "inspect"
+            } else if play {
+                "play"
+            } else {
+                "open"
+            },
+            play,
+        ));
+    }
+    let sr = if s.discover_search_active() {
+        match s.discover_selected_grid_item()? {
+            state::DiscoverSelected::Local(item) => {
+                return Some(("open", item.item_type.eq_ignore_ascii_case("movie")));
+            }
+            state::DiscoverSelected::Remote(sr) => sr,
+        }
+    } else {
+        s.discover_selected_shelf_item()?
+    };
+    Some(if state::local_id(sr).is_some() {
+        ("open", sr.media_type == "movie")
+    } else if state::requestable(sr) {
+        ("request", false)
+    } else if matches!(sr.media_status_code, Some(2 | 3))
+        || matches!(sr.request_status_code, Some(1 | 2))
+    {
+        ("requests", false)
+    } else {
+        ("inspect", false)
+    })
+}
+
 /// The `(keys, action)` hints for the screen being shown.
 fn footer_actions(s: &App) -> Vec<(&'static str, &'static str)> {
-    let mut hints = vec![("H J K L", "move")];
+    let compact = s.win_w < COMPACT_W;
+    let mut hints = if compact && s.route == Route::Discover {
+        Vec::new()
+    } else {
+        vec![("H J K L", "move")]
+    };
     match &s.route {
         Route::Library(_) => {
             let enter = match s.peek_action_btn {
@@ -1021,6 +1177,31 @@ fn footer_actions(s: &App) -> Vec<(&'static str, &'static str)> {
                 hints.push(("Enter", "play"));
             }
             hints.extend([("Esc", "back"), ("G", "go to")]);
+        }
+        Route::Discover => {
+            if let Some((enter, play)) = discover_hints(s) {
+                hints.push(("Enter", enter));
+                if !compact && play && enter != "play" && enter != "Play" {
+                    hints.push(("Space", "play"));
+                }
+            }
+            if s.discover.tab == DiscoverTab::Requests {
+                hints.push(("[ ]", "tabs"));
+                if !compact {
+                    hints.push(("Esc", "back"));
+                }
+            } else {
+                hints.push((
+                    "V",
+                    if s.discover.peek_open {
+                        "hide peek"
+                    } else {
+                        "peek"
+                    },
+                ));
+                hints.push(("[ ]", "tabs"));
+                hints.push(("/", "search"));
+            }
         }
         route => {
             let enter = if *route == Route::Home {
@@ -1148,6 +1329,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 views::home::view(s, p)
             }
             Route::Library(id) => views::library::view_library(s, p, id),
+            Route::Discover => views::discover::view(s, p),
             Route::Detail(_) => views::detail::view(s, p),
             Route::Person(name) => {
                 let items = s.person.as_ref().map(|x| x.items.as_slice()).unwrap_or(&[]);
@@ -1200,21 +1382,28 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
 
     if s.chord.active {
-        ChordBar::new(
-            "g",
-            vec![
-                ChordHint::new("H", "Home"),
+        // At compact widths the legend stays on one line: H, R, Q, D, A and comma. The rest
+        // still work and live in `?`.
+        let mut chord = vec![ChordHint::new("H", "Home"), ChordHint::new("R", "Discover")];
+        if win_w >= COMPACT_W {
+            chord.extend([
                 ChordHint::new("M", "Movies"),
                 ChordHint::new("S", "Shows"),
                 ChordHint::new("Y", "YouTube"),
-                ChordHint::new("Q", "Queue"),
-                ChordHint::new("D", "Downloads"),
-                ChordHint::new("P", "SyncPlay"),
-                ChordHint::new("A", "Admin"),
-                ChordHint::new(",", "Settings"),
-            ],
-        )
-        .mount(p, &mut layer);
+            ]);
+        }
+        chord.extend([
+            ChordHint::new("Q", "Queue"),
+            ChordHint::new("D", "Downloads"),
+        ]);
+        if win_w >= COMPACT_W {
+            chord.push(ChordHint::new("P", "SyncPlay"));
+        }
+        chord.extend([
+            ChordHint::new("A", "Admin"),
+            ChordHint::new(",", "Settings"),
+        ]);
+        ChordBar::new("g", chord).mount(p, &mut layer);
     }
 
     overlays::mount(s, p, &mut layer);
@@ -1808,6 +1997,7 @@ mod key_tests {
     #[test]
     fn every_chord_suffix_reaches_its_route() {
         for (suffix, route) in [
+            ("r", Route::Discover),
             ("m", Route::Library("lib-movies".into())),
             ("s", Route::Library("lib-shows".into())),
             ("q", Route::Queue),
@@ -2329,39 +2519,204 @@ mod key_tests {
         assert_eq!(rig.app.route, Route::Detail("a".into()));
     }
 
+    // ---- Discover ----
+
     #[test]
-    fn seerr_only_requests_titles_nobody_has_asked_for() {
+    fn chord_r_opens_discover_and_keeps_the_tab_switch_off_history() {
+        let mut rig = Rig::new();
+        rig.keys("gr");
+        assert_eq!(rig.app.route, Route::Discover);
+        assert_eq!(rig.app.discover.tab, DiscoverTab::Discover);
+        let depth = rig.app.route_history.len();
+        rig.app.set_discover_tab(DiscoverTab::Requests);
+        rig.keys("gr");
+        assert_eq!(rig.app.discover.tab, DiscoverTab::Discover);
+        assert_eq!(rig.app.route_history.len(), depth);
+    }
+
+    #[test]
+    fn discover_brackets_choose_a_tab_in_place() {
+        let mut rig = Rig::new();
+        rig.keys("gr");
+        let depth = rig.app.route_history.len();
+        rig.keys("]");
+        assert_eq!(rig.app.discover.tab, DiscoverTab::Requests);
+        assert_eq!(rig.app.route, Route::Discover);
+        rig.keys("]");
+        assert_eq!(rig.app.discover.tab, DiscoverTab::Requests, "no wrap");
+        rig.keys("[");
+        assert_eq!(rig.app.discover.tab, DiscoverTab::Discover);
+        assert_eq!(rig.app.route_history.len(), depth);
+    }
+
+    #[test]
+    fn discover_slash_clears_peek_and_focuses_search_from_either_tab() {
+        let mut rig = Rig::new();
+        rig.keys("gr]");
+        rig.app.discover.peek_open = true;
+        rig.keys("/");
+        assert_eq!(rig.app.discover.tab, DiscoverTab::Discover);
+        assert!(!rig.app.discover.peek_open);
+        assert!(rig.app.discover.search.open);
+        assert!(
+            matches!(rig.app.discover.focus, DiscoverFocus::Grid),
+            "search focus replaces the grid focus without leaving Peek armed"
+        );
+    }
+
+    #[test]
+    fn rendered_discover_slash_mounts_and_focuses_the_search_field() {
+        let rig = Rig::new();
+        let mut rt = window(rig.app);
+        tap(&mut rt, Key::Text("g".into()));
+        tap(&mut rt, Key::Text("r".into()));
+        tap(&mut rt, Key::Text("]".into()));
+        tap(&mut rt, Key::Text("/".into()));
+        assert!(rt.state.discover.search.open);
+        let focused = rt
+            .elements()
+            .iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key.clone());
+        assert_eq!(focused.as_deref(), Some("disc-search-input"));
+        tap(&mut rt, Key::Text("dune".into()));
+        tap(&mut rt, Key::Down);
+        assert_eq!(rt.state.discover.search_query_sent, "dune");
+        assert!(!rt.state.discover.search.open);
+        rt.update(|app, _| app.open_seerr_request_sheet("movie", 11));
+        settle(&mut rt);
+        tap(&mut rt, Key::Escape);
+        assert!(rt.state.dialog.is_none());
+        assert_eq!(rt.state.discover.search.query(), "dune");
+        tap(&mut rt, Key::Escape);
+        assert_eq!(rt.state.discover.search.query(), "");
+        assert_eq!(rt.state.route, Route::Discover);
+    }
+
+    #[test]
+    fn discover_escape_peels_search_then_peek_then_back() {
+        let mut rig = Rig::new();
+        rig.keys("gr");
+        rig.app.discover.search.edit = rune::TextEdit::new("dune");
+        rig.app.commit_discover_search();
+        rig.app.toggle_discover_peek();
+        assert!(rig.app.discover.peek_open);
+        rig.esc();
+        assert_eq!(
+            rig.app.route,
+            Route::Discover,
+            "applied search cleared first"
+        );
+        rig.esc();
+        assert_eq!(rig.app.route, Route::Discover, "Peek released second");
+        rig.esc();
+        assert_eq!(rig.app.route, Route::Home);
+    }
+
+    #[test]
+    fn discover_v_toggles_peek() {
+        let mut rig = Rig::new();
+        rig.keys("gr");
+        let was = rig.app.discover.peek_open;
+        rig.keys("v");
+        assert_eq!(rig.app.discover.peek_open, !was);
+        rig.keys("v");
+        assert_eq!(rig.app.discover.peek_open, was);
+    }
+
+    #[test]
+    fn discover_footer_names_the_live_tab_actions() {
+        let mut rig = Rig::new();
+        rig.keys("gr");
+        let hints = footer_actions(&rig.app);
+        assert!(hints.iter().any(|h| h.0 == "/"), "{hints:?}");
+        assert!(hints.iter().any(|h| h.0 == "V"), "{hints:?}");
+        assert!(hints.iter().any(|h| h.0 == "[ ]"), "{hints:?}");
+        rig.keys("]");
+        assert!(!footer_actions(&rig.app).iter().any(|h| h.0 == "Space"));
+        rig.app
+            .discover
+            .requests
+            .push(runefin_core::models::SeerrRequestItem {
+                id: 3,
+                media_type: "movie".into(),
+                tmdb_id: 11,
+                ..Default::default()
+            });
+        let hints = footer_actions(&rig.app);
+        assert!(hints.contains(&("Enter", "inspect")), "{hints:?}");
+        assert!(!hints.iter().any(|h| h.0 == "/" || h.0 == "V"), "{hints:?}");
+        assert!(hints.iter().any(|h| h.0 == "[ ]"), "{hints:?}");
+    }
+
+    #[test]
+    fn seerr_palette_rows_open_detail_or_the_request_sheet_not_a_post() {
+        use runefin_core::models::SeerrSearchResult;
         let mut rig = Rig::new();
         rig.app.palette.open();
         rig.app.palette.set_query("dune");
-        let seerr = |id: i64, status: Option<&str>| runefin_core::models::SeerrSearchResult {
-            id,
-            media_type: "movie".into(),
-            title: "Something else".into(),
-            year: None,
-            overview: None,
-            poster_path: None,
-            status: status.map(Into::into),
-            ..Default::default()
-        };
         rig.app.search_seerr = vec![
-            seerr(1, None),
-            seerr(2, Some("Pending")),
-            seerr(3, Some("Partially Available")),
+            SeerrSearchResult {
+                id: 11,
+                media_type: "movie".into(),
+                title: "Dune".into(),
+                jellyfin_media_id: Some("jf-11".into()),
+                is_in_library: true,
+                ..Default::default()
+            },
+            SeerrSearchResult {
+                id: 12,
+                media_type: "tv".into(),
+                title: "Dune Show".into(),
+                ..Default::default()
+            },
+            SeerrSearchResult {
+                id: 13,
+                media_type: "movie".into(),
+                title: "Dune Held".into(),
+                request_status_code: Some(1),
+                ..Default::default()
+            },
         ];
         let items = commands::items(&rig.app);
         let hits = rig.app.palette.hits(&items);
-        for id in [
-            "seerr:movie:1",
-            "seerr-status:movie:2",
-            "seerr-status:movie:3",
-        ] {
-            assert!(hits.iter().any(|h| items[h.item].id == id), "{id} missing");
-            commands::run(&mut rig.app, id, &mut rig.tx);
+        let ids: Vec<_> = hits.iter().map(|h| items[h.item].id.clone()).collect();
+        assert!(ids.contains(&"seerr-open:movie:11".to_string()), "{ids:?}");
+        assert!(ids.contains(&"seerr:tv:12".to_string()), "{ids:?}");
+        assert!(
+            ids.contains(&"seerr-status:movie:13".to_string()),
+            "{ids:?}"
+        );
+
+        commands::run(&mut rig.app, "seerr-open:movie:11", &mut rig.tx);
+        assert_eq!(rig.app.route, Route::Detail("jf-11".into()));
+
+        commands::run(&mut rig.app, "seerr:tv:12", &mut rig.tx);
+        match &rig.app.dialog {
+            Some(Dialog::SeerrRequest {
+                media_type,
+                tmdb_id,
+            }) => {
+                assert_eq!(media_type.as_str(), "tv");
+                assert_eq!(*tmdb_id, 12);
+            }
+            other => panic!("expected SeerrRequest sheet, got {other:?}"),
         }
-        assert!(matches!(
-            &rig.requests()[..],
-            [DaemonReq::SeerrRequest { tmdb_id: 1, .. }]
-        ));
+        assert!(
+            !rig.requests()
+                .iter()
+                .any(|r| matches!(r, DaemonReq::SeerrSubmitRequest { .. }))
+        );
+
+        // Revalidate on activation: now the same row has a verified local match, so the stale
+        // requestable key opens Detail instead of the sheet.
+        rig.app.dialog = None;
+        rig.app.search_seerr[1].jellyfin_media_id = Some("jf-12".into());
+        commands::run(&mut rig.app, "seerr:tv:12", &mut rig.tx);
+        assert_eq!(rig.app.route, Route::Detail("jf-12".into()));
+
+        rig.app.dialog = None;
+        commands::run(&mut rig.app, "seerr-status:movie:13", &mut rig.tx);
+        assert!(rig.app.dialog.is_none());
     }
 }
