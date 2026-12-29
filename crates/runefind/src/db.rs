@@ -1031,6 +1031,7 @@ impl Db {
             libraries,
             last_sync_epoch_ms,
             offline_mode,
+            ..Default::default()
         })
     }
 

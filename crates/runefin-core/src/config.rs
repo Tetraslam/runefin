@@ -18,6 +18,90 @@ pub enum AudioDefaultPolicy {
     PinnedDevice,
 }
 
+/// Video shader preset applied in the mpv pipeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShaderPreset {
+    #[default]
+    Reference,
+    Anime4kA,
+    Anime4kB,
+    Anime4kC,
+}
+
+impl ShaderPreset {
+    pub const ALL: [Self; 4] = [
+        Self::Reference,
+        Self::Anime4kA,
+        Self::Anime4kB,
+        Self::Anime4kC,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Reference => "Reference (Spline36)",
+            Self::Anime4kA => "Anime4K Mode A",
+            Self::Anime4kB => "Anime4K Mode B",
+            Self::Anime4kC => "Anime4K Mode C",
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Reference => "Ref",
+            Self::Anime4kA => "A",
+            Self::Anime4kB => "B",
+            Self::Anime4kC => "C",
+        }
+    }
+}
+
+/// HDR tone-mapping curve passed to mpv when tone mapping is needed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToneMapping {
+    #[default]
+    Auto,
+    Bt2446a,
+    Spline,
+    Reinhard,
+    Clip,
+}
+
+impl ToneMapping {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Bt2446a,
+        Self::Spline,
+        Self::Reinhard,
+        Self::Clip,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Bt2446a => "BT.2446a",
+            Self::Spline => "Spline",
+            Self::Reinhard => "Reinhard",
+            Self::Clip => "Clip",
+        }
+    }
+
+    pub fn mpv_value(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bt2446a => "bt.2446a",
+            Self::Spline => "spline",
+            Self::Reinhard => "reinhard",
+            Self::Clip => "clip",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DeciderConfig {
     pub enabled: bool,
@@ -78,6 +162,18 @@ pub struct PlaybackConfig {
     /// Subtitle normalization settings.
     #[serde(default)]
     pub subtitles: SubtitleStyleConfig,
+    /// Show chapter markers on the playback timeline.
+    #[serde(default = "default_true")]
+    pub show_chapter_markers: bool,
+    /// Video shader preset.
+    #[serde(default)]
+    pub shader_preset: ShaderPreset,
+    /// Automatically pick an Anime4K preset for anime content.
+    #[serde(default)]
+    pub auto_anime4k: bool,
+    /// HDR tone-mapping curve.
+    #[serde(default)]
+    pub hdr_tone_mapping: ToneMapping,
 }
 
 impl Default for PlaybackConfig {
@@ -94,6 +190,10 @@ impl Default for PlaybackConfig {
             prefer_10bit: true,
             pip_on_leave: false,
             subtitles: SubtitleStyleConfig::default(),
+            show_chapter_markers: true,
+            shader_preset: ShaderPreset::Reference,
+            auto_anime4k: false,
+            hdr_tone_mapping: ToneMapping::Auto,
         }
     }
 }
@@ -526,6 +626,60 @@ mod tests {
             r#"{"JellyseerrApiKey":"REDACTED"}"#,
         );
         check("X-Api-Key: sentinel", "X-Api-Key: REDACTED");
+    }
+
+    #[test]
+    fn shader_and_tone_mapping_parse_and_label_every_variant() {
+        for (preset, wire) in [
+            (ShaderPreset::Reference, "reference"),
+            (ShaderPreset::Anime4kA, "anime4k_a"),
+            (ShaderPreset::Anime4kB, "anime4k_b"),
+            (ShaderPreset::Anime4kC, "anime4k_c"),
+        ] {
+            assert!(ShaderPreset::ALL.contains(&preset));
+            assert_eq!(serde_json::to_value(preset).unwrap(), wire);
+            let back: ShaderPreset = serde_json::from_value(wire.into()).unwrap();
+            assert_eq!(back, preset);
+            assert!(!preset.label().is_empty());
+            assert!(!preset.short_label().is_empty());
+        }
+        for (curve, wire) in [
+            (ToneMapping::Auto, "auto"),
+            (ToneMapping::Bt2446a, "bt2446a"),
+            (ToneMapping::Spline, "spline"),
+            (ToneMapping::Reinhard, "reinhard"),
+            (ToneMapping::Clip, "clip"),
+        ] {
+            assert!(ToneMapping::ALL.contains(&curve));
+            assert_eq!(serde_json::to_value(curve).unwrap(), wire);
+            let back: ToneMapping = serde_json::from_value(wire.into()).unwrap();
+            assert_eq!(back, curve);
+            assert!(!curve.label().is_empty());
+            assert!(!curve.mpv_value().is_empty());
+        }
+        assert_eq!(ShaderPreset::default(), ShaderPreset::Reference);
+        assert_eq!(ToneMapping::default(), ToneMapping::Auto);
+        assert_eq!(ShaderPreset::Anime4kC.short_label(), "C");
+        assert_eq!(ToneMapping::Bt2446a.mpv_value(), "bt.2446a");
+    }
+
+    #[test]
+    fn legacy_playback_config_uses_new_defaults() {
+        let mut raw = serde_json::to_value(PlaybackConfig::default()).unwrap();
+        let map = raw.as_object_mut().unwrap();
+        for field in [
+            "show_chapter_markers",
+            "shader_preset",
+            "auto_anime4k",
+            "hdr_tone_mapping",
+        ] {
+            assert!(map.remove(field).is_some(), "missing field {field}");
+        }
+        let cfg: PlaybackConfig = serde_json::from_value(raw).unwrap();
+        assert!(cfg.show_chapter_markers);
+        assert_eq!(cfg.shader_preset, ShaderPreset::Reference);
+        assert!(!cfg.auto_anime4k);
+        assert_eq!(cfg.hdr_tone_mapping, ToneMapping::Auto);
     }
 
     #[track_caller]

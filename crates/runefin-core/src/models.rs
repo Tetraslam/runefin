@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::config::{ShaderPreset, ToneMapping};
+
 pub use crate::episodes::{inferred_episode_number, sort_episodes};
 
 pub const TICKS_PER_SEC: i64 = 10_000_000;
@@ -89,7 +91,7 @@ pub struct MediaSegment {
     pub kind: String,
     pub start_secs: f64,
     pub end_secs: f64,
-    /// `"jellyfin"`, `"chapter"`, `"sponsorblock"`
+    /// `"jellyfin"`, `"chapter"`, `"chapter-heuristic"`, `"sponsorblock"`
     pub source: String,
 }
 
@@ -100,6 +102,18 @@ pub struct PersonCredit {
     pub role: Option<String>,
     /// `"Director"`, `"Actor"`, `"Writer"`, `"Composer"`, `"Producer"`
     pub kind: String,
+}
+
+/// Jellyfin trickplay tile-sheet metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrickplayInfo {
+    pub width: u32,
+    pub height: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub thumbnail_count: u32,
+    pub interval_ms: u32,
+    pub media_source_id: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -157,6 +171,8 @@ pub struct MediaItem {
     pub original_language: Option<String>,
     #[serde(default)]
     pub media_source_id: Option<String>,
+    #[serde(default)]
+    pub trickplay: Option<TrickplayInfo>,
 }
 
 impl MediaItem {
@@ -339,6 +355,10 @@ pub struct PlaybackSnapshot {
     /// Jellyfin stream index of the active subtitle track, if it could be resolved.
     #[serde(default)]
     pub active_sub_jf_index: Option<i32>,
+    #[serde(default)]
+    pub shader_preset: ShaderPreset,
+    #[serde(default)]
+    pub hdr_tone_mapping: ToneMapping,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -373,7 +393,7 @@ pub struct AudioDeviceInfo {
     pub description: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HomePayload {
     pub hero: Option<MediaItem>,
     pub continue_watching: Vec<MediaItem>,
@@ -383,6 +403,10 @@ pub struct HomePayload {
     pub libraries: Vec<LibraryView>,
     pub last_sync_epoch_ms: i64,
     pub offline_mode: bool,
+    #[serde(default)]
+    pub from_requests: Vec<MediaItem>,
+    #[serde(default)]
+    pub favorites: Vec<MediaItem>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -655,6 +679,8 @@ pub struct SeerrRequestItem {
     pub seasons: Vec<i32>,
     pub jellyfin_media_id: Option<String>,
     pub download_progress: Option<f64>,
+    #[serde(default)]
+    pub download_eta: Option<String>,
     pub can_remove: bool,
 }
 
@@ -801,6 +827,8 @@ mod tests {
                 "eof_reached",
                 "active_audio_jf_index",
                 "active_sub_jf_index",
+                "shader_preset",
+                "hdr_tone_mapping",
             ],
         );
         let snap: PlaybackSnapshot = serde_json::from_value(raw).unwrap();
@@ -812,6 +840,8 @@ mod tests {
         assert!(!snap.eof_reached);
         assert_eq!(snap.active_audio_jf_index, None);
         assert_eq!(snap.active_sub_jf_index, None);
+        assert_eq!(snap.shader_preset, ShaderPreset::Reference);
+        assert_eq!(snap.hdr_tone_mapping, ToneMapping::Auto);
     }
 
     #[test]
@@ -827,6 +857,7 @@ mod tests {
                 "default_subtitle_index",
                 "original_language",
                 "media_source_id",
+                "trickplay",
             ],
         );
         let item: MediaItem = serde_json::from_value(raw).unwrap();
@@ -835,6 +866,66 @@ mod tests {
         assert_eq!(item.default_subtitle_index, None);
         assert_eq!(item.original_language, None);
         assert_eq!(item.media_source_id, None);
+        assert_eq!(item.trickplay, None);
+    }
+
+    #[test]
+    fn trickplay_info_round_trips_in_catalog_item() {
+        let info = TrickplayInfo {
+            width: 320,
+            height: 180,
+            tile_width: 10,
+            tile_height: 10,
+            thumbnail_count: 100,
+            interval_ms: 10_000,
+            media_source_id: "src".into(),
+        };
+        let item = MediaItem {
+            id: "x".into(),
+            trickplay: Some(info.clone()),
+            ..Default::default()
+        };
+        let raw = serde_json::to_value(&item).unwrap();
+        let back: MediaItem = serde_json::from_value(raw).unwrap();
+        assert_eq!(back.trickplay, Some(info));
+    }
+
+    #[test]
+    fn legacy_home_payload_deserializes_and_defaults() {
+        let old = HomePayload {
+            offline_mode: true,
+            ..Default::default()
+        };
+        let raw = legacy_json(&old, &["from_requests", "favorites"]);
+        let payload: HomePayload = serde_json::from_value(raw).unwrap();
+        assert!(payload.offline_mode);
+        assert!(payload.from_requests.is_empty());
+        assert!(payload.favorites.is_empty());
+        assert_eq!(HomePayload::default().last_sync_epoch_ms, 0);
+    }
+
+    #[test]
+    fn seerr_request_download_eta_defaults_and_round_trips() {
+        let item: SeerrRequestItem =
+            serde_json::from_value(json!({"id": 1, "download_eta": "5m"})).unwrap();
+        assert_eq!(item.download_eta.as_deref(), Some("5m"));
+        let legacy: SeerrRequestItem = serde_json::from_value(json!({"id": 1})).unwrap();
+        assert_eq!(legacy.download_eta, None);
+    }
+
+    #[test]
+    fn playback_snapshot_shader_fields_round_trip() {
+        let snap = PlaybackSnapshot {
+            shader_preset: ShaderPreset::Anime4kB,
+            hdr_tone_mapping: ToneMapping::Bt2446a,
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&snap).unwrap();
+        assert!(raw.contains("\"shader_preset\":\"anime4k_b\""));
+        assert!(raw.contains("\"hdr_tone_mapping\":\"bt2446a\""));
+        let back: PlaybackSnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.shader_preset, ShaderPreset::Anime4kB);
+        assert_eq!(back.hdr_tone_mapping, ToneMapping::Bt2446a);
     }
 
     #[test]

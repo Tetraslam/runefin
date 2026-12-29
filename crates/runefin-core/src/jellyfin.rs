@@ -222,6 +222,37 @@ impl JellyfinClient {
         Ok(bytes.to_vec())
     }
 
+    /// Downloads one JPEG tile sheet frame of Jellyfin trickplay previews.
+    /// Uses header auth like every other request and never puts a token in the URL.
+    pub async fn fetch_trickplay_tile(
+        &self,
+        item_id: &str,
+        media_source_id: &str,
+        width: u32,
+        tile_index: u32,
+    ) -> Result<Vec<u8>> {
+        require_id("item id", item_id)?;
+        require_id("media source id", media_source_id)?;
+        anyhow::ensure!(width > 0, "trickplay width must not be zero");
+        let url = format!(
+            "{}/Videos/{}/Trickplay/{width}/{tile_index}.jpg?mediaSourceId={}",
+            self.base_url,
+            urlencoding::encode(item_id),
+            urlencoding::encode(media_source_id),
+        );
+        let label = format!(
+            "GET /Videos/{}/Trickplay/{width}/{tile_index}.jpg",
+            urlencoding::encode(item_id)
+        );
+        let resp = self.send(&label, self.http.get(url)).await?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| self.redact(&label))?;
+        Ok(bytes.to_vec())
+    }
+
     fn redact(&self, text: &str) -> String {
         let text = if self.api_key.is_empty() {
             text.to_string()
@@ -345,7 +376,7 @@ impl JellyfinClient {
         user_id: &str,
         library: &LibraryView,
     ) -> Result<Vec<MediaItem>> {
-        let fields = "Overview,Genres,Studios,People,Tags,ProviderIds,Path,DateCreated,PremiereDate,MediaStreams,MediaSources,Chapters,ChildCount,OriginalTitle,OfficialRating,CommunityRating";
+        let fields = "Overview,Genres,Studios,People,Tags,ProviderIds,Path,DateCreated,PremiereDate,MediaStreams,MediaSources,Chapters,Trickplay,ChildCount,OriginalTitle,OfficialRating,CommunityRating";
         let mut out = Vec::new();
         let mut start_index = 0usize;
         let limit = 250usize;
@@ -370,11 +401,7 @@ impl JellyfinClient {
                 .unwrap_or_default();
             let batch_len = items.len();
             for raw in &items {
-                let mut item = parse_item(raw);
-                item.library_id = Some(library.id.clone());
-                item.library_name = Some(library.name.clone());
-                item.is_youtube = library.is_youtube;
-                out.push(item);
+                out.push(parse_item_with_library(raw, Some(library)));
             }
             start_index += batch_len;
             if batch_len == 0 || start_index >= total {
@@ -1291,6 +1318,10 @@ fn parse_playback_info(v: &Value) -> Result<PlaybackInfo> {
 }
 
 pub fn parse_item(raw: &Value) -> MediaItem {
+    parse_item_with_library(raw, None)
+}
+
+fn parse_item_with_library(raw: &Value, library: Option<&LibraryView>) -> MediaItem {
     let ud = raw.get("UserData");
     let img_tags = raw.get("ImageTags");
     let backdrop_tag = raw
@@ -1401,22 +1432,22 @@ pub fn parse_item(raw: &Value) -> MediaItem {
         .map(ticks_to_secs)
         .unwrap_or(0.0);
 
-    // Derive OP/ED skip segments automatically from MKV chapters if named clearly (e.g. "OP", "Opening", "ED", "Ending", "Credits").
-    let segments = derive_chapter_segments(&chapters, runtime_secs);
+    let media_source_id = first_source.and_then(|s| opt_str_field(s, "Id"));
+    let trickplay = parse_trickplay(raw, media_source_id.as_deref());
 
-    MediaItem {
+    let mut item = MediaItem {
         id: str_field(raw, "Id"),
         name: str_field(raw, "Name"),
         original_title: opt_str_field(raw, "OriginalTitle"),
         original_language: opt_str_field(raw, "OriginalLanguage"),
-        media_source_id: first_source.and_then(|s| opt_str_field(s, "Id")),
+        media_source_id,
         default_audio_index: first_source.and_then(|s| opt_i32_field(s, "DefaultAudioStreamIndex")),
         default_subtitle_index: first_source
             .and_then(|s| opt_i32_field(s, "DefaultSubtitleStreamIndex")),
         item_type: str_field(raw, "Type"),
-        library_id: None,
-        library_name: None,
-        is_youtube: false,
+        library_id: library.map(|l| l.id.clone()),
+        library_name: library.map(|l| l.name.clone()),
+        is_youtube: library.is_some_and(|l| l.is_youtube),
         series_id: opt_str_field(raw, "SeriesId"),
         series_name: opt_str_field(raw, "SeriesName"),
         season_id: opt_str_field(raw, "SeasonId"),
@@ -1472,7 +1503,8 @@ pub fn parse_item(raw: &Value) -> MediaItem {
         people,
         streams,
         chapters,
-        segments,
+        segments: Vec::new(),
+        trickplay,
         child_count: raw
             .get("ChildCount")
             .and_then(Value::as_i64)
@@ -1483,52 +1515,76 @@ pub fn parse_item(raw: &Value) -> MediaItem {
             .map(|n| n as i32),
         offline_path: None,
         offline_status: None,
-    }
+    };
+    item.segments = crate::segments::infer_segments(&item);
+    item
 }
 
-pub fn derive_chapter_segments(chapters: &[Chapter], runtime_secs: f64) -> Vec<MediaSegment> {
-    let mut out = Vec::new();
-    for (idx, ch) in chapters.iter().enumerate() {
-        let lower = ch.name.trim().to_ascii_lowercase();
-        let kind = if lower == "op"
-            || lower == "opening"
-            || lower == "intro"
-            || lower.starts_with("opening ")
-            || lower.starts_with("op ")
-        {
-            Some("Intro")
-        } else if lower == "ed"
-            || lower == "ending"
-            || lower == "outro"
-            || lower == "credits"
-            || lower.starts_with("ending ")
-            || lower.starts_with("end credits")
-        {
-            Some("Outro")
-        } else if lower == "recap" || lower == "previously on" {
-            Some("Recap")
-        } else if lower == "preview" || lower == "next episode" {
-            Some("Preview")
-        } else {
-            None
+fn parse_trickplay(raw: &Value, preferred_source: Option<&str>) -> Option<crate::TrickplayInfo> {
+    let sources = raw.get("Trickplay")?.as_object()?;
+    let mut best: Option<((u32, bool, u32), crate::TrickplayInfo)> = None;
+    for (source_id, widths) in sources {
+        if source_id.is_empty() {
+            continue;
+        }
+        let Some(widths) = widths.as_object() else {
+            continue;
         };
-        if let Some(kind) = kind {
-            let end_secs = chapters
-                .get(idx + 1)
-                .map(|next| next.start_secs)
-                .unwrap_or(runtime_secs);
-            if end_secs > ch.start_secs + 5.0 && (end_secs - ch.start_secs) <= 240.0 {
-                out.push(MediaSegment {
-                    id: format!("chapter-{idx}"),
-                    kind: kind.into(),
-                    start_secs: ch.start_secs,
-                    end_secs,
-                    source: "chapter".into(),
-                });
+        let source_match = preferred_source.is_some_and(|id| id == source_id);
+        for (width_key, meta) in widths {
+            let Some(info) = parse_trickplay_entry(source_id, width_key, meta) else {
+                continue;
+            };
+            let rank = (info.width.abs_diff(320), !source_match, info.width);
+            if best.as_ref().is_none_or(|(current, _)| rank < *current) {
+                best = Some((rank, info));
             }
         }
     }
-    out
+    best.map(|(_, info)| info)
+}
+
+fn parse_trickplay_entry(
+    source_id: &str,
+    width_key: &str,
+    meta: &Value,
+) -> Option<crate::TrickplayInfo> {
+    let key_width: u32 = width_key.parse().ok()?;
+    let width = trickplay_u32(meta, "Width")?;
+    let height = trickplay_u32(meta, "Height")?;
+    let tile_width = trickplay_u32(meta, "TileWidth")?;
+    let tile_height = trickplay_u32(meta, "TileHeight")?;
+    let thumbnail_count = trickplay_u32(meta, "ThumbnailCount")?;
+    let interval_ms = trickplay_u32(meta, "Interval")?;
+    if width == 0 || width != key_width || height == 0 || tile_width == 0 || tile_height == 0 {
+        return None;
+    }
+    if thumbnail_count == 0 || interval_ms == 0 {
+        return None;
+    }
+    Some(crate::TrickplayInfo {
+        width,
+        height,
+        tile_width,
+        tile_height,
+        thumbnail_count,
+        interval_ms,
+        media_source_id: source_id.to_string(),
+    })
+}
+
+fn trickplay_u32(meta: &Value, key: &str) -> Option<u32> {
+    u32::try_from(meta.get(key)?.as_u64()?).ok()
+}
+
+/// Compatibility wrapper for callers that only have chapter data.
+pub fn derive_chapter_segments(chapters: &[Chapter], runtime_secs: f64) -> Vec<MediaSegment> {
+    let item = MediaItem {
+        chapters: chapters.to_vec(),
+        runtime_secs,
+        ..MediaItem::default()
+    };
+    crate::segments::infer_segments(&item)
 }
 
 fn hostname_slug() -> String {
@@ -1584,6 +1640,54 @@ mod tests {
 
     fn client() -> JellyfinClient {
         JellyfinClient::new("http://jf.test/base/", TOKEN).unwrap()
+    }
+
+    fn assert_authenticated(request: &str, route: &str) {
+        assert_eq!(request.lines().next().unwrap(), format!("{route} HTTP/1.1"));
+        assert!(request.lines().any(|line| {
+            line.to_ascii_lowercase()
+                .starts_with("authorization: mediabrowser ")
+                && line.contains(&format!("Token=\"{TOKEN}\""))
+        }));
+    }
+
+    #[tokio::test]
+    async fn favorites_and_tiles_use_header_auth_and_hide_upstream_errors() {
+        for (favorite, method) in [(true, "POST"), (false, "DELETE")] {
+            let (jf, request) = stub("204 No Content", "").await;
+            jf.set_favorite("u", "episode", favorite).await.unwrap();
+            assert_authenticated(
+                &request.await.unwrap(),
+                &format!("{method} /jf/Users/u/FavoriteItems/episode"),
+            );
+        }
+
+        let (jf, request) = stub("200 OK", "tile bytes").await;
+        let bytes = jf
+            .fetch_trickplay_tile("episode", "source", 320, 2)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"tile bytes");
+        assert_authenticated(
+            &request.await.unwrap(),
+            "GET /jf/Videos/episode/Trickplay/320/2.jpg?mediaSourceId=source",
+        );
+
+        for tile in [true, false] {
+            let (jf, request) = stub("403 Forbidden", "private upstream error").await;
+            let error = if tile {
+                jf.fetch_trickplay_tile("episode", TOKEN, 320, 2)
+                    .await
+                    .unwrap_err()
+            } else {
+                jf.set_favorite("u", TOKEN, true).await.unwrap_err()
+            };
+            request.await.unwrap();
+            let message = format!("{error:#}");
+            assert!(message.contains("403"));
+            assert!(!message.contains(TOKEN));
+            assert!(!message.contains("private upstream error"));
+        }
     }
 
     fn json_body(request: &str) -> Value {
@@ -1648,6 +1752,108 @@ mod tests {
             assert!(item.default_audio_index.is_none());
             assert!(item.default_subtitle_index.is_none());
         }
+    }
+
+    fn trickplay_meta(width: u32, height: u32, count: u32, interval: u32) -> Value {
+        json!({
+            "Width": width, "Height": height, "TileWidth": 10, "TileHeight": 10,
+            "ThumbnailCount": count, "Interval": interval
+        })
+    }
+
+    #[test]
+    fn item_picks_trickplay_width_near_320_for_its_source() {
+        let raw = json!({
+            "Id": "item1",
+            "MediaSources": [{"Id": "source1"}],
+            "Trickplay": {
+                "source2": {
+                    "320": trickplay_meta(320, 180, 100, 10_000)
+                },
+                "source1": {
+                    "160": trickplay_meta(160, 90, 50, 10_000),
+                    "384": trickplay_meta(384, 216, 100, 10_000),
+                    "640": trickplay_meta(640, 360, 100, 10_000)
+                }
+            }
+        });
+        let item = parse_item(&raw);
+        let tp = item.trickplay.unwrap();
+        // Width closeness wins: the exact 320 in source2 beats source1's 384.
+        assert_eq!(tp.media_source_id, "source2");
+        assert_eq!(tp.width, 320);
+        assert_eq!(tp.height, 180);
+        assert_eq!(tp.tile_width, 10);
+        assert_eq!(tp.tile_height, 10);
+        assert_eq!(tp.thumbnail_count, 100);
+        assert_eq!(tp.interval_ms, 10_000);
+
+        let both = json!({
+            "Id": "item1",
+            "MediaSources": [{"Id": "source1"}],
+            "Trickplay": {
+                "source2": { "320": trickplay_meta(320, 180, 100, 10_000) },
+                "source1": { "320": trickplay_meta(320, 180, 200, 5_000) }
+            }
+        });
+        let tp = parse_item(&both).trickplay.unwrap();
+        assert_eq!(tp.media_source_id, "source1");
+        assert_eq!(tp.thumbnail_count, 200);
+        assert_eq!(tp.interval_ms, 5_000);
+    }
+
+    #[test]
+    fn item_skips_malformed_trickplay_entries() {
+        let raw = json!({
+            "Id": "item1",
+            "MediaSources": [{"Id": "source1"}],
+            "Trickplay": {
+                "source1": {
+                    "320": {"Width": 320, "Height": 180, "TileWidth": 10, "TileHeight": 10,
+                            "ThumbnailCount": 0, "Interval": 10_000},
+                    "not-a-width": trickplay_meta(320, 180, 10, 10_000),
+                    "481": trickplay_meta(320, 180, 10, 10_000),
+                    "480": {"Width": 480, "Height": "270", "TileWidth": 10, "TileHeight": 10,
+                            "ThumbnailCount": 10, "Interval": 10_000},
+                    "640": trickplay_meta(640, 360, 10, 10_000)
+                }
+            }
+        });
+        let tp = parse_item(&raw).trickplay.unwrap();
+        assert_eq!(tp.width, 640);
+        for raw in [
+            json!({"Id": "item1", "Trickplay": null}),
+            json!({"Id": "item1", "Trickplay": {"source1": []}}),
+            json!({"Id": "item1", "Trickplay": {"source1": {"320": {"Width": 320}}}}),
+        ] {
+            assert!(parse_item(&raw).trickplay.is_none());
+        }
+    }
+
+    #[test]
+    fn item_infers_segments_from_chapters() {
+        let raw = json!({
+            "Id": "item1",
+            "RunTimeTicks": 1400i64 * 10_000_000,
+            "Chapters": [
+                {"Name": "Opening", "StartPositionTicks": 10i64 * 10_000_000},
+                {"Name": "Part A", "StartPositionTicks": 100i64 * 10_000_000},
+                {"Name": "Ending", "StartPositionTicks": 1300i64 * 10_000_000}
+            ]
+        });
+        let item = parse_item(&raw);
+        assert!(
+            item.segments.iter().any(|s| s.kind == "Intro"),
+            "{:?}",
+            item.segments
+        );
+        assert!(
+            item.segments.iter().any(|s| s.kind == "Outro"),
+            "{:?}",
+            item.segments
+        );
+        let wrapper = derive_chapter_segments(&item.chapters, item.runtime_secs);
+        assert_eq!(wrapper.len(), item.segments.len());
     }
 
     #[test]

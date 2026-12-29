@@ -119,11 +119,15 @@ pub(super) fn cards(v: &Value, fallback: Option<&str>) -> R<Vec<SeerrSearchResul
 }
 
 // Queue entries report bytes, not percentages. Weight multi-file downloads by size.
-fn progress(info: &Value) -> Option<f64> {
+fn download_rows(info: &Value) -> &[Value] {
     let downloads = &info["downloadStatus"];
-    let rows = downloads
+    downloads
         .as_array()
-        .map_or_else(|| std::slice::from_ref(downloads), Vec::as_slice);
+        .map_or_else(|| std::slice::from_ref(downloads), Vec::as_slice)
+}
+
+fn progress(info: &Value) -> Option<f64> {
+    let rows = download_rows(info);
     let mut total = 0.;
     let mut done = 0.;
     for row in rows {
@@ -146,6 +150,108 @@ fn progress(info: &Value) -> Option<f64> {
         }
     }
     (total > 0. && total.is_finite()).then(|| (100. * (done / total)).clamp(0., 100.))
+}
+
+fn digits(value: &str) -> Option<u64> {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| value.parse().ok())?
+}
+
+fn whole_seconds(value: &str) -> Option<u64> {
+    if let Some((whole, fraction)) = value.split_once('.') {
+        digits(fraction)?;
+        return digits(whole);
+    }
+    digits(value)
+}
+
+fn parse_clock_eta(value: &str) -> Option<u64> {
+    let (prefix, seconds) = value.rsplit_once(':')?;
+    let seconds = whole_seconds(seconds)?;
+    let (hours, minutes) = prefix.rsplit_once(':').unwrap_or(("0", prefix));
+    let (days, hours) = hours.split_once('.').unwrap_or(("0", hours));
+    let hours = digits(days)?.checked_mul(24)?.checked_add(digits(hours)?)?;
+    let minutes = digits(minutes)?;
+    if minutes >= 60 || seconds >= 60 {
+        return None;
+    }
+    hours.checked_mul(3600)?.checked_add(minutes * 60 + seconds)
+}
+
+fn parse_iso8601_eta(iso: &str) -> Option<u64> {
+    if let Some(weeks) = iso.strip_suffix('W') {
+        return digits(weeks)?.checked_mul(7 * 86_400);
+    }
+    let (date, mut time) = match iso.split_once('T') {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None => return digits(iso.strip_suffix('D')?)?.checked_mul(86_400),
+    };
+    let mut total = if date.is_empty() {
+        0
+    } else {
+        digits(date.strip_suffix('D')?)?.checked_mul(86_400)?
+    };
+    for (suffix, factor) in [('H', 3600), ('M', 60)] {
+        if let Some((amount, rest)) = time.split_once(suffix) {
+            total = total.checked_add(digits(amount)?.checked_mul(factor)?)?;
+            time = rest;
+        }
+    }
+    if time.is_empty() {
+        return Some(total);
+    }
+    total.checked_add(whole_seconds(time.strip_suffix('S')?)?)
+}
+
+fn eta_secs(raw: &str) -> Option<u64> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(iso) = value.strip_prefix('P') {
+        parse_iso8601_eta(iso)
+    } else if value.contains(':') {
+        parse_clock_eta(value)
+    } else {
+        None
+    }
+}
+
+fn format_eta(secs: u64) -> String {
+    if secs < 60 {
+        return "<1m left".into();
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins}m left");
+    }
+    let hours = mins / 60;
+    let rem_min = mins % 60;
+    if hours < 24 {
+        return if rem_min == 0 {
+            format!("{hours}h left")
+        } else {
+            format!("{hours}h {rem_min}m left")
+        };
+    }
+    let days = hours / 24;
+    let rem_hours = hours % 24;
+    if rem_hours == 0 {
+        format!("{days}d left")
+    } else {
+        format!("{days}d {rem_hours}h left")
+    }
+}
+
+fn eta(info: &Value) -> Option<String> {
+    download_rows(info)
+        .iter()
+        .filter_map(|row| eta_secs(row["timeLeft"].as_str()?))
+        .max()
+        .map(format_eta)
 }
 
 fn optional_array(v: &Value) -> R<&[Value]> {
@@ -234,6 +340,7 @@ pub(super) fn parse_request(v: &Value, user: Option<i64>) -> R<SeerrRequestItem>
         seasons: request.seasons,
         jellyfin_media_id: media_id(media),
         download_progress: progress(media),
+        download_eta: eta(media),
         can_remove: request.can_remove,
     })
 }
@@ -364,6 +471,99 @@ mod tests {
             progress(&json!({"downloadStatus":[{"size":0,"sizeLeft":0}]})),
             None
         );
+    }
+
+    #[test]
+    fn parses_download_eta_formats_and_skips_malformed() {
+        assert_eq!(eta_secs("00:06:14"), Some(374));
+        assert_eq!(eta_secs("1.02:30:00"), Some(95_400));
+        assert_eq!(eta_secs("PT6M14S"), Some(374));
+        assert_eq!(eta_secs("PT6M14.5S"), Some(374));
+        assert_eq!(eta_secs("00:06:14.500"), Some(374));
+        assert_eq!(eta_secs("P1DT2H30M"), Some(95_400));
+        assert_eq!(eta_secs("PT1H12M"), Some(4_320));
+        assert_eq!(eta_secs("PT30S"), Some(30));
+        assert_eq!(eta_secs("00:00:00"), Some(0));
+        assert_eq!(eta_secs("06:14"), Some(374));
+        for bad in [
+            "",
+            "   ",
+            "not-a-time",
+            "P",
+            "PT",
+            "PT1X",
+            "PT1M2M",
+            "PT18446744073709551615H",
+            "P1DT",
+            "00:99:00",
+            "00:00:60",
+            "1.02:30:00:00",
+            "1.02:3x:00",
+            ":06:14",
+            "00:06:",
+            "-00:06:14",
+            "PT-5S",
+        ] {
+            assert_eq!(eta_secs(bad), None, "{bad:?}");
+        }
+        assert_eq!(format_eta(30), "<1m left");
+        assert_eq!(format_eta(59), "<1m left");
+        assert_eq!(format_eta(374), "6m left");
+        assert_eq!(format_eta(4_320), "1h 12m left");
+        assert_eq!(format_eta(3_600), "1h left");
+        assert_eq!(format_eta(95_400), "1d 2h left");
+    }
+
+    #[test]
+    fn request_eta_uses_longest_valid_download_status() {
+        let info = json!({
+            "downloadStatus": [
+                {"timeLeft": "00:06:14"},
+                {"timeLeft": "garbage"},
+                {"timeLeft": "PT1H12M30S"}
+            ]
+        });
+        assert_eq!(eta(&info).as_deref(), Some("1h 12m left"));
+        assert_eq!(eta(&json!({"downloadStatus": [{"timeLeft": "wat"}]})), None);
+        assert_eq!(
+            eta(&json!({"downloadStatus": [{"timeLeft": "00:00:20"}]})).as_deref(),
+            Some("<1m left")
+        );
+        assert_eq!(eta(&json!({})), None);
+
+        let request = json!({
+            "id": 7,
+            "status": 2,
+            "type": "movie",
+            "media": {
+                "tmdbId": 42,
+                "mediaType": "movie",
+                "status": 3,
+                "title": "Planets",
+                "downloadStatus": [{"timeLeft": "00:06:14"}]
+            }
+        });
+        assert_eq!(
+            parse_request(&request, None)
+                .unwrap()
+                .download_eta
+                .as_deref(),
+            Some("6m left")
+        );
+        let malformed = json!({
+            "id": 8,
+            "status": 2,
+            "type": "movie",
+            "media": {
+                "tmdbId": 42,
+                "mediaType": "movie",
+                "status": 3,
+                "downloadStatus": [{"timeLeft": "not-a-time"}]
+            }
+        });
+        let item = parse_request(&malformed, None).unwrap();
+        assert_eq!(item.download_eta, None);
+        assert_eq!(item.title, "Movie #42");
     }
 
     #[test]
