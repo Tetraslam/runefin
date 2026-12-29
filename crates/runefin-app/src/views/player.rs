@@ -32,6 +32,7 @@ static ICON_STATS: Icon = Icon {
 };
 use rune_ui::Paint;
 
+use runefin_core::config::{ShaderPreset, ToneMapping};
 use runefin_core::models::{AudioDeviceInfo, Chapter, MediaItem, format_duration};
 use runefin_player::PlayerCmd;
 
@@ -111,6 +112,7 @@ pub fn view_fullscreen(s: &App, p: Paint, full_screen: bool) -> El {
         .cursor(surface_cursor)
         .on_unmount(|_: &mut App, _| {
             TIMELINE_HOVER.set(None);
+            PREVIEW_HOVER.set(None);
             PENDING_SEEK.set(None);
             VOLUME.set(None);
         })
@@ -246,7 +248,8 @@ fn build_top_hud(s: &App, p: Paint) -> El {
             sub_parts.push(yr.to_string());
         }
     }
-    if let Some(ch) = active_chapter(s.active_item.as_ref(), pb.position_secs)
+    if s.show_chapter_markers
+        && let Some(ch) = active_chapter(s.active_item.as_ref(), pb.position_secs)
         && !ch.name.trim().is_empty()
     {
         sub_parts.push(ch.name.trim().to_string());
@@ -390,6 +393,7 @@ fn build_top_hud(s: &App, p: Paint) -> El {
     } else {
         title_col.child(
             text(subtitle_line)
+                .key("hud-subtitle")
                 .font(num(12.0, 450.0, 16.0))
                 .color(muted())
                 .truncate(),
@@ -455,6 +459,8 @@ struct VolumeHold {
 // Transient pointer state of the one fullscreen HUD on this UI thread.
 thread_local! {
     static TIMELINE_HOVER: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    /// Last requested (load generation, bucket in seconds).
+    static PREVIEW_HOVER: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
     static PENDING_SEEK: std::cell::Cell<Option<PendingSeek>> = const { std::cell::Cell::new(None) };
     static VOLUME: std::cell::Cell<Option<VolumeHold>> = const { std::cell::Cell::new(None) };
     /// Whether the open sheet has content below its fold, as its viewport last reported.
@@ -614,11 +620,18 @@ fn build_bottom_hud(s: &App, p: Paint, full_screen: bool) -> El {
         || "--:--".to_string(),
         |total| format!("-{}", format_duration((total - display_pos).max(0.0))),
     );
-    let roomy = s.win_w >= 1350.0;
-    let clip_times = s.win_w >= 1500.0;
-    let compact = s.win_w < 1090.0;
+    let roomy = s.win_w >= 1500.0;
+    let clip_times = s.win_w >= 1650.0;
+    let compact = s.win_w < 1180.0;
     let hint = |k: &'static str| roomy.then_some(k);
-    let tool_px = if compact { 8.0 } else { 11.0 };
+    let narrow = s.win_w < 840.0;
+    let tool_px = if narrow {
+        6.0
+    } else if compact {
+        8.0
+    } else {
+        11.0
+    };
 
     let timeline_row = row()
         .key("hud-timeline-row")
@@ -666,6 +679,8 @@ fn build_bottom_hud(s: &App, p: Paint, full_screen: bool) -> El {
         p,
     )
     .px(tool_px)
+    .min_w(28.0)
+    .justify_center()
     .label("Previous line")
     .on_press(|app: &mut App| app.trigger_line_rewind());
 
@@ -774,6 +789,17 @@ fn build_bottom_hud(s: &App, p: Paint, full_screen: bool) -> El {
     .px(tool_px)
     .on_press(|app: &mut App| toggle_popover(app, PlayerPopover::Speed));
 
+    let video_btn = hud_tool_button(
+        "hud-video",
+        if s.win_w < 1090.0 { "FX" } else { "Video" },
+        (s.win_w >= 1350.0).then_some("V"),
+        s.player_popover == PlayerPopover::Video,
+        p,
+    )
+    .px(tool_px)
+    .label("Video & Shaders")
+    .on_press(|app: &mut App| toggle_popover(app, PlayerPopover::Video));
+
     let audio_out_btn = hud_tool_button(
         "hud-audio-out",
         "Audio",
@@ -807,6 +833,8 @@ fn build_bottom_hud(s: &App, p: Paint, full_screen: bool) -> El {
         p,
     )
     .px(tool_px)
+    .min_w(28.0)
+    .justify_center()
     .label("Next")
     .on_press(|app: &mut App| {
         app.touch_hud();
@@ -817,7 +845,13 @@ fn build_bottom_hud(s: &App, p: Paint, full_screen: bool) -> El {
         .key("hud-controls-row")
         .w_full()
         .h(34.0)
-        .gap(if compact { 6.0 } else { 8.0 })
+        .gap(if narrow {
+            4.0
+        } else if compact {
+            6.0
+        } else {
+            8.0
+        })
         .center_y()
         .child(play_btn)
         .child(line_rewind_btn)
@@ -894,6 +928,7 @@ fn build_bottom_hud(s: &App, p: Paint, full_screen: bool) -> El {
 
     controls_row = controls_row
         .child(speed_btn)
+        .child(video_btn)
         .child(audio_out_btn)
         .child(tracks_btn)
         .child(next_btn)
@@ -1024,16 +1059,18 @@ fn build_timeline(s: &App, p: Paint) -> El {
             );
         }
 
-        let chapters = s.active_item.iter().flat_map(|i| &i.chapters);
-        for (i, ch) in chapters.enumerate() {
-            if ch.start_secs > 1.0 && ch.start_secs < duration - 1.0 {
-                rail = rail.child(
-                    el().key(format!("ch-tick-{i}"))
-                        .pin(None, Some(0.0), None, Some(0.0))
-                        .left_frac(frac_at(ch.start_secs))
-                        .w(2.0)
-                        .fill(Color::srgba_u8(8, 8, 10, 230)),
-                );
+        if s.show_chapter_markers {
+            let chapters = s.active_item.iter().flat_map(|i| &i.chapters);
+            for (i, ch) in chapters.enumerate() {
+                if ch.start_secs > 1.0 && ch.start_secs < duration - 1.0 {
+                    rail = rail.child(
+                        el().key(format!("ch-tick-{i}"))
+                            .pin(None, Some(0.0), None, Some(0.0))
+                            .left_frac(frac_at(ch.start_secs))
+                            .w(2.0)
+                            .fill(Color::srgba_u8(8, 8, 10, 230)),
+                    );
+                }
             }
         }
     }
@@ -1051,14 +1088,29 @@ fn build_timeline(s: &App, p: Paint) -> El {
             .touch_drags_at_once()
             .on_pointer_move_local(|app: &mut App, at: rune::PointerEvent, _tx: &mut Tx| {
                 app.touch_hud();
-                TIMELINE_HOVER.set(Some((at.x / at.w.max(1.0)).clamp(0.0, 1.0)));
+                let f = (at.x / at.w.max(1.0)).clamp(0.0, 1.0);
+                TIMELINE_HOVER.set(Some(f));
+                if app.player_popover == PlayerPopover::None
+                    && let Some(duration) = shown_duration(app)
+                {
+                    let secs = f64::from(f) * duration;
+                    let bucket = (app.playback.load_gen, app.preview_bucket_secs(secs));
+                    if PREVIEW_HOVER.get() != Some(bucket) {
+                        PREVIEW_HOVER.set(Some(bucket));
+                        app.request_preview(secs);
+                    }
+                }
             })
             .on_hover_change(|_: &mut App, inside, _tx: &mut Tx| {
                 if !inside {
                     TIMELINE_HOVER.set(None);
+                    PREVIEW_HOVER.set(None);
                 }
             })
-            .on_unmount(|_: &mut App, _| TIMELINE_HOVER.set(None))
+            .on_unmount(|_: &mut App, _| {
+                TIMELINE_HOVER.set(None);
+                PREVIEW_HOVER.set(None);
+            })
             .on_drag(scrub);
     }
 
@@ -1113,7 +1165,10 @@ fn build_timeline(s: &App, p: Paint) -> El {
                     .fill(ivory().alpha(0.8))
                     .inert(),
             )
-            .child(timeline_pill(s, f64::from(at) * duration));
+            .child(timeline_card(
+                s,
+                s.scrub_preview_secs.unwrap_or(f64::from(at) * duration),
+            ));
     }
 
     hit_target
@@ -1142,6 +1197,7 @@ fn scrub(app: &mut App, drag: &mut Drag, _tx: &mut Tx) {
     if drag.phase != Phase::Up {
         TIMELINE_HOVER.set(Some(f));
         app.scrub_preview_secs = Some(target);
+        app.request_preview(target);
         return;
     }
     app.scrub_preview_secs = None;
@@ -1160,49 +1216,57 @@ fn scrub(app: &mut App, drag: &mut Drag, _tx: &mut Tx) {
     }));
 }
 
-/// Timecode, chapter and segment under the pointer, kept 28 pt inside the window.
-fn timeline_pill(s: &App, secs: f64) -> El {
-    let chapter = active_chapter(s.active_item.as_ref(), secs)
-        .map(|c| c.name.trim())
-        .filter(|n| !n.is_empty());
+/// Anchor the frame and caption as one unit. Only the inner layer clips its corners.
+fn timeline_card(s: &App, secs: f64) -> El {
+    let mut frame = row()
+        .key("scrub-preview-card")
+        .size(192.0, 108.0)
+        .center()
+        .fill(Color::srgb(0x121216));
+    if let Some(img) = s.get_preview(secs) {
+        frame = frame.child(
+            el().key("scrub-preview-image")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pixels_fit(img.pixels(), SurfaceFit::Fill)
+                .inert(),
+        );
+    } else {
+        frame = frame.child(
+            el().key("scrub-preview-dot")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(ivory().alpha(0.65))
+                .inert(),
+        );
+    }
+    let chapter = active_chapter(
+        s.active_item.as_ref().filter(|_| s.show_chapter_markers),
+        secs,
+    )
+    .map(|c| c.name.trim())
+    .filter(|n| !n.is_empty());
     let segment = s
         .active_segments
         .iter()
         .find(|seg| seg.start_secs <= secs && secs < seg.end_secs);
 
-    let mut pill = row()
-        .key("scrub-preview-pill")
-        .anchored(
-            "scrub-preview-marker",
-            rune::Side::Top,
-            rune::Align::Center,
-            4.0,
-        )
-        .anchored_flip(false)
-        .anchored_margin(28.0)
-        .h(26.0)
-        .px(10.0)
-        .gap(8.0)
-        .radius(7.0)
-        .center_y()
-        .backdrop_blur(14.0)
-        .fill(Color::srgba_u8(14, 14, 18, 240))
-        .border(1.0, Color::WHITE.alpha(0.14))
-        .shadow(2.0, 12.0, Color::BLACK.alpha(0.65))
-        .inert()
-        .child(
-            text(format_duration(secs))
-                .font(mono(12.0, 600.0, 15.0))
-                .color(ivory()),
-        );
+    let mut pill = row().w_full().h(28.0).px(10.0).gap(6.0).center().child(
+        text(format_duration(secs))
+            .font(mono(12.0, 600.0, 15.0))
+            .color(ivory()),
+    );
     if let Some(name) = chapter {
         pill = pill
             .child(el().w(1.0).h(12.0).fill(Color::WHITE.alpha(0.14)))
             .child(
                 text(name.to_string())
+                    .key("scrub-preview-chapter")
                     .font(sans(11.5, 450.0, 14.0))
                     .color(muted())
-                    .max_w(220.0)
+                    .grow(1.0)
+                    .min_w(0.0)
                     .truncate(),
             );
     }
@@ -1214,10 +1278,35 @@ fn timeline_pill(s: &App, secs: f64) -> El {
         pill = pill.child(
             text(label.to_string())
                 .font(sans(11.5, 600.0, 14.0))
+                .max_w(68.0)
+                .truncate()
                 .color(segment_color(&seg.kind)),
         );
     }
-    pill
+    col()
+        .key("scrub-preview-pill")
+        .anchored(
+            "scrub-preview-marker",
+            rune::Side::Top,
+            rune::Align::Center,
+            6.0,
+        )
+        .anchored_flip(false)
+        .anchored_margin(28.0)
+        .size(192.0, 136.0)
+        .radius(9.0)
+        .fill(Color::srgb(0x121216))
+        .shadow(3.0, 16.0, Color::BLACK.alpha(0.70))
+        .inert()
+        .child(
+            col()
+                .w_full()
+                .h_full()
+                .clip_rounded(9.0)
+                .child(frame)
+                .child(pill),
+        )
+        .child(crate::theme::specular_rim(9.0, 1.0).inert())
 }
 
 fn rewind_cue_pill(cue: &str, bottom: f32, right: f32, width: f32, p: Paint) -> El {
@@ -1270,7 +1359,7 @@ fn build_popover(s: &App, p: Paint) -> El {
         PlayerPopover::AudioOutput => popover_audio_output(s, p),
         PlayerPopover::Speed => popover_speed(s, p),
         PlayerPopover::Chapters => popover_chapters(s, p),
-        PlayerPopover::Video => popover_chapters(s, p),
+        PlayerPopover::Video => popover_video(s, p),
     };
 
     maybe_motion(
@@ -1310,7 +1399,7 @@ fn popover_shell(
     s: &App,
     p: Paint,
     key: &str,
-    (title, shortcut, meta): (&str, Option<&str>, Option<String>),
+    (title, shortcut, meta): (&str, Option<&str>, Option<El>),
     width: f32,
     body: El,
     footer: Option<El>,
@@ -1334,7 +1423,7 @@ fn popover_shell(
     }
     header = header.child(spacer());
     if let Some(meta) = meta {
-        header = header.child(text(meta).font(mono(10.5, 500.0, 14.0)).color(faint()));
+        header = header.child(meta);
     }
     header = header.child(
         maybe_motion(row().key(format!("{key}-close")), p)
@@ -1410,6 +1499,10 @@ fn popover_shell(
             crate::theme::clipped_content(crate::theme::SHEET_RADIUS, content).flex_basis_frac(1.0),
         )
         .child(crate::theme::specular_rim(crate::theme::SHEET_RADIUS, p.hair).inert())
+}
+
+fn popover_meta(label: String) -> El {
+    text(label).font(mono(10.5, 500.0, 14.0)).color(faint())
 }
 
 fn popover_list() -> El {
@@ -2138,6 +2231,184 @@ fn pick_audio_device(app: &mut App, tx: &mut Tx, name: &str) {
     );
 }
 
+fn popover_video(s: &App, p: Paint) -> El {
+    let gpu_us = s.playback.gpu_pass_us;
+    let meta = (gpu_us > 0).then(|| popover_meta(format!("GPU {:.2} ms", gpu_us as f64 / 1000.0)));
+
+    let mut list = popover_list()
+        .py(7.0)
+        .child(popover_section_heading("Shader Preset", None));
+    let current_shader = s.playback.shader_preset;
+    for (idx, preset) in ShaderPreset::ALL.into_iter().enumerate() {
+        let active = current_shader == preset;
+        let note = match preset {
+            ShaderPreset::Reference => "Native Spline36 · 10-bit",
+            ShaderPreset::Anime4kA => "Restore + Upscale · crispest for anime",
+            ShaderPreset::Anime4kB => "Soft restore + Upscale · 720p/soft encodes",
+            ShaderPreset::Anime4kC => "Upscale only · keeps original grain",
+        };
+        let mut r = popover_row(format!("pop-shader-{idx}"), active, p)
+            .w_full()
+            .py(3.0)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(popover_row_title(preset.label(), active))
+                    .child(
+                        text(note.to_string())
+                            .font(sans(10.5, 450.0, 14.0))
+                            .color(faint())
+                            .truncate(),
+                    ),
+            )
+            .on_press(move |app: &mut App| {
+                app.touch_hud();
+                app.set_shader_preset(preset);
+            });
+        if active {
+            r = r.child(text("✓").font(sans(12.0, 600.0, 14.0)).color(amber()));
+        }
+        list = list.child(r);
+    }
+
+    list = list.child(popover_section_heading("HDR Tone-Mapping", None));
+    let current_tm = s.playback.hdr_tone_mapping;
+    let mut pills = el().w_full().px(4.0).equal_columns(5).gap(6.0);
+    for (idx, tm) in ToneMapping::ALL.into_iter().enumerate() {
+        let active = current_tm == tm;
+        pills = pills.child(
+            popover_tile(
+                format!("pop-tonemap-{idx}"),
+                tm.label().into(),
+                active,
+                10.5,
+                p,
+            )
+            .h(32.0)
+            .on_press(move |app: &mut App| {
+                app.touch_hud();
+                app.set_tone_mapping(tm);
+            }),
+        );
+    }
+    list = list.child(pills);
+
+    list = list
+        .child(popover_section_heading("Timeline", None))
+        .child(chapter_markers_toggle(s.show_chapter_markers, p));
+
+    popover_shell(
+        s,
+        p,
+        "pop-video",
+        ("Video & Shaders", Some("V"), meta),
+        420.0,
+        list,
+        None,
+    )
+}
+
+fn chapter_markers_toggle(on: bool, p: Paint) -> El {
+    let mut track = row()
+        .w(34.0)
+        .h(20.0)
+        .radius(10.0)
+        .px(3.0)
+        .center_y()
+        .fill(if on {
+            amber().alpha(0.75)
+        } else {
+            Color::WHITE.alpha(0.14)
+        });
+    if on {
+        track = track.child(spacer());
+    }
+    track = track.child(
+        el().size(14.0, 14.0)
+            .radius(7.0)
+            .fill(if on { ivory() } else { muted() }),
+    );
+    if !on {
+        track = track.child(spacer());
+    }
+
+    maybe_motion(row().key("pop-video-chapter-markers"), p)
+        .w_full()
+        .min_h(34.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(10.0)
+        .radius(8.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .a11y_selected(on)
+        .fill(if on {
+            amber().alpha(0.10)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(Color::WHITE.alpha(0.08))
+        .border(
+            1.0,
+            if on {
+                amber().alpha(0.35)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(
+            text("Chapter markers on timeline")
+                .font(sans(12.5, 500.0, 16.0))
+                .color(ivory())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(if on { "On" } else { "Off" })
+                .font(mono(10.5, 600.0, 14.0))
+                .color(if on { amber() } else { faint() }),
+        )
+        .child(track)
+        .on_press(|app: &mut App| {
+            app.touch_hud();
+            app.toggle_chapter_markers();
+        })
+}
+
+fn popover_tile(key: String, label: String, active: bool, size: f32, p: Paint) -> El {
+    maybe_motion(row().key(key), p)
+        .radius(8.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .a11y_selected(active)
+        .fill(if active {
+            amber().alpha(0.20)
+        } else {
+            Color::WHITE.alpha(0.06)
+        })
+        .hover_fill(if active {
+            amber().alpha(0.28)
+        } else {
+            Color::WHITE.alpha(0.14)
+        })
+        .border(
+            1.0,
+            if active {
+                amber().alpha(0.75)
+            } else {
+                Color::WHITE.alpha(0.10)
+            },
+        )
+        .child(
+            text(label)
+                .font(mono(size, if active { 600.0 } else { 500.0 }, 16.0))
+                .color(if active { ivory() } else { muted() }),
+        )
+}
+
 fn popover_speed(s: &App, p: Paint) -> El {
     let scope = if s.active_item.as_ref().is_some_and(|i| i.is_youtube) {
         "YouTube"
@@ -2145,37 +2416,7 @@ fn popover_speed(s: &App, p: Paint) -> El {
         "films and shows"
     };
     let speed = s.playback.speed;
-    let tile = |key: String, label: String, active: bool| {
-        maybe_motion(row().key(key), p)
-            .h(38.0)
-            .radius(8.0)
-            .center()
-            .cursor(Cursor::Pointer)
-            .a11y_selected(active)
-            .fill(if active {
-                amber().alpha(0.20)
-            } else {
-                Color::WHITE.alpha(0.06)
-            })
-            .hover_fill(if active {
-                amber().alpha(0.28)
-            } else {
-                Color::WHITE.alpha(0.14)
-            })
-            .border(
-                1.0,
-                if active {
-                    amber().alpha(0.75)
-                } else {
-                    Color::WHITE.alpha(0.10)
-                },
-            )
-            .child(
-                text(label)
-                    .font(mono(13.0, if active { 600.0 } else { 500.0 }, 16.0))
-                    .color(if active { ivory() } else { muted() }),
-            )
-    };
+    let tile = |key, label, active| popover_tile(key, label, active, 13.0, p).h(38.0);
 
     let mut presets = el().w_full().equal_columns(3).gap(8.0);
     for (idx, sp) in [0.75_f64, 1.0, 1.25, 1.5, 1.75, 2.0]
@@ -2225,7 +2466,7 @@ fn popover_speed(s: &App, p: Paint) -> El {
                 .font(sans(11.0, 450.0, 14.0))
                 .color(faint()),
         );
-    let meta = Some(format!("{speed:.2}x"));
+    let meta = Some(popover_meta(format!("{speed:.2}x")));
     popover_shell(
         s,
         p,
@@ -2311,12 +2552,33 @@ fn popover_chapters(s: &App, p: Paint) -> El {
         list = list.child(line);
     }
 
-    let count = (!chapters.is_empty()).then(|| chapters.len().to_string());
+    let markers = s.show_chapter_markers;
+    let mut tools = row().gap(10.0).center_y();
+    if !chapters.is_empty() {
+        tools = tools.child(popover_meta(chapters.len().to_string()));
+    }
+    tools = tools.child(
+        hud_tool_button(
+            "pop-chapters-markers-toggle",
+            if markers {
+                "Markers: On"
+            } else {
+                "Markers: Off"
+            },
+            None,
+            markers,
+            p,
+        )
+        .h(26.0)
+        .radius(13.0)
+        .px(10.0)
+        .on_press(|app: &mut App| app.toggle_chapter_markers()),
+    );
     popover_shell(
         s,
         p,
         "pop-chapters",
-        ("Chapters", Some("C"), count),
+        ("Chapters", Some("C"), Some(tools)),
         380.0,
         list,
         None,
@@ -2937,29 +3199,117 @@ mod tests {
     }
 
     #[test]
-    fn minimum_width_keeps_transport_targets_inside_the_window() {
+    fn hover_preview_card_clamps_at_both_edges_and_shows_cached_frame() {
+        use rune::ImageCache;
+        use std::sync::Arc;
+
         let mut rt = cinema();
+        rt.frame(1.0 / 60.0);
+        let [tx, ty, tw, th] = bounds(&rt, "scrub-track");
+        let y = ty + th / 2.0;
+        let margin = 28.0;
+
+        // With no frame cached yet, the card keeps its shape, clamps at the left edge and draws
+        // the fallback dot.
+        rt.pointer_move(tx + 1.0, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.preview_inflight.contains(&(String::new(), 0)));
+        let [lx, ly, lw, lh] = bounds(&rt, "scrub-preview-card");
+        assert!(
+            (lw - 192.0).abs() < 0.5 && (lh - 108.0).abs() < 0.5,
+            "card {lw}x{lh}"
+        );
+        assert!(
+            lx >= margin - 0.5 && lx + lw <= rt.state.win_w - margin + 0.5,
+            "left edge x={lx} w={lw}"
+        );
+        assert!(ly >= margin - 0.5, "card top {ly}");
+        assert!(rt.find("scrub-preview-dot").is_some());
+        assert!(rt.find("scrub-preview-image").is_none());
+
+        // Cached frames for both ends of the 120 s timeline.
         rt.update(|s, _| {
-            s.playback.position_secs = 5_000.0;
-            s.playback.duration_secs = 10_000.0;
-            s.playback.volume = 100.0;
-            s.playback.speed = 1.25;
-            s.playback.clip_mark_in = Some(12.0);
-            s.playback.clip_mark_out = Some(24.0);
-            s.active_item.as_mut().unwrap().chapters.push(Chapter {
+            let cache = ImageCache::new(Arc::new(|| {}));
+            let frame = |pixel: [u8; 4]| cache.rgba(192, 108, pixel.repeat(192 * 108));
+            let item = s.active_item.as_mut().unwrap();
+            item.chapters.push(Chapter {
                 name: "Opening credits".into(),
-                ..Default::default()
+                start_secs: 0.0,
             });
+            s.show_chapter_markers = true;
+            let id = item.id.clone();
+            s.preview_thumbs
+                .insert((id.clone(), 0), frame([255, 0, 0, 255]));
+            s.preview_thumbs.insert((id, 120), frame([0, 255, 0, 255]));
         });
         rt.frame(1.0 / 60.0);
-        for key in [
-            "hud-play-toggle",
-            "hud-mute",
-            "hud-tracks",
-            "hud-speed",
-            "hud-fullscreen",
-        ] {
-            bounds(&rt, key);
+        assert!(rt.find("scrub-preview-image").is_some());
+        assert!(rt.find("scrub-preview-dot").is_none());
+        assert!(rt.find("scrub-preview-pill").is_some());
+        assert!(rt.find("scrub-preview-chapter").is_some());
+        rt.update(|s, _| s.toggle_chapter_markers());
+
+        // The right edge clamps the other way and still shows its cached frame.
+        rt.pointer_move(tx + tw - 1.0, y);
+        rt.frame(1.0 / 60.0);
+        let [rx, ry, rw, rh] = bounds(&rt, "scrub-preview-card");
+        assert!(
+            (rw - 192.0).abs() < 0.5 && (rh - 108.0).abs() < 0.5,
+            "card {rw}x{rh}"
+        );
+        assert!(
+            rx >= margin - 0.5 && rx + rw <= rt.state.win_w - margin + 0.5,
+            "right edge x={rx} w={rw}"
+        );
+        assert!(ry >= margin - 0.5, "card top {ry}");
+        assert!(rx > lx, "card follows the pointer across the track");
+        assert!(rt.find("scrub-preview-chapter").is_none());
+        assert!(rt.find("scrub-preview-image").is_some());
+        assert!(rt.find("scrub-preview-dot").is_none());
+    }
+
+    #[test]
+    fn minimum_width_keeps_transport_targets_inside_the_window() {
+        for width in [760.0, 840.0, 1090.0, 1180.0, 1350.0, 1500.0, 1650.0] {
+            let mut rt = cinema_at(width, 520.0);
+            rt.update(|s, _| {
+                s.playback.position_secs = 5_000.0;
+                s.playback.duration_secs = 10_000.0;
+                s.playback.volume = 100.0;
+                s.playback.speed = 1.25;
+                s.playback.secondary_subtitle_index = Some(2);
+                s.playback.clip_mark_in = Some(4_000.0);
+                s.active_item.as_mut().unwrap().chapters.push(Chapter {
+                    name: "Opening credits".into(),
+                    ..Default::default()
+                });
+            });
+            for mark_out in [None, Some(4_030.0)] {
+                rt.update(|s, _| s.playback.clip_mark_out = mark_out);
+                rt.frame(1.0 / 60.0);
+                let mut right = 0.0;
+                for key in [
+                    "hud-play-toggle",
+                    "hud-line-rewind",
+                    "hud-back-10",
+                    "hud-fwd-10",
+                    "hud-mute",
+                    "hud-volume",
+                    "hud-clip",
+                    "hud-clip-clear",
+                    "hud-chapters",
+                    "hud-speed",
+                    "hud-video",
+                    "hud-audio-out",
+                    "hud-tracks",
+                    "hud-next",
+                    "hud-fullscreen",
+                ] {
+                    let [x, _, w, _] = bounds(&rt, key);
+                    assert!(x >= right, "{key} overlaps at {width}");
+                    right = x + w;
+                }
+            }
         }
     }
 
@@ -3000,6 +3350,7 @@ mod tests {
         rt.pointer_move(x + w * 0.75, y);
         rt.frame(1.0 / 60.0);
         assert!((rt.state.scrub_preview_secs.unwrap() - 90.0).abs() < 0.1);
+        assert!(rt.state.preview_inflight.contains(&(String::new(), 90)));
         assert_eq!(rt.state.playback.position_secs, 0.0);
         rt.pointer_up(x + w * 0.75, y);
         rt.frame(1.0 / 60.0);
@@ -3119,11 +3470,12 @@ mod tests {
         assert!(rt.state.stats_for_nerds);
     }
 
-    const PANELS: [(PlayerPopover, &str, &str); 4] = [
+    const PANELS: [(PlayerPopover, &str, &str); 5] = [
         (PlayerPopover::Tracks, "hud-tracks", "pop-tracks"),
         (PlayerPopover::AudioOutput, "hud-audio-out", "pop-audio"),
         (PlayerPopover::Speed, "hud-speed", "pop-speed"),
         (PlayerPopover::Chapters, "hud-chapters", "pop-chapters"),
+        (PlayerPopover::Video, "hud-video", "pop-video"),
     ];
 
     fn add_chapters(rt: &mut rune::Runtime<App>, count: usize) {
@@ -3149,6 +3501,75 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn video_sheet_applies_live_settings_and_keeps_playing() {
+        let mut rt = cinema();
+        rt.update(|s, _| {
+            s.playback.paused = false;
+            s.playback.gpu_pass_us = 2_500;
+            s.show_chapter_markers = true;
+        });
+        rt.click("hud-video");
+        settle(&mut rt);
+        assert_eq!(rt.state.player_popover, PlayerPopover::Video);
+        for (i, preset) in ShaderPreset::ALL.into_iter().enumerate().rev() {
+            rt.click(&format!("pop-shader-{i}"));
+            assert_eq!(rt.state.playback.shader_preset, preset);
+        }
+        let [x, y, w, h] = bounds(&rt, "pop-video");
+        rt.wheel(x + w / 2.0, y + h / 2.0, -500.0);
+        settle(&mut rt);
+        for (i, mode) in ToneMapping::ALL.into_iter().enumerate().rev() {
+            rt.click(&format!("pop-tonemap-{i}"));
+            assert_eq!(rt.state.playback.hdr_tone_mapping, mode);
+        }
+        rt.click("pop-video-chapter-markers");
+        assert!(!rt.state.show_chapter_markers);
+        assert_eq!(rt.state.player_popover, PlayerPopover::Video);
+        tap_at(&mut rt, 80.0, 240.0);
+        assert_eq!(rt.state.player_popover, PlayerPopover::None);
+        assert!(!rt.state.playback.paused);
+    }
+
+    #[test]
+    fn hiding_chapter_markers_keeps_segments_and_chapter_navigation() {
+        let mut rt = cinema();
+        rt.update(|s, _| {
+            s.show_chapter_markers = true;
+            s.playback.position_secs = 20.0;
+            s.active_item.as_mut().unwrap().chapters.push(Chapter {
+                start_secs: 10.0,
+                name: "Opening credits".into(),
+            });
+            s.active_segments.push(runefin_core::models::MediaSegment {
+                id: "intro".into(),
+                kind: "Intro".into(),
+                start_secs: 10.0,
+                end_secs: 40.0,
+                source: "jellyfin".into(),
+            });
+        });
+        settle(&mut rt);
+        assert!(rt.find("ch-tick-0").is_some());
+        assert!(rt.find("hud-subtitle").is_some());
+        rt.click("hud-chapters");
+        settle(&mut rt);
+        rt.click("pop-chapters-markers-toggle");
+        settle(&mut rt);
+        assert!(!rt.state.show_chapter_markers);
+        assert!(rt.find("ch-tick-0").is_none());
+        assert!(rt.find("hud-subtitle").is_none());
+        assert!(rt.find("seg-band-0").is_some());
+        bounds(&rt, "pop-ch-0");
+        rt.click("pop-ch-0");
+        assert_eq!(rt.state.player_popover, PlayerPopover::Chapters);
+        rt.click("pop-chapters-markers-toggle");
+        settle(&mut rt);
+        assert!(rt.state.show_chapter_markers);
+        assert!(rt.find("ch-tick-0").is_some());
+        assert!(rt.find("hud-subtitle").is_some());
     }
 
     /// No engine runs here, so a leaked play/pause press is not observable. Every other control

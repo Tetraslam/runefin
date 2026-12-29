@@ -6,7 +6,7 @@ use runefin_core::models::{HomePayload, MediaItem, QueueEntry, format_runtime_sh
 
 use super::{action_focus, backdrop, catalog_register, facts, media_card, secondary};
 use crate::client::DaemonReq;
-use crate::state::{App, HOME_QUEUE, Route};
+use crate::state::{App, HOME_FROM_REQUESTS, HOME_QUEUE, Route};
 use crate::theme::{
     clean_display_title, clean_episode_title, ends_at_label, ghost_action, keycap, num,
     primary_cta, sans, serif,
@@ -51,7 +51,12 @@ pub fn view(s: &App, p: Paint) -> El {
         return page(waiting(s, p));
     };
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let shelves = [&home.continue_watching, &home.next_up, &home.recently_added];
+    let shelves = [
+        &home.continue_watching,
+        &home.next_up,
+        &home.from_requests,
+        &home.recently_added,
+    ];
     if home.hero.is_none() && home.queue.is_empty() && shelves.iter().all(|v| v.is_empty()) {
         return page(nothing_here(p, home, now_ms));
     }
@@ -66,12 +71,15 @@ pub fn view(s: &App, p: Paint) -> El {
             .child(spacer())
             .child(fresh_text(freshness(home, now_ms), p.muted())),
     });
-    // The order `App::move_selection` walks: 1, 2, queue, 3.
+    // The order `App::move_selection` walks: 1, 2, from requests, queue, 3.
     if !home.continue_watching.is_empty() {
         content = content.child(media_shelf(s, p, 1, &home.continue_watching));
     }
     if !home.next_up.is_empty() {
         content = content.child(media_shelf(s, p, 2, &home.next_up));
+    }
+    if !home.from_requests.is_empty() {
+        content = content.child(media_shelf(s, p, HOME_FROM_REQUESTS, &home.from_requests));
     }
     if !home.queue.is_empty() {
         content = content.child(queue_shelf(s, p, home));
@@ -602,13 +610,21 @@ fn media_shelf(s: &App, p: Paint, index: usize, items: &[MediaItem]) -> El {
     let (name, title, wide) = match index {
         1 => ("continue-watching", "Continue watching", true),
         2 => ("next-up", "Next up", true),
+        HOME_FROM_REQUESTS => ("from-requests", "From your requests", false),
         _ => ("recently-added", "Recently added", false),
     };
     let cards = items
         .iter()
         .enumerate()
         .map(|(i, item)| shelf_card(s, p, name, wide, item, [index, i]));
-    shelf(p, name, title, None, row().children(cards))
+    let trailing = (index == HOME_FROM_REQUESTS).then(|| {
+        text("arrived in your archive")
+            .key("from-requests-subtitle")
+            .font(num(11.5, 450.0, 15.0))
+            .color(p.muted())
+            .truncate()
+    });
+    shelf(p, name, title, trailing, row().children(cards))
 }
 
 /// The queued title as a media item: the catalog's when Home already holds it, otherwise what
@@ -619,6 +635,7 @@ fn queue_item(home: &HomePayload, entry: &QueueEntry) -> MediaItem {
         .iter()
         .chain(&home.continue_watching)
         .chain(&home.next_up)
+        .chain(&home.from_requests)
         .chain(&home.recently_added)
         .find(|item| item.id == entry.item_id);
     if let Some(item) = known {
@@ -981,6 +998,60 @@ mod tests {
             assert_eq!(age_label(now - ago_ms, now), want);
         }
         assert_eq!(age_label(0, now), "never synced");
+    }
+
+    #[test]
+    fn from_requests_shelf_keeps_its_order_and_gutter() {
+        let film = |id: &str| MediaItem {
+            id: id.into(),
+            name: "Kung Fu Hustle".into(),
+            item_type: "Movie".into(),
+            runtime_secs: 5966.,
+            is_favorite: id == "f1",
+            ..Default::default()
+        };
+        let mut app = App::new();
+        (app.win_w, app.win_h) = (1440., 1400.);
+        app.home = Some(HomePayload {
+            hero: Some(film("hero")),
+            continue_watching: vec![film("c")],
+            next_up: vec![film("n")],
+            from_requests: vec![film("f1"), film("f2")],
+            recently_added: vec![film("f1")],
+            queue: vec![QueueEntry {
+                id: 1,
+                position: 0,
+                item_id: "q".into(),
+                title: "Q".into(),
+                subtitle: String::new(),
+                item_type: "Movie".into(),
+                runtime_secs: 60.,
+                added_at: String::new(),
+            }],
+            ..Default::default()
+        });
+        let mut rt = rune::Runtime::new(app, crate::view, (1440., 1400.), rune::Env::new(true, 1.));
+        for _ in 0..12 {
+            rt.frame(1. / 120.);
+        }
+        let order = [
+            "shelf-continue-watching",
+            "shelf-next-up",
+            "shelf-from-requests",
+            "shelf-queue",
+            "shelf-recently-added",
+        ];
+        let ys: Vec<f32> = order.iter().map(|key| rect(&rt, key)[1]).collect();
+        assert!(ys.windows(2).all(|pair| pair[0] < pair[1]), "{ys:?}");
+        let gutter =
+            rect(&rt, "from-requests-card-f1")[0] - rect(&rt, "shelf-scroll-from-requests")[0];
+        assert_eq!(gutter, 28.);
+        rect(&rt, "from-requests-subtitle");
+        for shelf in ["from-requests", "recently-added"] {
+            let [x, y, w, h] = rect(&rt, &format!("{shelf}-card-f1"));
+            let [sx, sy, sw, sh] = rect(&rt, &format!("{shelf}-favorite-f1"));
+            assert!(sx >= x && sx + sw <= x + w && sy >= y + h - 15. && sy + sh <= y + h);
+        }
     }
 
     #[test]

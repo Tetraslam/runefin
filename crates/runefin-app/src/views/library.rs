@@ -115,6 +115,20 @@ pub fn view_library(s: &App, p: Paint, library_id: &str) -> El {
                     app.library_unwatched = !app.library_unwatched;
                     reload(app);
                 }),
+        )
+        .child(
+            ghost_action("lib-favorites-chip", "Favorites", None, p)
+                .role("button")
+                .label("Favorites")
+                .fill(
+                    p.spec
+                        .accent
+                        .alpha(if s.library_favorites { 0.17 } else { 0. }),
+                )
+                .on_press(|app: &mut App| {
+                    app.library_favorites = !app.library_favorites;
+                    reload(app);
+                }),
         );
     // Narrower windows have no room for the pane, so the button would do nothing.
     if s.can_dock_peek() {
@@ -458,13 +472,33 @@ fn peek(s: &App, p: Paint, selected: &MediaItem) -> El {
         );
     }
 
+    let favorite_label = if item.is_favorite {
+        "★ Favorite"
+    } else {
+        "☆ Favorite"
+    };
+    let favorite_id = item.id.clone();
+    let favorite_now = item.is_favorite;
+    let favorite_pill = ghost_action("peek-favorite", favorite_label, Some("F"), p)
+        .role("button")
+        .label(favorite_label)
+        .fill(if favorite_now {
+            p.spec.accent.alpha(0.14)
+        } else {
+            p.spec.ink.alpha(0.055)
+        })
+        .hover_fill(p.spec.ink.alpha(0.11))
+        .on_press(move |app: &mut App, tx: &mut Tx| {
+            app.toggle_favorite(favorite_id.clone(), favorite_now, tx);
+        });
     let mut info = col()
         .w_full()
         .px(18.)
         .pt(4.)
         .pb(20.)
         .gap(14.)
-        .child(heading);
+        .child(heading)
+        .child(row().w_full().child(favorite_pill));
     let fields = if item.is_youtube {
         let mut fields = Vec::new();
         if let Some(date) = upload_date(item) {
@@ -785,6 +819,7 @@ pub fn poster_grid(s: &App, p: Paint, items: &[MediaItem], prefix: &str, wide: b
 mod tests {
     use super::*;
     use crate::state::DiscoverTab;
+    use std::sync::mpsc;
 
     fn render(mut app: App, size: (f32, f32)) -> rune::Runtime<App> {
         (app.win_w, app.win_h) = size;
@@ -1216,5 +1251,131 @@ mod tests {
                 "{key} overflows vertically"
             );
         }
+    }
+
+    fn connected_library(
+        app: App,
+        size: (f32, f32),
+    ) -> (rune::Runtime<App>, mpsc::Receiver<DaemonReq>) {
+        let (tx, sent) = mpsc::channel();
+        let (_reply, rx) = mpsc::channel();
+        let mut app = app;
+        app.bridge = Some(crate::client::DaemonBridge {
+            tx,
+            rx,
+            base_url: String::new(),
+        });
+        (render(app, size), sent)
+    }
+
+    fn fetch_library(requests: &mpsc::Receiver<DaemonReq>) -> DaemonReq {
+        let mut found = None;
+        for req in requests.try_iter() {
+            if matches!(req, DaemonReq::FetchLibrary { .. }) {
+                assert!(found.is_none(), "more than one library reload was sent");
+                found = Some(req);
+            }
+        }
+        found.expect("no FetchLibrary request was sent")
+    }
+
+    #[test]
+    fn favorites_chip_preserves_filters_and_resets_selection() {
+        let mut app = library_app(
+            Some(vec![MediaItem {
+                id: "m".into(),
+                name: "Dune".into(),
+                item_type: "Movie".into(),
+                ..Default::default()
+            }]),
+            "dune",
+            true,
+        );
+        app.library_sort = "year".into();
+        app.lib_selected = 4;
+        let (mut rt, sent) = connected_library(app, (1440., 900.));
+        let [rx, ry, _rw, rh] = rect(&rt, "lib-favorites-chip");
+        let [ux, uy, uw, uh] = rect(&rt, "lib-unwatched");
+        assert!(rh >= 28. && uh >= 28.);
+        assert_eq!(ry, uy, "Favorites sits beside Unwatched");
+        assert!(rx > ux + uw, "Favorites follows Unwatched");
+
+        rt.click("lib-favorites-chip");
+        rt.frame(1. / 60.);
+        assert!(rt.state.library_favorites);
+        assert_eq!(rt.state.lib_selected, 0);
+        assert!(matches!(
+            fetch_library(&sent),
+            DaemonReq::FetchLibrary {
+                library_id,
+                unwatched: true,
+                favorites: true,
+                sort,
+                filter,
+            } if library_id == "l" && sort == "year" && filter == "dune"
+        ));
+
+        rt.click("lib-favorites-chip");
+        rt.frame(1. / 60.);
+        assert!(!rt.state.library_favorites);
+        assert!(matches!(
+            fetch_library(&sent),
+            DaemonReq::FetchLibrary {
+                favorites: false,
+                unwatched: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn favorites_chip_stays_inside_compact_toolbars() {
+        for width in [760., 800., 900., 1040., 1440.] {
+            let rt = render(library_app(None, "", true), (width, 640.));
+            assert_eq!(
+                rect(&rt, "lib-unwatched")[1],
+                rect(&rt, "lib-favorites-chip")[1],
+                "filter chips split at {width}"
+            );
+            for key in ["lib-unwatched", "lib-favorites-chip"] {
+                let [x, y, w, h] = rect(&rt, key);
+                assert!(
+                    x >= 0. && x + w <= width && y >= 0. && h >= 28.,
+                    "{key} at {width}: x={x} w={w} h={h}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn peek_favorite_pill_toggles_and_fits_the_dossier() {
+        let mut app = library_app(
+            Some(vec![MediaItem {
+                id: "film".into(),
+                item_type: "Movie".into(),
+                name: "Dune".into(),
+                ..Default::default()
+            }]),
+            "",
+            false,
+        );
+        app.peek_open = true;
+        let (mut rt, sent) = connected_library(app, (1200., 760.));
+        let [left, top, width, height] = rect(&rt, "peek-pane");
+        let [x, y, w, h] = rect(&rt, "peek-favorite");
+        assert!(w > 80. && h >= 28., "peek favorite has size {w}×{h}");
+        assert!(x >= left && x + w <= left + width, "pill overflows peek");
+        assert!(y >= top && y + h <= top + height, "pill overflows peek");
+        assert!(rt.find_by_role("button", "☆ Favorite").is_ok());
+
+        rt.click("peek-favorite");
+        rt.frame(1. / 60.);
+        assert!(rt.state.library_items["l"][0].is_favorite);
+        assert!(matches!(
+            sent.try_iter().find(|r| matches!(r, DaemonReq::SetFavorite { .. })),
+            Some(DaemonReq::SetFavorite { item_id, favorite: true }) if item_id == "film"
+        ));
+        assert!(rt.find_by_role("button", "★ Favorite").is_ok());
+        assert!(rt.find_by_role("button", "☆ Favorite").is_err());
     }
 }

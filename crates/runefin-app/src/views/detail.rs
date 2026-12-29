@@ -364,8 +364,26 @@ fn action_rail(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
         }
     }
     let id = item.id.clone();
+    let favorite_label = if item.is_favorite {
+        "★ Favorited"
+    } else {
+        "☆ Favorite"
+    };
+    let favorite_id = item.id.clone();
+    let favorite_now = item.is_favorite;
+    let mut favorite = ghost_action("det-favorite", favorite_label, None, p)
+        .role("button")
+        .label(favorite_label)
+        .focusable(true)
+        .focus_ring(2., 2., p.spec.accent)
+        .on_press(move |app: &mut App, tx: &mut Tx| {
+            app.toggle_favorite(favorite_id.clone(), favorite_now, tx);
+        });
+    if favorite_now {
+        favorite = favorite.fill(p.spec.accent.alpha(0.14));
+    }
     col().w_full().gap(4.).child(rail).child(
-        links.child(
+        links.child(favorite).child(
             ghost_action("det-refresh", "Refresh", None, p)
                 .focusable(true)
                 .focus_ring(2., 2., p.spec.accent)
@@ -945,6 +963,64 @@ mod tests {
     }
 
     #[test]
+    fn favorite_pill_toggles_without_stealing_an_action_slot() {
+        use crate::client::{DaemonBridge, DaemonReq};
+        use std::sync::mpsc;
+
+        let mut app = App::new();
+        let (tx, sent) = mpsc::channel();
+        let (_reply, rx) = mpsc::channel();
+        app.bridge = Some(DaemonBridge {
+            tx,
+            rx,
+            base_url: String::new(),
+        });
+        app.route = Route::Detail("show".into());
+        app.detail = Some(detail_of(series_with_providers(&[("Tmdb", "1399")])));
+        let mut rt = render(app, (1360., 860.));
+        assert!(rt.find_by_role("button", "☆ Favorite").is_ok());
+        let [_, fy, _, fh] = rect(&rt, "det-favorite");
+        let [_, iy, _, _] = rect(&rt, "det-identify");
+        let [_, rf_y, _, _] = rect(&rt, "det-refresh");
+        assert_eq!(fy, iy, "favorite sits beside Identify");
+        assert_eq!(fy, rf_y, "favorite sits beside Refresh");
+        assert!(fh >= 24.);
+        assert_eq!(rt.state.detail_action_count(), 6);
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("det-action-focus"))
+                .count(),
+            1
+        );
+
+        rt.click("det-favorite");
+        rt.frame(1. / 60.);
+        assert!(rt.state.detail.as_ref().unwrap().item.is_favorite);
+        assert!(sent.try_iter().any(
+            |r| matches!(r, DaemonReq::SetFavorite { item_id, favorite: true } if item_id == "show")
+        ));
+        assert!(rt.find_by_role("button", "★ Favorited").is_ok());
+        assert!(rt.find_by_role("button", "☆ Favorite").is_err());
+        assert_eq!(rt.state.detail_action_btn, 0);
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("det-action-focus"))
+                .count(),
+            1
+        );
+
+        rt.click("det-favorite");
+        rt.frame(1. / 60.);
+        assert!(!rt.state.detail.as_ref().unwrap().item.is_favorite);
+        assert!(sent.try_iter().any(
+            |r| matches!(r, DaemonReq::SetFavorite { item_id, favorite: false } if item_id == "show")
+        ));
+        assert!(rt.find_by_role("button", "☆ Favorite").is_ok());
+    }
+
+    #[test]
     fn request_more_seasons_fits_a_compact_detail_page() {
         let mut app = App::new();
         app.route = Route::Detail("show".into());
@@ -959,6 +1035,7 @@ mod tests {
             "det-played",
             "det-identify",
             "det-request-seasons",
+            "det-favorite",
             "det-refresh",
         ] {
             let [x, _, w, h] = rect(&rt, key);

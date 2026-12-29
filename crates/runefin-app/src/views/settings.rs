@@ -4,7 +4,7 @@ use rune_ui::{
     SettingsSection, StatusPill, Tone, icons, page, settings::scroll_body,
 };
 
-use runefin_core::config::AudioDefaultPolicy;
+use runefin_core::config::{AudioDefaultPolicy, ShaderPreset, ToneMapping};
 use runefin_core::models::{SeerrAuthSource, SeerrStatus};
 
 use crate::client::DaemonReq;
@@ -14,6 +14,8 @@ use crate::theme::{ghost_action, serif};
 const SEG_W: f32 = 128.0;
 /// Below this window width the audio policy control sits under its description.
 const STACK_AUDIO_BELOW: f32 = 1000.0;
+/// Below this window width the shader and HDR pickers sit under their descriptions.
+const STACK_PICKERS_BELOW: f32 = 960.0;
 
 fn save(app: &App) {
     app.send(DaemonReq::SaveConfig(app.config.clone()));
@@ -132,9 +134,18 @@ fn playback_sec(s: &App, p: Paint) -> El {
         (_, Some(d)) => format!("Titles start on {d}."),
     };
 
+    let shader_idx = ShaderPreset::ALL
+        .iter()
+        .position(|preset| *preset == pb.shader_preset);
+    let tonemap_idx = ToneMapping::ALL
+        .iter()
+        .position(|mode| *mode == pb.hdr_tone_mapping);
+
     // Three wide segments beside a long explanation squeeze it to four lines.
     let mut audio_p = p;
     audio_p.layout.stacked_rows |= s.win_w < STACK_AUDIO_BELOW;
+    let mut picker_p = p;
+    picker_p.layout.stacked_rows |= s.win_w < STACK_PICKERS_BELOW;
 
     SettingsSection::new("set-playback", "Playback")
         .row(
@@ -230,6 +241,71 @@ fn playback_sec(s: &App, p: Paint) -> El {
                     save(app);
                 })
                 .build(p),
+        )
+        .row(
+            SettingsRow::new("set-chapter-markers", "Show chapter markers on timeline")
+                .description("Mark chapter starts on the playback timeline.")
+                .switch(pb.show_chapter_markers, |app: &mut App, on| {
+                    app.config.playback.show_chapter_markers = on;
+                    app.show_chapter_markers = on;
+                    save(app);
+                })
+                .build(p),
+        )
+        .row(
+            SettingsRow::new("set-shader", "Default video shader")
+                .description("Scaler and shader chain for playback. Changes apply live while watching.")
+                .control(
+                    Segmented::new(
+                        "set-shader-seg",
+                        &["Reference", "Anime4K A", "Anime4K B", "Anime4K C"],
+                        shader_idx,
+                    )
+                    .fit()
+                    .columns(84.0)
+                    .on_pick(|app: &mut App, idx, _| {
+                        let preset = ShaderPreset::ALL.get(idx).copied().unwrap_or_default();
+                        app.config.playback.shader_preset = preset;
+                        if app.playback.active {
+                            app.set_shader_preset(preset);
+                        }
+                        save(app);
+                    })
+                    .build(p),
+                )
+                .build(picker_p),
+        )
+        .row(
+            SettingsRow::new("set-auto-anime4k", "Auto-enable Anime4K for anime")
+                .description("Automatically use Anime4K Mode A on anime episodes and films.")
+                .switch(pb.auto_anime4k, |app: &mut App, on| {
+                    app.config.playback.auto_anime4k = on;
+                    save(app);
+                })
+                .build(p),
+        )
+        .row(
+            SettingsRow::new("set-tonemap", "HDR tone-mapping")
+                .description("Curve for HDR highlights. Changes apply live while watching.")
+                .control(
+                    Segmented::new(
+                        "set-tonemap-seg",
+                        &["Auto", "BT.2446a", "Spline", "Reinhard", "Clip"],
+                        tonemap_idx,
+                    )
+                    .fit()
+                    .columns(72.0)
+                    .on_pick(|app: &mut App, idx, _| {
+                        let mode = ToneMapping::ALL.get(idx).copied().unwrap_or_default();
+                        app.config.playback.hdr_tone_mapping = mode;
+                        if app.playback.active {
+                            app.set_tone_mapping(mode);
+                        }
+                        save(app);
+                    })
+                    .build(p),
+                )
+                .build(picker_p),
         )
         .build(p)
 }
@@ -1035,6 +1111,253 @@ mod tests {
             let [row_x, _, row_w, _] = rect("set-audio-pol");
             assert!(x + w <= row_x + row_w);
             assert_eq!(x < row_x + row_w / 4. && y > title_y + title_h, stacked);
+        }
+    }
+
+    #[test]
+    fn playback_pickers_stack_below_their_description_when_narrow() {
+        for (width, stacked) in [(959., true), (960., false)] {
+            for (row_key, title_key, seg_key) in [
+                ("set-shader", "set-shader-title", "set-shader-seg"),
+                ("set-tonemap", "set-tonemap-title", "set-tonemap-seg"),
+            ] {
+                let mut app = App::new();
+                app.route = Route::Settings;
+                app.win_w = width;
+                let mut rt = Runtime::new(app, crate::view, (width, 900.), Env::new(true, 1.));
+                settle(&mut rt);
+                rt.update(|_, tx| tx.scroll_into_view(row_key));
+                for _ in 0..90 {
+                    rt.frame(1. / 60.);
+                }
+                let rect = |key: &str| {
+                    rt.elements()
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("{key} not mounted at {width}"))
+                        .rect
+                };
+                let [_, title_y, _, title_h] = rect(title_key);
+                let [x, y, w, _] = rect(seg_key);
+                let [row_x, _, row_w, _] = rect(row_key);
+                assert!(
+                    x + w <= row_x + row_w + 0.5,
+                    "{seg_key} overflows at {width}"
+                );
+                assert_eq!(
+                    x < row_x + row_w / 4. && y > title_y + title_h,
+                    stacked,
+                    "{seg_key} stacking at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn playback_controls_fit_without_clipping_at_narrow_and_desktop_widths() {
+        for (width, height) in [(800., 600.), (900., 700.), (1440., 900.)] {
+            let mut app = App::new();
+            app.route = Route::Settings;
+            app.win_w = width;
+            app.win_h = height;
+            let mut rt = Runtime::new(app, crate::view, (width, height), Env::new(true, 1.));
+            settle(&mut rt);
+            let inside = |inner: [f32; 4], outer: [f32; 4]| {
+                inner[0] >= outer[0] - 0.5
+                    && inner[1] >= outer[1] - 0.5
+                    && inner[0] + inner[2] <= outer[0] + outer[2] + 0.5
+                    && inner[1] + inner[3] <= outer[1] + outer[3] + 0.5
+            };
+            for (row_key, control_keys) in [
+                ("set-chapter-markers", vec!["switch"]),
+                ("set-shader", vec!["set-shader-seg"]),
+                ("set-auto-anime4k", vec!["switch"]),
+                ("set-tonemap", vec!["set-tonemap-seg"]),
+            ] {
+                rt.update(|_, tx| tx.scroll_into_view(row_key));
+                for _ in 0..90 {
+                    rt.frame(1. / 60.);
+                }
+                let all = rt.elements();
+                let row = all
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(row_key))
+                    .unwrap_or_else(|| panic!("{row_key} missing at {width}x{height}"));
+                let scroll = all
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("settings-scroll"))
+                    .expect("settings scroll");
+                assert!(
+                    inside(row.rect, scroll.rect),
+                    "{row_key} clipped at {width}x{height}: {:?} in {:?}",
+                    row.rect,
+                    scroll.rect
+                );
+                let prefix = format!("{}/", row.path);
+                for control_key in control_keys {
+                    let control = all
+                        .iter()
+                        .find(|e| {
+                            e.key.as_deref() == Some(control_key) && e.path.starts_with(&prefix)
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{control_key} missing in {row_key} at {width}x{height}")
+                        });
+                    assert!(
+                        control.rect[2] > 0. && control.rect[3] > 0.,
+                        "{control_key} collapsed in {row_key} at {width}x{height}"
+                    );
+                    assert!(
+                        inside(control.rect, row.rect),
+                        "{control_key} clipped in {row_key} at {width}x{height}: {:?} vs {:?}",
+                        control.rect,
+                        row.rect
+                    );
+                }
+                if row_key == "set-shader" || row_key == "set-tonemap" {
+                    let seg_key = if row_key == "set-shader" {
+                        "set-shader-seg"
+                    } else {
+                        "set-tonemap-seg"
+                    };
+                    let seg = all
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(seg_key))
+                        .expect("segmented");
+                    let seg_prefix = format!("{}/", seg.path);
+                    let mut segments = all
+                        .iter()
+                        .filter(|e| {
+                            e.path.starts_with(&seg_prefix)
+                                && e.key.as_deref().is_some_and(|k| k.starts_with(seg_key))
+                                && e.key.as_deref() != Some(seg_key)
+                        })
+                        .collect::<Vec<_>>();
+                    let expected = if row_key == "set-shader" { 4 } else { 5 };
+                    assert!(
+                        segments.len() >= expected,
+                        "{seg_key} has {} parts at {width}x{height}",
+                        segments.len()
+                    );
+                    segments.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+                    for part in &segments {
+                        assert!(
+                            part.rect[2] > 0. && part.rect[3] > 0.,
+                            "empty part in {seg_key} at {width}x{height}"
+                        );
+                        assert!(
+                            inside(part.rect, seg.rect),
+                            "part clipped in {seg_key} at {width}x{height}: {:?} vs {:?}",
+                            part.rect,
+                            seg.rect
+                        );
+                    }
+                }
+                for element in all.iter().filter(|e| e.path.starts_with(&prefix)) {
+                    assert!(
+                        element.rect[0] >= row.rect[0] - 0.5
+                            && element.rect[0] + element.rect[2] <= row.rect[0] + row.rect[2] + 0.5,
+                        "{:?} overflows {row_key} at {width}x{height}: {:?} vs {:?}",
+                        element.key,
+                        element.rect,
+                        row.rect
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn playback_controls_apply_and_save_config() {
+        for (width, height) in [(800., 600.), (1440., 900.)] {
+            let (tx, sent) = mpsc::channel();
+            let mut app = App::new();
+            app.bridge = Some(DaemonBridge {
+                tx,
+                rx: mpsc::channel().1,
+                base_url: String::new(),
+            });
+            let mut rt = settings_rt(app, (width, height));
+
+            let show = |rt: &mut Runtime<App>, key: &str| {
+                rt.update(|_, tx| tx.scroll_into_view(key));
+                for _ in 0..90 {
+                    rt.frame(1. / 60.);
+                }
+            };
+            let saved = |sent: &Receiver<DaemonReq>| {
+                sent.try_iter()
+                    .filter_map(|req| match req {
+                        DaemonReq::SaveConfig(config) => Some(config),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            show(&mut rt, "set-chapter-markers");
+            rt.click("set-chapter-markers/switch");
+            settle(&mut rt);
+            assert!(!rt.state.config.playback.show_chapter_markers);
+            assert!(!rt.state.show_chapter_markers);
+            let configs = saved(&sent);
+            let last = configs.last().expect("chapter markers saved");
+            assert!(!last.playback.show_chapter_markers);
+
+            show(&mut rt, "set-shader");
+            rt.click("set-shader-seg-1");
+            settle(&mut rt);
+            assert_eq!(
+                rt.state.config.playback.shader_preset,
+                ShaderPreset::Anime4kA
+            );
+            assert_eq!(rt.state.playback.shader_preset, ShaderPreset::Reference);
+            assert_eq!(
+                saved(&sent).last().unwrap().playback.shader_preset,
+                ShaderPreset::Anime4kA
+            );
+            rt.update(|s, _| s.playback.active = true);
+            show(&mut rt, "set-shader");
+            rt.click("set-shader-seg-3");
+            settle(&mut rt);
+            assert_eq!(
+                rt.state.config.playback.shader_preset,
+                ShaderPreset::Anime4kC
+            );
+            assert_eq!(rt.state.playback.shader_preset, ShaderPreset::Anime4kC);
+            assert_eq!(
+                saved(&sent).last().unwrap().playback.shader_preset,
+                ShaderPreset::Anime4kC
+            );
+
+            show(&mut rt, "set-auto-anime4k");
+            rt.click("set-auto-anime4k/switch");
+            settle(&mut rt);
+            assert!(rt.state.config.playback.auto_anime4k);
+            assert!(saved(&sent).last().unwrap().playback.auto_anime4k);
+
+            rt.update(|s, _| s.playback.active = false);
+            show(&mut rt, "set-tonemap");
+            rt.click("set-tonemap-seg-2");
+            settle(&mut rt);
+            assert_eq!(
+                rt.state.config.playback.hdr_tone_mapping,
+                ToneMapping::Spline
+            );
+            assert_eq!(rt.state.playback.hdr_tone_mapping, ToneMapping::Auto);
+            assert_eq!(
+                saved(&sent).last().unwrap().playback.hdr_tone_mapping,
+                ToneMapping::Spline
+            );
+            rt.update(|s, _| s.playback.active = true);
+            show(&mut rt, "set-tonemap");
+            rt.click("set-tonemap-seg-4");
+            settle(&mut rt);
+            assert_eq!(rt.state.config.playback.hdr_tone_mapping, ToneMapping::Clip);
+            assert_eq!(rt.state.playback.hdr_tone_mapping, ToneMapping::Clip);
+            assert_eq!(
+                saved(&sent).last().unwrap().playback.hdr_tone_mapping,
+                ToneMapping::Clip
+            );
         }
     }
 

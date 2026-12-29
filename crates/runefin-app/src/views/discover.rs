@@ -1,6 +1,6 @@
 use crate::client::DaemonReq;
 use crate::state::{App, DiscoverFocus, DiscoverKind, DiscoverTab};
-use crate::theme::{divider_keyed, ghost_action, num, sans, serif};
+use crate::theme::{divider_keyed, ghost_action, mono, num, sans, serif};
 use crate::theme::{floating_sheet, keycap};
 use rune::{Color, El, Tx, col, el, row, spacer, text};
 use rune_ui::{Paint, SearchBar, Segmented, TabBar, TabItem};
@@ -35,6 +35,46 @@ fn badge(p: Paint, key: impl Into<String>, label: &str) -> El {
                 .font(num(10.5, 600., 14.))
                 .color(Color::srgb(ink)),
         )
+}
+
+/// ETA copy arrives as a short human label such as `6m left`. Anything else is ignored.
+fn eta_label(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    (!raw.is_empty() && raw.chars().count() <= 24 && !raw.chars().any(|ch| ch.is_control()))
+        .then(|| raw.to_owned())
+}
+
+/// Requests and Peek share the same label. Only draw a bar for measured progress.
+fn download_line(p: Paint, key: String, progress: Option<f64>, eta: Option<&str>) -> Option<El> {
+    let progress = progress.filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
+    let label = match (progress, eta) {
+        (Some(value), Some(eta)) => format!("{}% · {eta}", value.round()),
+        (Some(value), None) => format!("{}%", value.round()),
+        (None, Some(eta)) => eta.to_owned(),
+        (None, None) => return None,
+    };
+    let amber = p.warning();
+    let label = text(label)
+        .key(format!("{key}-label"))
+        .font(mono(11.5, 500., 16.))
+        .color(amber);
+    let mut line = row().key(key).w_full().gap(8.).center_y().child(label);
+    if let Some(value) = progress {
+        line = line.child(
+            el().grow(1.)
+                .min_w(0.)
+                .h(3.)
+                .radius(1.5)
+                .fill(p.spec.ink.alpha(0.1))
+                .child(
+                    el().h_full()
+                        .w_frac((value / 100.) as f32)
+                        .radius(1.5)
+                        .fill(amber),
+                ),
+        );
+    }
+    Some(line)
 }
 
 fn connection(s: &App, p: Paint) -> El {
@@ -1435,6 +1475,9 @@ mod dossier {
         }
 
         if let Some(meta) = &meta {
+            if let Some(download) = dossier_download_line(meta, p, &base) {
+                content = content.child(download);
+            }
             if !meta.genres.is_empty() {
                 let mut genres = row()
                     .key(format!("{base}:genres"))
@@ -1632,6 +1675,7 @@ mod dossier {
         request_status: Option<i32>,
         is_in_library: bool,
         download_progress: Option<f64>,
+        download_eta: Option<String>,
         partial: bool,
     }
 
@@ -1673,9 +1717,15 @@ mod dossier {
                     .or_else(|| d.requests.first().map(|row| row.request_status))
             },
         );
+        // Detail carries progress; the loaded request row carries the same download's ETA.
+        let request_row = s.discover.requests.iter().find(|row| {
+            row.tmdb_id == subject.1 && kind_of(&row.media_type) == Some(subject.0.as_str())
+        });
         let download_progress = d
             .and_then(|d| d.download_progress)
+            .or_else(|| request_row.and_then(|row| row.download_progress))
             .filter(|value| value.is_finite() && (0.0..=100.0).contains(value));
+        let download_eta = eta_label(request_row.and_then(|row| row.download_eta.as_deref()));
         let partial = media_status == Some(4)
             || (jellyfin_id.is_some()
                 && subject.0 == "tv"
@@ -1724,6 +1774,7 @@ mod dossier {
             request_status,
             is_in_library: d.is_none() && b.is_some_and(|b| b.is_in_library),
             download_progress,
+            download_eta,
             partial,
         })
     }
@@ -1808,13 +1859,14 @@ mod dossier {
         if meta.jellyfin_id.is_some() {
             return Some("In Library");
         }
+        let downloading = meta.download_progress.is_some() || meta.download_eta.is_some();
         match meta.media_status {
-            Some(2) => Some(if meta.download_progress.is_some() {
+            Some(2) => Some(if downloading {
                 "Downloading"
             } else {
                 "Pending"
             }),
-            Some(3) => Some(if meta.download_progress.is_some() {
+            Some(3) => Some(if downloading {
                 "Downloading"
             } else {
                 "Processing"
@@ -1839,6 +1891,21 @@ mod dossier {
             && (meta.media_status == Some(5)
                 || (meta.media_status.is_none() && meta.is_in_library));
         available_without_local.then_some("Not linked locally")
+    }
+
+    fn dossier_download_line(meta: &Meta, p: Paint, base: &str) -> Option<El> {
+        if meta.media_status == Some(5)
+            || meta.is_in_library
+            || matches!(meta.request_status, Some(3..=5))
+        {
+            return None;
+        }
+        download_line(
+            p,
+            format!("{base}:download"),
+            meta.download_progress,
+            meta.download_eta.as_deref(),
+        )
     }
 
     fn credit_line(p: Paint, key: String, label: &str, names: &[String]) -> El {
@@ -2375,32 +2442,11 @@ mod requests {
         if !active {
             return None;
         }
-        let raw = item.download_progress?;
-        if !raw.is_finite() || !(0.0..=100.0).contains(&raw) {
-            return None;
-        }
-        let percent = raw.round() as i64;
-        let frac = (raw / 100.).clamp(0., 1.) as f32;
-        let amber = p.warning();
-        Some(
-            row()
-                .key(discover_request_key(item.id, "progress"))
-                .w_full()
-                .gap(8.)
-                .center_y()
-                .child(
-                    text(format!("{percent}%"))
-                        .font(num(11.5, 500., 16.))
-                        .color(amber),
-                )
-                .child(
-                    el().grow(1.)
-                        .min_w(0.)
-                        .h(3.)
-                        .radius(1.5)
-                        .fill(p.spec.ink.alpha(0.1))
-                        .child(el().h_full().w_frac(frac).radius(1.5).fill(amber)),
-                ),
+        download_line(
+            p,
+            discover_request_key(item.id, "progress"),
+            item.download_progress,
+            eta_label(item.download_eta.as_deref()).as_deref(),
         )
     }
 
@@ -2888,6 +2934,13 @@ mod requests {
                 .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
         }
 
+        fn text_of(rt: &Runtime<App>, key: &str) -> Option<String> {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .and_then(|e| e.text.or(e.label).or(e.accessible_name))
+        }
+
         fn bridge(rt: &mut Runtime<App>) -> Receiver<DaemonReq> {
             let (tx, sent) = mpsc::channel();
             rt.state.bridge = Some(DaemonBridge {
@@ -3039,6 +3092,40 @@ mod requests {
             assert!(rt.state.discover.cancelling.contains(&1));
             assert!(!rt.state.discover.cancel_confirm.contains_key(&1));
             assert!(has(&rt, "req:1:row"), "row stays until the server confirms");
+        }
+
+        #[test]
+        fn requests_render_download_eta_alongside_progress() {
+            let mut rows = vec![
+                request(1, "movie", 2, Some(3), Some(7)),
+                request(2, "movie", 2, Some(3), Some(7)),
+                request(3, "movie", 2, Some(3), Some(7)),
+                request(4, "movie", 5, Some(5), Some(7)),
+                request(5, "movie", 2, Some(3), Some(7)),
+            ];
+            rows[0].download_progress = Some(42.0);
+            rows[0].download_eta = Some("6m left".into());
+            rows[1].download_progress = Some(42.0);
+            rows[2].download_eta = Some("6m left".into());
+            rows[3].download_progress = Some(88.0);
+            rows[3].download_eta = Some("1m left".into());
+            rows[4].download_progress = Some(10.0);
+            rows[4].download_eta = Some("   ".into());
+            let rt = render(app_with(rows), 900., 700.);
+            assert_eq!(
+                text_of(&rt, "req:1:progress-label").as_deref(),
+                Some("42% · 6m left")
+            );
+            assert!(has(&rt, "req:1:progress"));
+            assert_eq!(text_of(&rt, "req:2:progress-label").as_deref(), Some("42%"));
+            assert_eq!(
+                text_of(&rt, "req:3:progress-label").as_deref(),
+                Some("6m left")
+            );
+            assert!(has(&rt, "req:3:progress"));
+            assert!(!has(&rt, "req:4:progress"));
+            assert!(!has(&rt, "req:4:progress-label"));
+            assert_eq!(text_of(&rt, "req:5:progress-label").as_deref(), Some("10%"));
         }
 
         #[test]
@@ -3406,6 +3493,56 @@ mod tests {
         assert!(rt.state.discover.search_loading);
         assert_eq!(rt.state.discover.search_gen, 1);
         rect(&rt, "disc:local:local:card");
+    }
+
+    #[test]
+    fn peek_dossier_renders_download_eta_alongside_progress() {
+        for (w, h) in [(900., 700.), (1440., 900.)] {
+            for (progress, eta, expected) in [
+                (Some(42.0), Some("6m left"), "42% · 6m left"),
+                (Some(42.0), None, "42%"),
+                (None, Some("6m left"), "6m left"),
+            ] {
+                let mut app = App::new();
+                app.discover.peek_open = true;
+                app.discover.peek_subject = Some(("movie".into(), 101));
+                app.discover.focus = DiscoverFocus::Peek;
+                app.discover.requests = vec![runefin_core::SeerrRequestItem {
+                    id: 7,
+                    media_type: "movie".into(),
+                    tmdb_id: 101,
+                    title: "Archive print 101".into(),
+                    request_status: 2,
+                    media_status: Some(3),
+                    download_progress: progress,
+                    download_eta: eta.map(str::to_owned),
+                    ..Default::default()
+                }];
+                app.discover.peek_detail = Some(SeerrDetail {
+                    id: 101,
+                    media_type: "movie".into(),
+                    title: "Archive print 101".into(),
+                    media_status: Some(3),
+                    download_progress: progress,
+                    ..Default::default()
+                });
+                let rt = render(app, w, h);
+                let label = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| {
+                        e.key.as_deref() == Some("disc:peek:movie:101:download-label") && !e.exiting
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing dossier download label at {w}x{h} for {expected}")
+                    });
+                assert_eq!(
+                    label.text.as_deref(),
+                    Some(expected),
+                    "dossier download copy at {w}x{h}"
+                );
+            }
+        }
     }
 
     #[test]

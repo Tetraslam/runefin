@@ -41,6 +41,13 @@ static PLAY: Icon = Icon {
     body: r#"<path d="M8 5.2v13.6L18.8 12 8 5.2Z" fill="currentColor"/>"#,
 };
 
+/// Filled star for a favorite, kept small and beside the metadata so it never covers artwork.
+static FAVORITE: Icon = Icon {
+    name: "runefin-favorite",
+    view: 24.,
+    body: r#"<path d="m12 2.8 2.8 5.8 6.4.9-4.6 4.5 1.1 6.4L12 17.4l-5.7 3 1.1-6.4L2.8 9.5l6.4-.9L12 2.8Z" fill="currentColor"/>"#,
+};
+
 /// Shared `(item_id, kind, width)` for prefetch and painting.
 pub fn card_art_spec(item: &MediaItem, wide: bool) -> (&str, &'static str, u32) {
     const STILL: u32 = 640;
@@ -628,6 +635,7 @@ fn card_at_width(
         title.as_str(),
         detail.as_str(),
         time.as_deref().unwrap_or(""),
+        if item.is_favorite { "Favorite" } else { "" },
     ]
     .into_iter()
     .filter(|part| !part.is_empty())
@@ -711,6 +719,17 @@ fn card_at_width(
     }
     if let Some(time) = time {
         second = second.child(quiet(time));
+    }
+    if item.is_favorite {
+        // Theme accent passes 4.5:1 on the card stock in both themes.
+        second = second.child(
+            row()
+                .key(format!("{key_prefix}-favorite-{}", item.id))
+                .size(12., 15.)
+                .center_y()
+                .justify_center()
+                .child(icon(&FAVORITE, 11.).color(p.spec.accent).a11y_hidden()),
+        );
     }
     card.child(print).child(
         col()
