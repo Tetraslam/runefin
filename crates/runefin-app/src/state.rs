@@ -610,6 +610,10 @@ pub struct App {
     pub density: Density,
     pub win_w: f32,
     pub win_h: f32,
+    pub win_scale: f32,
+    /// Last physical pixel size sent to `runefin-player` (`PlayerCmd::Resize`).
+    pub player_surface_px: [u32; 2],
+    resize_due: Option<(Instant, [u32; 2])>,
 
     pub route: Route,
     /// Where Back leads, oldest first. Never holds `Player`, which is left rather than revisited.
@@ -750,6 +754,9 @@ impl App {
             density: Density::Standard,
             win_w: 1360.0,
             win_h: 860.0,
+            win_scale: 1.0,
+            player_surface_px: [1920, 1080],
+            resize_due: None,
             route: Route::Home,
             route_history: Vec::new(),
             lib_cursors: HashMap::new(),
@@ -4363,7 +4370,75 @@ impl App {
                 self.last_sub_pos = desired;
             }
         }
+
+        // Resize the zero-copy DMA-BUF FBO to match the physical display pixels after resize settles.
+        if let Some((at, target)) = self.resize_due {
+            let now = Instant::now();
+            if now >= at {
+                self.resize_due = None;
+                if let Some(player) = &self.player
+                    && target != self.player_surface_px
+                {
+                    player.send(PlayerCmd::Resize(target));
+                    self.player_surface_px = target;
+                }
+            } else {
+                tx.wake_after(at - now);
+            }
+        }
         changed
+    }
+
+    /// Physical pixel target for the video DMA-BUF FBO (even dimensions, 640×360..=3840×2160).
+    pub fn desired_surface_px(win_w: f32, win_h: f32, scale: f32) -> [u32; 2] {
+        let s = if scale.is_finite() && scale > 0.25 {
+            scale
+        } else {
+            1.0
+        };
+        let even = |v: f32, lo: u32, hi: u32| -> u32 {
+            let px = (v * s).round().clamp(lo as f32, hi as f32) as u32;
+            (px & !1).max(lo)
+        };
+        [even(win_w, 640, 3840), even(win_h, 360, 2160)]
+    }
+
+    pub fn note_viewport(&mut self, w: f32, h: f32, scale: f32, tx: &mut Tx) {
+        self.win_w = w;
+        self.win_h = h;
+        self.win_scale = scale;
+        let target = Self::desired_surface_px(w, h, scale);
+        if self.player.is_some() && target != self.player_surface_px {
+            let wait = Duration::from_millis(120);
+            self.resize_due = Some((Instant::now() + wait, target));
+            tx.wake_after(wait);
+        }
+    }
+
+    /// Refreshes Home plus whichever catalog/Discover view is currently open after a daemon sync.
+    pub fn refresh_catalog_views(&mut self) {
+        self.send(DaemonReq::FetchHome);
+        match self.route.clone() {
+            Route::Library(id) => {
+                self.send(DaemonReq::FetchLibrary {
+                    library_id: id,
+                    unwatched: self.library_unwatched,
+                    sort: self.library_sort.clone(),
+                    filter: self.search_bar.query().to_string(),
+                });
+                if let Some(peek) = self.peek_item_id.clone() {
+                    self.send(DaemonReq::FetchDetail(peek));
+                }
+            }
+            Route::Detail(id) => self.send(DaemonReq::FetchDetail(id)),
+            Route::Person(name) => self.send(DaemonReq::FetchPerson(name)),
+            Route::Studio(name) => self.send(DaemonReq::FetchStudio(name)),
+            Route::Discover => {
+                self.load_seerr_discover(false);
+                self.load_seerr_requests();
+            }
+            _ => {}
+        }
     }
 
     fn subtitle_position(&self) -> i32 {
@@ -4576,7 +4651,7 @@ impl App {
     fn handle_remote_command(&mut self, cmd: &serde_json::Value, tx: &mut Tx) {
         let name = cmd["cmd"].as_str().unwrap_or("");
         match name {
-            "refresh_home" => self.send(DaemonReq::FetchHome),
+            "refresh_home" => self.refresh_catalog_views(),
             "refresh_queue" => self.send(DaemonReq::FetchQueue),
             "refresh_downloads" => self.send(DaemonReq::FetchDownloads),
             "play" => {
@@ -5916,6 +5991,68 @@ mod tests {
             .unwrap();
         app.poll(&mut tx);
         assert_eq!(app.discover.requests[0].id, 2);
+    }
+
+    #[test]
+    fn sync_updated_refreshes_active_library_detail_and_discover_without_reload() {
+        let (mut app, requests, responses) = connected();
+        let mut tx = Tx::default();
+
+        app.route = Route::Library("movies".into());
+        app.peek_item_id = Some("m-1".into());
+        responses
+            .send(DaemonResp::RemoteCommand(serde_json::json!({
+                "cmd": "refresh_home"
+            })))
+            .unwrap();
+        app.poll(&mut tx);
+        let got: Vec<DaemonReq> = requests.try_iter().collect();
+        assert!(got.iter().any(|r| matches!(r, DaemonReq::FetchHome)));
+        assert!(got.iter().any(
+            |r| matches!(r, DaemonReq::FetchLibrary { library_id, .. } if library_id == "movies")
+        ));
+        assert!(
+            got.iter()
+                .any(|r| matches!(r, DaemonReq::FetchDetail(id) if id == "m-1"))
+        );
+
+        app.route = Route::Detail("show-9".into());
+        responses
+            .send(DaemonResp::RemoteCommand(serde_json::json!({
+                "cmd": "refresh_home"
+            })))
+            .unwrap();
+        app.poll(&mut tx);
+        let got: Vec<DaemonReq> = requests.try_iter().collect();
+        assert!(
+            got.iter()
+                .any(|r| matches!(r, DaemonReq::FetchDetail(id) if id == "show-9"))
+        );
+
+        app.route = Route::Discover;
+        responses
+            .send(DaemonResp::RemoteCommand(serde_json::json!({
+                "cmd": "refresh_home"
+            })))
+            .unwrap();
+        app.poll(&mut tx);
+        let got: Vec<DaemonReq> = requests.try_iter().collect();
+        assert!(
+            got.iter()
+                .any(|r| matches!(r, DaemonReq::FetchSeerrDiscover { refresh: false, .. }))
+        );
+        assert!(
+            got.iter()
+                .any(|r| matches!(r, DaemonReq::FetchSeerrRequests { .. }))
+        );
+    }
+
+    #[test]
+    fn desired_surface_px_scales_to_even_physical_bounds() {
+        assert_eq!(App::desired_surface_px(1280.0, 800.0, 2.0), [2560, 1600]);
+        assert_eq!(App::desired_surface_px(1441.0, 901.0, 1.0), [1440, 900]);
+        assert_eq!(App::desired_surface_px(2560.0, 1600.0, 2.0), [3840, 2160]);
+        assert_eq!(App::desired_surface_px(320.0, 200.0, 1.0), [640, 360]);
     }
 
     #[test]

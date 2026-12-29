@@ -69,6 +69,15 @@ fn may_repeat(s: &App, ev: &KeyEvent) -> bool {
 
 /// Runs before a focused control sees the key, for keys a focused control must not steal.
 fn on_key_preview(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Ctrl+Enter / Cmd+Enter inside the Seerr request sheet submits from any focused control,
+    // ahead of `press_on_return` on the focused profile pill or season row.
+    if matches!(s.dialog, Some(Dialog::SeerrRequest { .. })) && overlays::is_seerr_submit_chord(ev)
+    {
+        if !tx.key_repeat() {
+            overlays::submit_seerr_sheet(s, tx);
+        }
+        return true;
+    }
     let plain = !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt;
     if s.palette.is_open() || s.dialog.is_some() || !plain {
         return false;
@@ -1438,13 +1447,13 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             .mount(p, cx, &mut layer);
     }
 
+    let scale = cx.env().scale.max(1.0);
     el().key("runefin-window-root")
         .w_full()
         .h_full()
         .on_key_preview(on_key_preview)
-        .on_layout_tx(|app: &mut App, [_, _, w, h], tx| {
-            app.win_w = w;
-            app.win_h = h;
+        .on_layout_tx(move |app: &mut App, [_, _, w, h], tx| {
+            app.note_viewport(w, h, scale, tx);
             // The grids count columns from this width, so it lands with the resize.
             if fit_sidebar(app, w) {
                 tx.instant();

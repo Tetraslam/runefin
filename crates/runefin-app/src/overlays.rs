@@ -799,8 +799,18 @@ fn bulk_toggle(app: &mut App, tx: &mut Tx) {
     set_seerr_focus(tx, KEY_BULK, tx.by_keys());
 }
 
+/// Matches `Ctrl+Enter` / `Cmd+Enter` across Linux (where Rune sets both `ctrl` and `cmd`)
+/// and macOS (`cmd` alone), rejecting shifted or alt-modified chords.
+pub(crate) fn is_seerr_submit_chord(ev: &KeyEvent) -> bool {
+    ev.key == Key::Enter && (ev.mods.ctrl || ev.mods.cmd) && !ev.mods.alt && !ev.mods.shift
+}
+
+pub(crate) fn submit_seerr_sheet(app: &mut App, tx: &mut Tx) {
+    submit_sheet(app, tx);
+}
+
 fn sheet_key_event(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.key == Key::Enter && ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.shift {
+    if is_seerr_submit_chord(ev) {
         if !tx.key_repeat() {
             submit_sheet(app, tx);
         }
@@ -3430,5 +3440,65 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn seerr_sheet_linux_ctrl_enter_submits_from_focused_profile() {
+        let (mut app, requests) = fixture(Dialog::SeerrRequest {
+            media_type: "movie".into(),
+            tmdb_id: 149,
+        });
+        app.discover.status = Some(SeerrStatus {
+            configured: true,
+            active: true,
+            version: Some("3.4.1".into()),
+            source: Some(runefin_core::models::SeerrAuthSource::JellyfinEnhanced),
+            seerr_user_id: Some(1),
+            error: None,
+        });
+        app.seerr_sheet.open = true;
+        app.seerr_sheet.detail = Some(runefin_core::models::SeerrDetail {
+            id: 149,
+            media_type: "movie".into(),
+            title: "Akira".into(),
+            year: Some("1988".into()),
+            media_status: Some(1),
+            ..Default::default()
+        });
+        app.seerr_sheet.profiles = vec![runefin_core::models::SeerrProfileOption {
+            server_id: 0,
+            profile_id: 8,
+            name: "Standard".into(),
+            root_folder: None,
+            is_default: true,
+            is_4k: false,
+        }];
+        app.seerr_sheet.server_id = Some(0);
+        app.seerr_sheet.profile_id = Some(8);
+        app.seerr_sheet.seeded = true;
+
+        let mut rt = window(app, (960.0, 700.0));
+        // Real Linux Ctrl+Enter in Rune sets both `ctrl` and `cmd`.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            },
+        });
+        settle(&mut rt);
+
+        let submitted = requests.try_iter().any(|r| {
+            matches!(
+                r,
+                DaemonReq::SeerrSubmitRequest { req, .. }
+                    if req.media_type == "movie" && req.tmdb_id == 149 && req.profile_id == Some(8)
+            )
+        });
+        assert!(
+            submitted,
+            "Linux Ctrl+Enter (ctrl+cmd) must submit the Seerr request sheet"
+        );
     }
 }

@@ -380,12 +380,28 @@ fn run_engine(
     mpv_set_opt(mpv, "sub-border-size", "2.4")?;
     mpv_set_opt(mpv, "sub-shadow-offset", "1.0")?;
 
-    if let RenderBackend::Dmabuf { ref egl, .. } = backend {
+    if let RenderBackend::Dmabuf {
+        ref egl, ref pool, ..
+    } = backend
+    {
         let hwdec = select_hwdec(&egl.gl_renderer);
         if !egl.gl_renderer.to_ascii_lowercase().contains("nvidia") {
             mpv_set_opt(mpv, "vaapi-device", &egl.render_node)?;
         }
         mpv_set_opt(mpv, "hwdec", hwdec)?;
+        // Crisp cinema scaling & FBO-matched dithering (10-bit on ABGR2101010 / ABGR16161616F).
+        let dither_depth = match pool.info.fourcc_name {
+            "ABGR2101010" | "ABGR16161616F" => "10",
+            _ => "8",
+        };
+        mpv_set_opt(mpv, "dither", "fruit")?;
+        mpv_set_opt(mpv, "dither-depth", dither_depth)?;
+        mpv_set_opt(mpv, "scale", "spline36")?;
+        mpv_set_opt(mpv, "cscale", "spline36")?;
+        mpv_set_opt(mpv, "dscale", "mitchell")?;
+        mpv_set_opt(mpv, "correct-downscaling", "yes")?;
+        mpv_set_opt(mpv, "linear-downscaling", "yes")?;
+        mpv_set_opt(mpv, "sigmoid-upscaling", "yes")?;
     } else {
         mpv_set_opt(mpv, "hwdec", "no")?;
     }
