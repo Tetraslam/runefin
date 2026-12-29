@@ -1270,6 +1270,7 @@ fn build_popover(s: &App, p: Paint) -> El {
         PlayerPopover::AudioOutput => popover_audio_output(s, p),
         PlayerPopover::Speed => popover_speed(s, p),
         PlayerPopover::Chapters => popover_chapters(s, p),
+        PlayerPopover::Video => popover_chapters(s, p),
     };
 
     maybe_motion(

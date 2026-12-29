@@ -825,6 +825,7 @@ mod tests {
             queue: vec![],
             last_sync_epoch_ms: 0,
             offline_mode: false,
+            ..Default::default()
         });
         let mut rt = rune::Runtime::new(app, crate::view, (760., 520.), rune::Env::new(true, 1.));
         let mut initial = None;
@@ -881,6 +882,7 @@ mod tests {
             queue: vec![],
             last_sync_epoch_ms: 0,
             offline_mode: false,
+            ..Default::default()
         });
         let mut rt = rune::Runtime::new(app, crate::view, size, rune::Env::new(true, 1.));
         for _ in 0..90 {

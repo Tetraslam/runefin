@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use rune::{El, Tx, text};
 use rune_ui::{DirectionTheme, Paint, PaletteItem, icons};
 
+use runefin_core::config::ShaderPreset;
 #[cfg(test)]
 use runefin_core::models::SeerrSearchResult;
 use runefin_core::models::{HomePayload, MediaItem};
@@ -227,6 +228,16 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
             "Playback",
         )
         .icon(&icons::SLIDERS),
+        PaletteItem::new("act:video-anime4k-a", "Video · Anime4K Mode A", "Playback")
+            .icon(&icons::MONITOR),
+        PaletteItem::new(
+            "act:video-reference",
+            "Video · Reference (Spline36)",
+            "Playback",
+        )
+        .icon(&icons::MONITOR),
+        PaletteItem::new("act:chapter-markers", "Toggle chapter markers", "Playback")
+            .icon(&icons::SLIDERS),
         PaletteItem::new("act:mal", "Run mal-sync fetch from Jellyfin", "Ecosystem")
             .icon(&icons::REFRESH),
         PaletteItem::new(
@@ -352,6 +363,7 @@ fn home_items(home: &HomePayload) -> impl Iterator<Item = &MediaItem> {
     home.continue_watching
         .iter()
         .chain(&home.next_up)
+        .chain(&home.from_requests)
         .chain(&home.recently_added)
 }
 
@@ -448,6 +460,9 @@ pub fn run(app: &mut App, id: &str, tx: &mut Tx) {
             "act:scan" => app.send(DaemonReq::AdminScan),
             "act:audio" => app.dialog = Some(Dialog::AudioOutput),
             "act:tracks" => app.dialog = Some(Dialog::TrackPicker),
+            "act:video-anime4k-a" => app.set_shader_preset(ShaderPreset::Anime4kA),
+            "act:video-reference" => app.set_shader_preset(ShaderPreset::Reference),
+            "act:chapter-markers" => app.toggle_chapter_markers(),
             "act:mal" => app.send(DaemonReq::MalSync {
                 apply: false,
                 dry_run: true,
@@ -506,6 +521,7 @@ mod tests {
             libraries: Vec::new(),
             last_sync_epoch_ms: 0,
             offline_mode: false,
+            ..Default::default()
         });
         app
     }
@@ -674,6 +690,28 @@ mod tests {
             ..row(None, None)
         };
         assert!(!requestable(&legacy));
+    }
+
+    #[test]
+    fn palette_video_commands_set_presets_and_chapter_markers() {
+        let mut app = App::new();
+        let items = items(&app);
+        let id = |title: &str| {
+            items
+                .iter()
+                .find(|it| it.title == title)
+                .unwrap_or_else(|| panic!("missing palette command {title}"))
+                .id
+                .clone()
+        };
+        let mut tx = Tx::default();
+        run(&mut app, &id("Video · Anime4K Mode A"), &mut tx);
+        assert_eq!(app.playback.shader_preset, ShaderPreset::Anime4kA);
+        run(&mut app, &id("Video · Reference (Spline36)"), &mut tx);
+        assert_eq!(app.playback.shader_preset, ShaderPreset::Reference);
+        let before = app.show_chapter_markers;
+        run(&mut app, &id("Toggle chapter markers"), &mut tx);
+        assert_eq!(app.show_chapter_markers, !before);
     }
 
     #[test]

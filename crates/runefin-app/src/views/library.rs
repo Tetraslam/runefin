@@ -38,6 +38,7 @@ fn reload(app: &mut App) {
     app.send(DaemonReq::FetchLibrary {
         library_id,
         unwatched: app.library_unwatched,
+        favorites: app.library_favorites,
         sort: app.library_sort.clone(),
         filter: app.search_bar.query().to_string(),
     });
@@ -812,6 +813,7 @@ mod tests {
             }],
             last_sync_epoch_ms: 0,
             offline_mode: false,
+            ..Default::default()
         });
         if let Some(items) = items {
             app.library_items.insert("l".into(), items);
@@ -1122,6 +1124,7 @@ mod tests {
                 }],
                 last_sync_epoch_ms: 0,
                 offline_mode: false,
+                ..Default::default()
             });
             app.library_items.insert("l".into(), items.clone());
             let page = runefin_core::models::PersonPayload {

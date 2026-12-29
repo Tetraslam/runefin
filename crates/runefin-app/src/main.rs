@@ -276,6 +276,13 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.toggle_peek();
             true
         }
+        Some('f') => match target_item(s, Some(tx)) {
+            Some(item) => {
+                s.toggle_favorite(item.id.clone(), item.is_favorite, tx);
+                true
+            }
+            None => false,
+        },
         Some('d') if s.route != Route::Downloads && s.route != Route::Discover => {
             match target_id(s, tx) {
                 Some(id) => {
@@ -404,6 +411,7 @@ fn clear_library_filter(s: &mut App, tx: &mut Tx) {
         s.send(DaemonReq::FetchLibrary {
             library_id,
             unwatched: s.library_unwatched,
+            favorites: s.library_favorites,
             sort: s.library_sort.clone(),
             filter: String::new(),
         });
@@ -503,6 +511,7 @@ fn player_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Some('o') => toggle_popover(s, PlayerPopover::AudioOutput, tx),
         Some('r') => toggle_popover(s, PlayerPopover::Speed, tx),
         Some('c') => toggle_popover(s, PlayerPopover::Chapters, tx),
+        Some('v') => toggle_popover(s, PlayerPopover::Video, tx),
         Some('i') => {
             s.stats_for_nerds = !s.stats_for_nerds;
             s.touch_hud();
@@ -694,6 +703,70 @@ fn target_id(s: &App, tx: &Tx) -> Option<String> {
         }
         _ => s.selected_item_id(),
     }
+}
+
+/// Use the visible copy, not a stale copy of the same title in another library.
+fn target_item<'a>(s: &'a App, tx: Option<&Tx>) -> Option<&'a MediaItem> {
+    match &s.route {
+        Route::Library(id) => s.library_items.get(id)?.get(s.lib_selected),
+        Route::Home if s.home_shelf == 0 => s.home.as_ref()?.hero.as_ref(),
+        Route::Home if s.home_shelf != state::HOME_QUEUE => {
+            let row = s.home_shelf_items(s.home_shelf);
+            row.get(s.home_col).or_else(|| row.first())
+        }
+        Route::Person(_) | Route::Studio(_) => collection(s)?.1.get(focused_card(s, tx?)?),
+        Route::Detail(_) if detail_ready(s) => {
+            let detail = s.detail.as_ref()?;
+            if s.detail_actions_focus {
+                Some(&detail.item)
+            } else {
+                s.visible_detail_episodes()
+                    .get(s.detail_ep_selected)
+                    .copied()
+                    .or(Some(&detail.item))
+            }
+        }
+        Route::Discover
+            if s.discover.tab == DiscoverTab::Discover && s.discover_search_active() =>
+        {
+            match s.discover_selected_grid_item()? {
+                state::DiscoverSelected::Local(it) => Some(it),
+                state::DiscoverSelected::Remote(_) => None,
+            }
+        }
+        // Queue and download rows carry IDs only. Never guess that an uncached item
+        // is unfavorited: that would send an add on every press.
+        Route::Queue | Route::Downloads | Route::Home => {
+            let id = s.selected_item_id()?;
+            s.home
+                .iter()
+                .flat_map(|h| {
+                    h.hero
+                        .iter()
+                        .chain(&h.favorites)
+                        .chain(&h.from_requests)
+                        .chain(&h.continue_watching)
+                        .chain(&h.next_up)
+                        .chain(&h.recently_added)
+                })
+                .chain(s.library_items.values().flatten())
+                .chain(&s.active_item)
+                .find(|it| it.id == id)
+        }
+        _ => None,
+    }
+}
+
+fn favorite_hint(s: &App) -> Option<(&'static str, &'static str)> {
+    let item = target_item(s, None)?;
+    Some((
+        "F",
+        if item.is_favorite {
+            "unfavorite"
+        } else {
+            "favorite"
+        },
+    ))
 }
 
 /// Whether Space pauses what is loaded rather than playing `target`. On a shelf or in a library it
@@ -1163,6 +1236,9 @@ fn footer_actions(s: &App) -> Vec<(&'static str, &'static str)> {
             if s.can_dock_peek() {
                 hints.push(("V", if s.peek_open { "hide peek" } else { "peek" }));
             }
+            if let Some(hint) = favorite_hint(s) {
+                hints.push(hint);
+            }
             hints.extend([("D", "download"), ("Q", "queue"), ("/", "filter")]);
         }
         Route::Detail(_) => {
@@ -1181,6 +1257,9 @@ fn footer_actions(s: &App) -> Vec<(&'static str, &'static str)> {
             if !s.visible_detail_episodes().is_empty() {
                 hints.push(("[ ]", "season"));
             }
+            if let Some(hint) = favorite_hint(s) {
+                hints.push(hint);
+            }
             hints.extend([("D", "download"), ("Q", "queue"), ("Esc", "back")]);
         }
         Route::SyncPlay | Route::Admin(_) | Route::Settings => {
@@ -1195,6 +1274,9 @@ fn footer_actions(s: &App) -> Vec<(&'static str, &'static str)> {
                 || (s.route == Route::Downloads && !s.downloads.is_empty())
             {
                 hints.push(("Enter", "play"));
+            }
+            if let Some(hint) = favorite_hint(s) {
+                hints.push(hint);
             }
             hints.extend([("Esc", "back"), ("G", "go to")]);
         }
@@ -1215,6 +1297,9 @@ fn footer_actions(s: &App) -> Vec<(&'static str, &'static str)> {
                     },
                 ));
             }
+            if let Some(hint) = favorite_hint(s) {
+                hints.push(hint);
+            }
             hints.push(("[ ]", "tabs"));
             if s.discover.tab == DiscoverTab::Discover && !compact {
                 hints.push(("/", "search"));
@@ -1228,6 +1313,9 @@ fn footer_actions(s: &App) -> Vec<(&'static str, &'static str)> {
                 "open"
             };
             enter_and_space(s, enter, &mut hints);
+            if let Some(hint) = favorite_hint(s) {
+                hints.push(hint);
+            }
             hints.extend([("G", "go to"), ("Ctrl K", "search & commands")]);
         }
     }
@@ -1312,6 +1400,7 @@ fn player_controls(node: &mut El, p: Paint) {
                     | "pop-audio"
                     | "pop-speed"
                     | "pop-chapters"
+                    | "pop-video"
             )
         )
         && !node.key_ref().is_some_and(|k| k.ends_with("-close"))
@@ -1564,6 +1653,7 @@ mod key_tests {
                 ],
                 last_sync_epoch_ms: 0,
                 offline_mode: false,
+                ..Default::default()
             });
             Self {
                 app,
@@ -1798,6 +1888,41 @@ mod key_tests {
         assert_eq!(rig.app.peek_open, !was);
         rig.keys("v");
         assert_eq!(rig.app.peek_open, was);
+    }
+
+    #[test]
+    fn favorite_targets_the_series_header_or_the_selected_episode() {
+        let mut rig = Rig::on_series();
+        rig.app.detail_actions_focus = true;
+        rig.keys("f");
+        let detail = rig.app.detail.as_ref().unwrap();
+        assert!(detail.item.is_favorite);
+        assert!(!detail.next_episode.as_ref().unwrap().is_favorite);
+        rig.app.detail_actions_focus = false;
+        rig.app.detail_ep_selected = 0;
+        rig.keys("f");
+        assert!(rig.app.detail.as_ref().unwrap().episodes[0].is_favorite);
+    }
+
+    #[test]
+    fn f_toggles_the_selected_local_favorite() {
+        let mut rig = Rig::in_library(4);
+        rig.keys("l");
+        let favorite_writes = |rig: &Rig| {
+            rig.requests()
+                .into_iter()
+                .filter_map(|r| match r {
+                    DaemonReq::SetFavorite { item_id, favorite } => Some((item_id, favorite)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(rig.press(key(Key::Text("f".into()))));
+        assert_eq!(favorite_writes(&rig), [("m1".to_string(), true)]);
+        assert!(footer_actions(&rig.app).contains(&("F", "unfavorite")));
+        assert!(rig.press(key(Key::Text("f".into()))));
+        assert_eq!(favorite_writes(&rig), [("m1".to_string(), false)]);
+        assert!(footer_actions(&rig.app).contains(&("F", "favorite")));
     }
 
     #[test]
@@ -2124,6 +2249,7 @@ mod key_tests {
             ("u", PlayerPopover::Tracks),
             ("o", PlayerPopover::AudioOutput),
             ("r", PlayerPopover::Speed),
+            ("v", PlayerPopover::Video),
             ("c", PlayerPopover::Chapters),
         ] {
             rig.keys(k);
@@ -2223,12 +2349,39 @@ mod key_tests {
         let mut rig = Rig::in_player();
         rig.keys("i");
         assert!(rig.app.stats_for_nerds);
-        for k in ["d", "q", "g", "v"] {
+        for k in ["d", "q", "g"] {
             assert!(!rig.press(key(Key::Text(k.into()))), "{k} leaked");
         }
         rig.keys(",");
         assert_eq!(rig.app.route, Route::Player, "comma steps a frame here");
         assert!(rig.requests().is_empty());
+    }
+
+    #[test]
+    fn v_opens_the_video_popover_only_in_the_cinema() {
+        let mut rig = Rig::in_player();
+        rig.keys("v");
+        assert_eq!(rig.app.player_popover, PlayerPopover::Video);
+        rig.keys("v");
+        assert_eq!(rig.app.player_popover, PlayerPopover::None);
+        let mut rig = Rig::in_library(4);
+        let was = rig.app.peek_open;
+        rig.keys("v");
+        assert_eq!(rig.app.peek_open, !was);
+        assert_eq!(rig.app.player_popover, PlayerPopover::None);
+    }
+
+    #[test]
+    fn player_f_stays_fullscreen_and_never_favorites() {
+        let mut rig = Rig::in_player();
+        assert!(rig.press(key(Key::Text("f".into()))));
+        assert_eq!(rig.app.route, Route::Player);
+        assert_eq!(rig.app.player_popover, PlayerPopover::None);
+        assert!(
+            !rig.requests()
+                .iter()
+                .any(|r| matches!(r, DaemonReq::SetFavorite { .. }))
+        );
     }
 
     #[test]
@@ -2391,14 +2544,14 @@ mod key_tests {
         let rig = Rig::in_library(12);
         let mut rt = window(rig.app);
         tap(&mut rt, Key::Text("/".into()));
-        for c in ["g", "t", "q", " ", "j"] {
+        for c in ["g", "t", "q", " ", "j", "f", "v"] {
             tap(&mut rt, Key::Text(c.into()));
         }
-        assert_eq!(rt.state.search_bar.edit.text, "gtq j");
+        assert_eq!(rt.state.search_bar.edit.text, "gtq jfv");
         assert_eq!(rt.state.lib_selected, 0);
         assert!(!rt.state.chord.active);
         tap(&mut rt, Key::Enter);
-        assert_eq!(rt.state.search_bar.query(), "gtq j");
+        assert_eq!(rt.state.search_bar.query(), "gtq jfv");
         tap(&mut rt, Key::Text("l".into()));
         assert_eq!(rt.state.lib_selected, 1, "keys work with a filter applied");
         tap(&mut rt, Key::Escape);

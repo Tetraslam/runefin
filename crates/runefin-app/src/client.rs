@@ -71,6 +71,7 @@ pub enum DaemonReq {
     FetchLibrary {
         library_id: String,
         unwatched: bool,
+        favorites: bool,
         sort: String,
         filter: String,
     },
@@ -120,6 +121,15 @@ pub enum DaemonReq {
     SetPlayed {
         item_id: String,
         played: bool,
+    },
+    SetFavorite {
+        item_id: String,
+        favorite: bool,
+    },
+    /// Asks the daemon for the preview frame at `bucket_secs` of `item_id`.
+    FetchPreview {
+        item_id: String,
+        bucket_secs: u64,
     },
     QueueAdd(String),
     QueueRemove(i64),
@@ -304,6 +314,24 @@ pub enum DaemonResp {
         reason: String,
     },
     ArtworkFailed(String),
+    PreviewLoaded {
+        item_id: String,
+        bucket_secs: u64,
+        image: Image,
+    },
+    PreviewFailed {
+        item_id: String,
+        bucket_secs: u64,
+    },
+    /// A shelf changed on the daemon (for instance after a Seerr request arrived).
+    HomeUpdated,
+    /// A tracked Seerr request is now in the local library.
+    SeerrArrived {
+        item_id: String,
+        title: String,
+        media_type: String,
+        year: Option<i32>,
+    },
     Queue(Vec<QueueEntry>),
     Downloads(Vec<DownloadJob>),
     ArtworkLoaded {
@@ -486,6 +514,13 @@ fn parse_event(block: &str) -> Option<UiEvent> {
         "download.progress" | "download.removed" => refresh("refresh_downloads"),
         "queue.updated" => refresh("refresh_queue"),
         "seerr.updated" => DaemonResp::SeerrUpdated,
+        "home.updated" => DaemonResp::HomeUpdated,
+        "seerr.arrived" => DaemonResp::SeerrArrived {
+            item_id: payload["item_id"].as_str()?.to_string(),
+            title: payload["title"].as_str()?.to_string(),
+            media_type: payload["media_type"].as_str()?.to_string(),
+            year: payload["year"].as_i64().and_then(|y| i32::try_from(y).ok()),
+        },
         _ => return None,
     }))
 }
@@ -618,34 +653,43 @@ fn season_toast(season: i32, reply: &Value) -> DaemonResp {
     )
 }
 
-/// Downloads a loopback artwork URL and warms the same decode and ambient tint as the views.
+/// Wait for Rune's decode off the network workers. Timeline previews don't need a tint.
+async fn decoded_image(
+    http: &reqwest::Client,
+    url: &str,
+    images: &ImageCache,
+    tint: bool,
+) -> Option<(Image, Option<rune::Color>)> {
+    let response = call(http.get(url)).await.ok()?;
+    let bytes = response.bytes().await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let image = images.load(Arc::<[u8]>::from(&bytes[..]));
+    image.warm();
+    tokio::task::spawn_blocking(move || {
+        image.wait().ok()?;
+        let color = if tint {
+            crate::ambient::extract_image_tint(&image)
+        } else {
+            None
+        };
+        Some((image, color))
+    })
+    .await
+    .ok()?
+}
+
 async fn artwork_reply(
     http: &reqwest::Client,
     url: &str,
     cache_key: String,
     images: &Arc<ImageCache>,
 ) -> DaemonResp {
-    if let Ok(r) = http.get(url).send().await
-        && r.status().is_success()
-        && let Ok(bytes) = r.bytes().await
-        && !bytes.is_empty()
-    {
-        let arc: Arc<[u8]> = Arc::from(&bytes[..]);
-        let img = images.load(arc);
-        img.warm();
-        // Wait for the same decode the view uses, off the network workers.
-        let sample = img.clone();
-        let Ok(Some(ambient_tint)) = tokio::task::spawn_blocking(move || {
-            sample.wait().ok()?;
-            Some(crate::ambient::extract_image_tint(&sample))
-        })
-        .await
-        else {
-            return DaemonResp::ArtworkFailed(cache_key);
-        };
+    if let Some((image, ambient_tint)) = decoded_image(http, url, images, true).await {
         DaemonResp::ArtworkLoaded {
             cache_key,
-            image: img,
+            image,
             ambient_tint,
         }
     } else {
@@ -710,11 +754,13 @@ async fn handle_req(
         DaemonReq::FetchLibrary {
             library_id,
             unwatched,
+            favorites,
             sort,
             filter,
         } => {
+            let favorites = if favorites { "&favorites=true" } else { "" };
             let url = format!(
-                "{base}/libraries/{}/items?unwatched={unwatched}&sort={}&q={}",
+                "{base}/libraries/{}/items?unwatched={unwatched}&sort={}&q={}{favorites}",
                 urlencoding::encode(&library_id),
                 urlencoding::encode(&sort),
                 urlencoding::encode(&filter)
@@ -1142,6 +1188,40 @@ async fn handle_req(
                 ("marked unwatched", "could not mark unwatched")
             };
             send(act(req, ok, fail).await);
+        }
+        DaemonReq::SetFavorite { item_id, favorite } => {
+            let req = http
+                .post(format!(
+                    "{base}/items/{}/favorite",
+                    urlencoding::encode(&item_id)
+                ))
+                .json(&json!({ "value": favorite }));
+            // The UI already showed the optimistic toast. Reconcile a rejected change
+            // through the same catalog refresh used by the daemon's success event.
+            if let Err(why) = call(req).await {
+                send(failed("Could not update favorites", why));
+                send(DaemonResp::ItemUpdated(item_id));
+            }
+        }
+        DaemonReq::FetchPreview {
+            item_id,
+            bucket_secs,
+        } => {
+            let url = format!(
+                "{base}/items/{}/preview?t={bucket_secs}",
+                urlencoding::encode(&item_id)
+            );
+            send(match decoded_image(http, &url, images, false).await {
+                Some((image, _)) => DaemonResp::PreviewLoaded {
+                    item_id,
+                    bucket_secs,
+                    image,
+                },
+                None => DaemonResp::PreviewFailed {
+                    item_id,
+                    bucket_secs,
+                },
+            });
         }
         DaemonReq::QueueAdd(item_id) => {
             if let Ok(r) = http
@@ -1656,6 +1736,42 @@ mod tests {
             ),
             Some(UiEvent::Send(DaemonResp::SeerrUpdated))
         ));
+        assert!(matches!(
+            event("home.updated", json!({})),
+            Some(UiEvent::Send(DaemonResp::HomeUpdated))
+        ));
+        assert!(matches!(
+            event(
+                "seerr.arrived",
+                json!({
+                    "item_id": "local-604",
+                    "title": "The Matrix",
+                    "media_type": "movie",
+                    "year": 1999
+                })
+            ),
+            Some(UiEvent::Send(DaemonResp::SeerrArrived {
+                item_id,
+                title,
+                media_type,
+                year: Some(1999),
+            })) if item_id == "local-604" && title == "The Matrix" && media_type == "movie"
+        ));
+        assert!(matches!(
+            event(
+                "seerr.arrived",
+                json!({ "item_id": "local-7", "title": "Unknown", "media_type": "tv", "year": null })
+            ),
+            Some(UiEvent::Send(DaemonResp::SeerrArrived { year: None, .. }))
+        ));
+        assert!(matches!(
+            event(
+                "seerr.arrived",
+                json!({ "item_id": "local-8", "title": "No Year", "media_type": "tv" })
+            ),
+            Some(UiEvent::Send(DaemonResp::SeerrArrived { year: None, .. }))
+        ));
+        assert!(event("seerr.arrived", json!({ "item_id": "x" })).is_none());
         assert!(event("item.updated", json!({})).is_none());
         assert!(event("playback.state", json!({})).is_none());
         assert!(parse_event(":\n\n").is_none());
@@ -2109,6 +2225,168 @@ mod tests {
                     result: Err(e),
                     ..
                 }) if e == "Seerr request conflicts with current state"
+            ));
+        };
+        tokio::join!(serve, run);
+    }
+
+    #[tokio::test]
+    async fn favorites_previews_and_library_filter_use_daemon_wire() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        // A 2x2 solid-red PNG.
+        const PNG: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2,
+            8, 2, 0, 0, 0, 253, 212, 154, 115, 0, 0, 0, 16, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 0, 68, 12, 16, 10, 0, 31, 238, 3, 253, 139, 95, 20, 212, 0, 0, 0, 0, 73, 69, 78,
+            68, 174, 66, 96, 130,
+        ];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        let wake: Waker = Arc::new(|| {});
+        let images = Arc::new(ImageCache::new(wake.clone()));
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let serve = async {
+            let replies: [(&str, &str, u16, Vec<u8>); 6] = [
+                (
+                    "GET",
+                    "/libraries/lib%20movies/items?unwatched=true&sort=recent&q=&favorites=true",
+                    200,
+                    b"[]".to_vec(),
+                ),
+                (
+                    "GET",
+                    "/libraries/movies/items?unwatched=false&sort=title&q=dune",
+                    200,
+                    b"[]".to_vec(),
+                ),
+                (
+                    "POST",
+                    "/items/a%2Fb/favorite",
+                    200,
+                    br#"{"ok":true}"#.to_vec(),
+                ),
+                (
+                    "POST",
+                    "/items/gone/favorite",
+                    404,
+                    br#"{"error":"item not found"}"#.to_vec(),
+                ),
+                ("GET", "/items/ep%201/preview?t=42", 200, PNG.to_vec()),
+                (
+                    "GET",
+                    "/items/ep%201/preview?t=84",
+                    502,
+                    br#"{"error":"preview unavailable"}"#.to_vec(),
+                ),
+            ];
+            for (i, (method, path, status, body)) in replies.into_iter().enumerate() {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("{method} {path} HTTP/1.1\r\n"));
+                let mut length = 0usize;
+                while line != "\r\n" {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                if method == "POST" {
+                    assert!(length > 0);
+                    let mut payload = vec![0u8; length];
+                    reader.read_exact(&mut payload).await.unwrap();
+                    let payload: Value = serde_json::from_slice(&payload).unwrap();
+                    assert_eq!(payload, json!({ "value": i == 2 }));
+                }
+                let kind = if path.contains("preview") {
+                    "image/png"
+                } else {
+                    "application/json"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let mut response = head.into_bytes();
+                response.extend_from_slice(&body);
+                reader.get_mut().write_all(&response).await.unwrap();
+            }
+        };
+        let run = async {
+            macro_rules! go {
+                ($req:expr) => {
+                    handle_req($req, &http, &base, &tx, &wake, &images).await
+                };
+            }
+            go!(DaemonReq::FetchLibrary {
+                library_id: "lib movies".into(),
+                unwatched: true,
+                favorites: true,
+                sort: "recent".into(),
+                filter: String::new(),
+            });
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::LibraryItems { library_id, items })
+                if library_id == "lib movies" && items.is_empty()
+            ));
+            go!(DaemonReq::FetchLibrary {
+                library_id: "movies".into(),
+                unwatched: false,
+                favorites: false,
+                sort: "title".into(),
+                filter: "dune".into(),
+            });
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::LibraryItems { library_id, .. }) if library_id == "movies"
+            ));
+            go!(DaemonReq::SetFavorite {
+                item_id: "a/b".into(),
+                favorite: true,
+            });
+            assert!(rx.try_recv().is_err(), "no duplicate success toast");
+            go!(DaemonReq::SetFavorite {
+                item_id: "gone".into(),
+                favorite: false,
+            });
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::Toast { body: Some(why), is_error: true, .. })
+                if why == "item not found"
+            ));
+            assert!(matches!(rx.try_recv(), Ok(DaemonResp::ItemUpdated(id)) if id == "gone"));
+            go!(DaemonReq::FetchPreview {
+                item_id: "ep 1".into(),
+                bucket_secs: 42,
+            });
+            match rx.try_recv() {
+                Ok(DaemonResp::PreviewLoaded {
+                    item_id,
+                    bucket_secs: 42,
+                    image,
+                }) => {
+                    assert_eq!(item_id, "ep 1");
+                    assert_eq!(image.wait().unwrap(), [2, 2]);
+                }
+                other => panic!("unexpected preview reply: {other:?}"),
+            }
+            go!(DaemonReq::FetchPreview {
+                item_id: "ep 1".into(),
+                bucket_secs: 84,
+            });
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(DaemonResp::PreviewFailed {
+                    item_id,
+                    bucket_secs: 84
+                }) if item_id == "ep 1"
             ));
         };
         tokio::join!(serve, run);

@@ -11,7 +11,7 @@ use rune_ui::{
     ChordState, ConfirmState, Density, PaletteState, SearchBarState, SidebarState, Toast, ToastHost,
 };
 
-use runefin_core::config::Config;
+use runefin_core::config::{Config, ShaderPreset, ToneMapping};
 use runefin_core::models::{
     AdminOverview, AudioDeviceInfo, ClipExportRequest, DownloadJob, HomePayload, ItemDetailPayload,
     MediaItem, MediaSegment, PersonPayload, PlaybackSnapshot, QueueEntry, RemoteSearchResult,
@@ -31,8 +31,30 @@ const SESSIONS_EVERY: Duration = Duration::from_secs(5);
 const ADVANCE_TIMEOUT: Duration = Duration::from_secs(20);
 const UP_NEXT_SECS: f64 = 15.0;
 const HISTORY_CAP: usize = 64;
-/// Keep the three media shelf indices stable. Queue entries render between Next Up and Recent.
+/// Most preview frames, in-flight requests or remembered failures kept for one playback.
+const PREVIEW_CAP: usize = 64;
+/// Preview frames are cached for one title and dropped when another load starts.
+pub type PreviewKey = (String, u64);
+/// Keep the shelf indices stable. Vertical order is 0, 1, 2, 5, 4, 3.
 pub const HOME_QUEUE: usize = 4;
+/// The "From your requests" shelf, above Tonight's Queue.
+pub const HOME_FROM_REQUESTS: usize = 5;
+
+/// Animation/Anime genres or Japanese audio mark a title for automatic Anime4K.
+fn is_anime_content(item: &MediaItem) -> bool {
+    let genre = item
+        .genres
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case("animation") || g.eq_ignore_ascii_case("anime"));
+    let japanese_audio = item.streams.iter().any(|s| {
+        s.stream_type.eq_ignore_ascii_case("Audio")
+            && s.language
+                .as_deref()
+                .map(|l| matches!(l.trim().to_ascii_lowercase().as_str(), "ja" | "jpn"))
+                .unwrap_or(false)
+    });
+    genre || japanese_audio
+}
 
 /// Narrowest window with room for the Peek pane beside the grid.
 const PEEK_MIN_W: f32 = 1040.0;
@@ -396,6 +418,7 @@ pub enum PlayerPopover {
     AudioOutput,
     Speed,
     Chapters,
+    Video,
 }
 
 #[derive(Default)]
@@ -669,6 +692,7 @@ pub struct App {
     pub home: Option<HomePayload>,
     pub library_items: HashMap<String, Vec<MediaItem>>,
     pub library_unwatched: bool,
+    pub library_favorites: bool,
     pub library_sort: String,
     pub detail: Option<ItemDetailPayload>,
     pub detail_season: usize,
@@ -677,6 +701,8 @@ pub struct App {
     pub search_local: Vec<MediaItem>,
     pub search_seerr: Vec<SeerrSearchResult>,
     pub search_seerr_error: Option<String>,
+    /// The last title that arrived from a Seerr request, for Home focus and navigation.
+    pub last_arrived_item_id: Option<String>,
     pub queue: Vec<QueueEntry>,
     pub downloads: Vec<DownloadJob>,
     pub syncplay_groups: Vec<SyncPlayGroup>,
@@ -697,6 +723,10 @@ pub struct App {
     pub artwork_inflight: HashSet<String>,
     /// Keyed by artwork cache key, and by item id for the best artwork seen (see `ambient_tint`).
     pub ambient_tints: HashMap<String, Color>,
+    /// Timeline preview frames keyed by item id and quantized timestamp.
+    pub preview_thumbs: HashMap<PreviewKey, Image>,
+    pub preview_inflight: HashSet<PreviewKey>,
+    pub preview_failed: HashSet<PreviewKey>,
 
     // Embedded Zero-Copy Player
     pub surface: NativeSurface,
@@ -705,6 +735,10 @@ pub struct App {
     pub active_decision: Option<TrackDecision>,
     pub active_segments: Vec<MediaSegment>,
     pub playback: PlaybackSnapshot,
+    /// Effective chapter-marker visibility for the current playback.
+    pub show_chapter_markers: bool,
+    /// Set by a live toggle in the player; cleared by a new playback.
+    chapter_markers_live: bool,
     pub audio_devices: Vec<AudioDeviceInfo>,
     pub pip_mode: bool,
     pub player_popover: PlayerPopover,
@@ -747,6 +781,7 @@ impl App {
     pub fn new() -> Self {
         let config = Config::load_or_default();
         let dark = config.dark_mode;
+        let show_chapter_markers = config.playback.show_chapter_markers;
         Self {
             config,
             theme: RunefinTheme::ScreeningRoom,
@@ -793,6 +828,7 @@ impl App {
             home: None,
             library_items: HashMap::new(),
             library_unwatched: false,
+            library_favorites: false,
             library_sort: "title".into(),
             detail: None,
             detail_season: 0,
@@ -801,6 +837,7 @@ impl App {
             search_local: Vec::new(),
             search_seerr: Vec::new(),
             search_seerr_error: None,
+            last_arrived_item_id: None,
             queue: Vec::new(),
             downloads: Vec::new(),
             syncplay_groups: Vec::new(),
@@ -818,6 +855,9 @@ impl App {
             artwork: HashMap::new(),
             artwork_inflight: HashSet::new(),
             ambient_tints: HashMap::new(),
+            preview_thumbs: HashMap::new(),
+            preview_inflight: HashSet::new(),
+            preview_failed: HashSet::new(),
             surface: NativeSurface::new(),
             player: None,
             active_item: None,
@@ -828,6 +868,8 @@ impl App {
                 volume: 100.0,
                 ..PlaybackSnapshot::default()
             },
+            show_chapter_markers,
+            chapter_markers_live: false,
             audio_devices: Vec::new(),
             pip_mode: false,
             player_popover: PlayerPopover::None,
@@ -903,6 +945,7 @@ impl App {
                         self.send(DaemonReq::FetchLibrary {
                             library_id: id,
                             unwatched: false,
+                            favorites: self.library_favorites,
                             sort: "title".into(),
                             filter: String::new(),
                         });
@@ -1140,6 +1183,7 @@ impl App {
                 self.send(DaemonReq::FetchLibrary {
                     library_id: id,
                     unwatched: self.library_unwatched,
+                    favorites: self.library_favorites,
                     sort: self.library_sort.clone(),
                     filter: self.search_bar.query().to_string(),
                 });
@@ -3069,6 +3113,181 @@ impl App {
         self.ambient_tints.get(item_id).copied()
     }
 
+    // ---- Video settings, chapter markers, previews & favorites ----
+
+    /// Flips chapter markers for the current playback until the next load.
+    pub fn toggle_chapter_markers(&mut self) {
+        self.show_chapter_markers = !self.show_chapter_markers;
+        self.chapter_markers_live = true;
+    }
+
+    fn effective_shader_preset(&self, item: &MediaItem) -> ShaderPreset {
+        let playback = &self.config.playback;
+        if playback.auto_anime4k && is_anime_content(item) {
+            ShaderPreset::Anime4kA
+        } else {
+            playback.shader_preset
+        }
+    }
+
+    pub fn set_shader_preset(&mut self, preset: ShaderPreset) {
+        if let Some(ref player) = self.player {
+            player.send(PlayerCmd::SetShaderPreset(preset));
+        }
+        self.playback.shader_preset = preset;
+    }
+
+    pub fn set_tone_mapping(&mut self, mode: ToneMapping) {
+        if let Some(ref player) = self.player {
+            player.send(PlayerCmd::SetToneMapping(mode));
+        }
+        self.playback.hdr_tone_mapping = mode;
+    }
+
+    fn preview_item_id(&self) -> Option<&str> {
+        self.active_item
+            .as_ref()
+            .map(|item| item.id.as_str())
+            .or_else(|| {
+                self.playback
+                    .item_id
+                    .as_deref()
+                    .filter(|_| self.playback.active)
+            })
+    }
+
+    fn clear_previews(&mut self) {
+        self.preview_thumbs.clear();
+        self.preview_inflight.clear();
+        self.preview_failed.clear();
+    }
+
+    /// Quantizes a timeline position to the daemon's preview buckets: 5s for titles up to 35
+    /// minutes, 10s for longer ones.
+    #[allow(dead_code, reason = "used by the player timeline preview card")]
+    pub fn preview_bucket_secs(&self, secs: f64) -> u64 {
+        let runtime = self
+            .active_item
+            .as_ref()
+            .map(|item| item.runtime_secs)
+            .filter(|runtime| *runtime > 0.0)
+            .unwrap_or(self.playback.duration_secs);
+        let step = if runtime > 0.0 && runtime <= 2100.0 {
+            5
+        } else {
+            10
+        };
+        if !secs.is_finite() {
+            return 0;
+        }
+        secs as u64 / step * step
+    }
+
+    #[allow(dead_code, reason = "used by the player timeline preview card")]
+    pub fn request_preview(&mut self, secs: f64) {
+        let Some(item_id) = self.preview_item_id().map(str::to_owned) else {
+            return;
+        };
+        let bucket_secs = self.preview_bucket_secs(secs);
+        let key = (item_id, bucket_secs);
+        if self.preview_inflight.len() >= PREVIEW_CAP
+            || self.preview_thumbs.contains_key(&key)
+            || self.preview_failed.contains(&key)
+            || !self.preview_inflight.insert(key.clone())
+        {
+            return;
+        }
+        self.send(DaemonReq::FetchPreview {
+            item_id: key.0,
+            bucket_secs: key.1,
+        });
+    }
+
+    /// The cached frame nearest `secs` for the active title, when one is within 15s.
+    #[allow(dead_code, reason = "used by the player timeline preview card")]
+    pub fn get_preview(&self, secs: f64) -> Option<&Image> {
+        if !secs.is_finite() {
+            return None;
+        }
+        let item_id = self.preview_item_id()?;
+        let bucket = self.preview_bucket_secs(secs);
+        self.preview_thumbs
+            .iter()
+            .filter(|((id, t), _)| id == item_id && (*t as f64 - secs).abs() <= 15.0)
+            .min_by(|((_, a), _), ((_, b), _)| {
+                (*a != bucket).cmp(&(*b != bucket)).then_with(|| {
+                    (*a as f64 - secs)
+                        .abs()
+                        .total_cmp(&(*b as f64 - secs).abs())
+                })
+            })
+            .map(|(_, image)| image)
+    }
+
+    fn set_favorite_in(items: &mut [MediaItem], item_id: &str, favorite: bool) {
+        for item in items {
+            if item.id == item_id {
+                item.is_favorite = favorite;
+            }
+        }
+    }
+
+    fn set_favorite_in_detail(
+        detail: &mut Option<ItemDetailPayload>,
+        item_id: &str,
+        favorite: bool,
+    ) {
+        let Some(detail) = detail else { return };
+        Self::set_favorite_in(std::slice::from_mut(&mut detail.item), item_id, favorite);
+        Self::set_favorite_in(&mut detail.seasons, item_id, favorite);
+        Self::set_favorite_in(&mut detail.episodes, item_id, favorite);
+        if let Some(next) = &mut detail.next_episode {
+            Self::set_favorite_in(std::slice::from_mut(next), item_id, favorite);
+        }
+        Self::set_favorite_in(&mut detail.similar, item_id, favorite);
+    }
+
+    /// Flips a title's favorite state everywhere it is shown and tells the daemon.
+    pub fn toggle_favorite(&mut self, item_id: String, current: bool, tx: &mut Tx) {
+        let favorite = !current;
+        if let Some(home) = &mut self.home {
+            if let Some(hero) = &mut home.hero {
+                Self::set_favorite_in(std::slice::from_mut(hero), &item_id, favorite);
+            }
+            Self::set_favorite_in(&mut home.continue_watching, &item_id, favorite);
+            Self::set_favorite_in(&mut home.next_up, &item_id, favorite);
+            Self::set_favorite_in(&mut home.recently_added, &item_id, favorite);
+            Self::set_favorite_in(&mut home.from_requests, &item_id, favorite);
+            Self::set_favorite_in(&mut home.favorites, &item_id, favorite);
+        }
+        for items in self.library_items.values_mut() {
+            Self::set_favorite_in(items, &item_id, favorite);
+        }
+        Self::set_favorite_in(&mut self.search_local, &item_id, favorite);
+        Self::set_favorite_in(&mut self.discover.search_local, &item_id, favorite);
+        Self::set_favorite_in_detail(&mut self.detail, &item_id, favorite);
+        Self::set_favorite_in_detail(&mut self.peek_detail, &item_id, favorite);
+        if let Some(person) = &mut self.person {
+            Self::set_favorite_in(&mut person.items, &item_id, favorite);
+        }
+        if let Some(studio) = &mut self.studio {
+            Self::set_favorite_in(&mut studio.items, &item_id, favorite);
+        }
+        if let Some(active) = &mut self.active_item {
+            Self::set_favorite_in(std::slice::from_mut(active), &item_id, favorite);
+        }
+        self.send(DaemonReq::SetFavorite { item_id, favorite });
+        self.toast(
+            if favorite {
+                "Added to favorites"
+            } else {
+                "Removed from favorites"
+            },
+            None,
+            tx,
+        );
+    }
+
     // ---- Spatial Keyboard Selection Helpers ----
 
     /// Returns the items of each active Home shelf in vertical order (after shelf 0 = Hero).
@@ -3078,6 +3297,7 @@ impl App {
             1 => &h.continue_watching,
             2 => &h.next_up,
             3 => &h.recently_added,
+            HOME_FROM_REQUESTS => &h.from_requests,
             _ => &[],
         }
     }
@@ -3086,6 +3306,7 @@ impl App {
         match shelf_idx {
             1 => "continue-watching",
             2 => "next-up",
+            HOME_FROM_REQUESTS => "from-requests",
             _ => "recently-added",
         }
     }
@@ -3491,19 +3712,20 @@ impl App {
         self.send(DaemonReq::Prewarm(id));
     }
 
+    fn home_nonempty_shelves(&self) -> Vec<usize> {
+        [0, 1, 2, HOME_FROM_REQUESTS, HOME_QUEUE, 3]
+            .into_iter()
+            .filter(|&shelf| match shelf {
+                0 => self.home.as_ref().is_some_and(|home| home.hero.is_some()),
+                _ => self.home_row_len(shelf) > 0,
+            })
+            .collect()
+    }
+
     pub fn move_selection(&mut self, dx: isize, dy: isize) -> bool {
         match self.route.clone() {
             Route::Home => {
-                // Non-empty shelves: 0 = hero, 1 = continue, 2 = next up, 3 = recent
-                let mut valid_shelves = Vec::new();
-                if self.home.as_ref().and_then(|h| h.hero.as_ref()).is_some() {
-                    valid_shelves.push(0usize);
-                }
-                for s_idx in [1, 2, HOME_QUEUE, 3] {
-                    if self.home_row_len(s_idx) > 0 {
-                        valid_shelves.push(s_idx);
-                    }
-                }
+                let valid_shelves = self.home_nonempty_shelves();
                 if valid_shelves.is_empty() {
                     return false;
                 }
@@ -3732,6 +3954,13 @@ impl App {
     /// Returns `true` only when visible state changed so Rune rests at 0% CPU when idle.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = self.expire_chord();
+        // Follow the configured default until a live toggle claims this playback.
+        if !self.chapter_markers_live
+            && self.show_chapter_markers != self.config.playback.show_chapter_markers
+        {
+            self.show_chapter_markers = self.config.playback.show_chapter_markers;
+            changed = true;
+        }
         if self.toasts.tick(tx.clock(), tx) {
             changed = true;
         }
@@ -3907,6 +4136,10 @@ impl App {
                         let (id, kind, w) = crate::views::card_art_spec(it, false);
                         warm_list.push((id.to_string(), kind, w));
                     }
+                    for it in h.from_requests.iter().chain(h.favorites.iter()).take(16) {
+                        let (id, kind, w) = crate::views::card_art_spec(it, false);
+                        warm_list.push((id.to_string(), kind, w));
+                    }
                     self.replace_home(h);
                     for (id, kind, w) in warm_list {
                         self.request_artwork(&id, kind, w);
@@ -4026,6 +4259,17 @@ impl App {
                     self.handle_seerr_cancelled(request_id, result, tx)
                 }
                 DaemonResp::SeerrUpdated => self.handle_seerr_updated(),
+                DaemonResp::HomeUpdated => self.send(DaemonReq::FetchHome),
+                DaemonResp::SeerrArrived { item_id, title, .. } => {
+                    self.toast(
+                        format!("{title} arrived in your library"),
+                        Some("Ready to watch in Home → From your requests".into()),
+                        tx,
+                    );
+                    self.last_arrived_item_id = Some(item_id);
+                    self.refresh_catalog_views();
+                    changed = true;
+                }
                 DaemonResp::PlayFailed { play_gen, reason } => {
                     if play_gen == self.play_gen {
                         self.dismiss_up_next();
@@ -4054,6 +4298,13 @@ impl App {
                     if self.playback.active && self.playback.item_id.as_ref() != Some(&item.id) {
                         self.report_progress(true);
                     }
+                    // A new load starts with a clean preview cache and the configured marker
+                    // default, dropping any live override from the previous playback.
+                    self.clear_previews();
+                    self.chapter_markers_live = false;
+                    self.show_chapter_markers = self.config.playback.show_chapter_markers;
+                    let shader_preset = self.effective_shader_preset(&item);
+                    let tone_mapping = self.config.playback.hdr_tone_mapping;
                     let subtitle_line = item
                         .series_name
                         .clone()
@@ -4072,6 +4323,8 @@ impl App {
 
                     if let Some(ref player) = self.player {
                         self.last_sub_pos = 0;
+                        player.send(PlayerCmd::SetShaderPreset(shader_preset));
+                        player.send(PlayerCmd::SetToneMapping(tone_mapping));
                         player.send(PlayerCmd::Load(LoadRequest {
                             item_id: item.id.clone(),
                             url: stream_url,
@@ -4102,6 +4355,8 @@ impl App {
                     self.rewind_origin_text = None;
                     self.playback.clip_mark_in = None;
                     self.playback.clip_mark_out = None;
+                    self.playback.shader_preset = shader_preset;
+                    self.playback.hdr_tone_mapping = tone_mapping;
                     self.last_progress_push = Instant::now();
                     self.player_popover = PlayerPopover::None;
                     if !stay_docked {
@@ -4116,6 +4371,42 @@ impl App {
                 DaemonResp::Downloads(d) => self.downloads = d,
                 DaemonResp::ArtworkFailed(key) => {
                     self.artwork_inflight.remove(&key);
+                }
+                DaemonResp::PreviewLoaded {
+                    item_id,
+                    bucket_secs,
+                    image,
+                } => {
+                    let current = self.preview_item_id() == Some(item_id.as_str());
+                    let key = (item_id, bucket_secs);
+                    if self.preview_inflight.remove(&key) && current {
+                        self.preview_failed.remove(&key);
+                        if self.preview_thumbs.len() >= PREVIEW_CAP
+                            && let Some(victim) = self
+                                .preview_thumbs
+                                .keys()
+                                .max_by_key(|(_, t)| t.abs_diff(bucket_secs))
+                                .cloned()
+                        {
+                            self.preview_thumbs.remove(&victim);
+                        }
+                        self.preview_thumbs.insert(key, image);
+                    }
+                }
+                DaemonResp::PreviewFailed {
+                    item_id,
+                    bucket_secs,
+                } => {
+                    let current = self.preview_item_id() == Some(item_id.as_str());
+                    let key = (item_id, bucket_secs);
+                    if self.preview_inflight.remove(&key) && current {
+                        if self.preview_failed.len() >= PREVIEW_CAP
+                            && let Some(victim) = self.preview_failed.iter().next().cloned()
+                        {
+                            self.preview_failed.remove(&victim);
+                        }
+                        self.preview_failed.insert(key);
+                    }
                 }
                 DaemonResp::ArtworkLoaded {
                     cache_key,
@@ -4423,6 +4714,7 @@ impl App {
                 self.send(DaemonReq::FetchLibrary {
                     library_id: id,
                     unwatched: self.library_unwatched,
+                    favorites: self.library_favorites,
                     sort: self.library_sort.clone(),
                     filter: self.search_bar.query().to_string(),
                 });
@@ -4524,6 +4816,7 @@ impl App {
                 self.send(DaemonReq::FetchLibrary {
                     library_id: id.clone(),
                     unwatched: self.library_unwatched,
+                    favorites: self.library_favorites,
                     sort: self.library_sort.clone(),
                     filter: self.search_bar.query().to_string(),
                 });
@@ -4734,6 +5027,16 @@ impl App {
                     self.toast("audio output switched", Some(dev.to_string()), tx);
                 }
             }
+            "shader" => {
+                if let Ok(preset) = serde_json::from_value::<ShaderPreset>(cmd["preset"].clone()) {
+                    self.set_shader_preset(preset);
+                }
+            }
+            "tone_map" => {
+                if let Ok(mode) = serde_json::from_value::<ToneMapping>(cmd["mode"].clone()) {
+                    self.set_tone_mapping(mode);
+                }
+            }
             "navigate" => match cmd["route"].as_str().unwrap_or("") {
                 "detail" => {
                     if let Some(id) = cmd["item_id"].as_str() {
@@ -4759,6 +5062,9 @@ impl App {
         self.pip_mode = false;
         self.player_popover = PlayerPopover::None;
         self.scrub_preview_secs = None;
+        self.clear_previews();
+        self.chapter_markers_live = false;
+        self.show_chapter_markers = self.config.playback.show_chapter_markers;
         self.rewind_cue_banner = None;
         self.rewind_origin_text = None;
         self.skip_pill_segment = None;
@@ -4881,6 +5187,8 @@ fn snapshot_changed(a: &PlaybackSnapshot, b: &PlaybackSnapshot, fine: bool, stat
         || a.eof_reached != b.eof_reached
         || a.cache_ahead_secs as i64 != b.cache_ahead_secs as i64
         || a.speed != b.speed
+        || a.shader_preset != b.shader_preset
+        || a.hdr_tone_mapping != b.hdr_tone_mapping
         || a.volume != b.volume
         || a.muted != b.muted
         || a.sub_delay_secs != b.sub_delay_secs
@@ -5425,6 +5733,7 @@ mod tests {
             libraries: Vec::new(),
             last_sync_epoch_ms: 0,
             offline_mode: false,
+            ..Default::default()
         });
         app.home_shelf = 1;
         assert!(app.move_selection(1, 0));
@@ -5459,6 +5768,7 @@ mod tests {
             libraries: Vec::new(),
             last_sync_epoch_ms: 0,
             offline_mode: false,
+            ..Default::default()
         });
         // Not `headless_runtime`: every scroll glide lands at once there, even in a bare view.
         let mut rt = rune::Runtime::new(app, crate::view, size, rune::Env::new(true, 1.0));
@@ -6078,5 +6388,463 @@ mod tests {
         ] {
             assert!(parse_deeplink(bad).is_none(), "{bad}");
         }
+    }
+
+    fn item(id: &str) -> MediaItem {
+        MediaItem {
+            id: id.into(),
+            name: id.into(),
+            item_type: "Movie".into(),
+            ..Default::default()
+        }
+    }
+
+    fn ready_response(item: MediaItem, play_gen: u64) -> DaemonResp {
+        let decision = TrackDecision {
+            item_id: item.id.clone(),
+            series_id: None,
+            audio_index: None,
+            subtitle_index: None,
+            secondary_subtitle_index: None,
+            reason: "heuristic".into(),
+            source: "heuristic".into(),
+            confidence: 1.0,
+            stream_signature: String::new(),
+        };
+        DaemonResp::ReadyToPlay {
+            item,
+            decision,
+            segments: Vec::new(),
+            start_secs: 0.0,
+            sub_delay_secs: 0.0,
+            speed: 1.0,
+            stream_url: String::new(),
+            external_subtitles: Vec::new(),
+            next_episode: None,
+            play_gen,
+        }
+    }
+
+    fn preview_image(w: u32, pixel: [u8; 4]) -> Image {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let pixels: Vec<u8> = pixel
+            .iter()
+            .copied()
+            .cycle()
+            .take((w * w * 4) as usize)
+            .collect();
+        cache.rgba(w, w, pixels)
+    }
+
+    #[test]
+    fn remote_shader_and_tone_map_use_core_serde_names() {
+        let (mut app, _requests, responses) = connected();
+        let mut tx = Tx::default();
+        for (wire, preset) in [
+            ("reference", ShaderPreset::Reference),
+            ("anime4k_a", ShaderPreset::Anime4kA),
+            ("anime4k_b", ShaderPreset::Anime4kB),
+            ("anime4k_c", ShaderPreset::Anime4kC),
+        ] {
+            responses
+                .send(DaemonResp::RemoteCommand(serde_json::json!({
+                    "cmd": "shader",
+                    "preset": wire,
+                })))
+                .unwrap();
+            app.poll(&mut tx);
+            assert_eq!(app.playback.shader_preset, preset, "{wire}");
+        }
+        responses
+            .send(DaemonResp::RemoteCommand(serde_json::json!({
+                "cmd": "shader",
+                "preset": "anime4k-c",
+            })))
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.playback.shader_preset, ShaderPreset::Anime4kC);
+
+        for (wire, mode) in [
+            ("auto", ToneMapping::Auto),
+            ("bt2446a", ToneMapping::Bt2446a),
+            ("spline", ToneMapping::Spline),
+            ("reinhard", ToneMapping::Reinhard),
+            ("clip", ToneMapping::Clip),
+        ] {
+            responses
+                .send(DaemonResp::RemoteCommand(serde_json::json!({
+                    "cmd": "tone_map",
+                    "mode": wire,
+                })))
+                .unwrap();
+            app.poll(&mut tx);
+            assert_eq!(app.playback.hdr_tone_mapping, mode, "{wire}");
+        }
+        responses
+            .send(DaemonResp::RemoteCommand(serde_json::json!({
+                "cmd": "tone_map",
+                "mode": "bt.2446a",
+            })))
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.playback.hdr_tone_mapping, ToneMapping::Clip);
+    }
+
+    #[test]
+    fn auto_anime4k_selects_anime_and_applies_configured_hdr() {
+        let (mut app, _requests, responses) = connected();
+        let mut tx = Tx::default();
+        app.config.playback.auto_anime4k = true;
+        app.config.playback.shader_preset = ShaderPreset::Anime4kB;
+        app.config.playback.hdr_tone_mapping = ToneMapping::Bt2446a;
+
+        let mut anime = item("anime");
+        anime.genres = vec!["Animation".into(), "Drama".into()];
+        responses
+            .send(ready_response(anime.clone(), app.play_gen))
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.playback.shader_preset, ShaderPreset::Anime4kA);
+        assert_eq!(app.playback.hdr_tone_mapping, ToneMapping::Bt2446a);
+
+        let mut japanese = item("japanese");
+        japanese.streams.push(runefin_core::models::MediaStream {
+            stream_type: "Audio".into(),
+            language: Some("jpn".into()),
+            ..Default::default()
+        });
+        responses
+            .send(ready_response(japanese, app.play_gen))
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.playback.shader_preset, ShaderPreset::Anime4kA);
+
+        responses
+            .send(ready_response(item("live-action"), app.play_gen))
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.playback.shader_preset, ShaderPreset::Anime4kB);
+
+        app.config.playback.auto_anime4k = false;
+        responses.send(ready_response(anime, app.play_gen)).unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.playback.shader_preset, ShaderPreset::Anime4kB);
+        assert_eq!(app.playback.hdr_tone_mapping, ToneMapping::Bt2446a);
+    }
+
+    #[test]
+    fn chapter_markers_follow_config_until_a_live_toggle_and_reset_on_play() {
+        let (mut app, _requests, responses) = connected();
+        let mut tx = Tx::default();
+        app.config.playback.show_chapter_markers = false;
+        app.poll(&mut tx);
+        assert!(!app.show_chapter_markers);
+
+        app.toggle_chapter_markers();
+        assert!(app.show_chapter_markers);
+        app.poll(&mut tx);
+        assert!(app.show_chapter_markers, "live override beats config");
+
+        app.toggle_chapter_markers();
+        app.config.playback.show_chapter_markers = true;
+        app.poll(&mut tx);
+        assert!(
+            !app.show_chapter_markers,
+            "override survives a config change"
+        );
+
+        responses
+            .send(ready_response(item("film"), app.play_gen))
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(
+            app.show_chapter_markers,
+            "a new playback resets the override"
+        );
+        app.config.playback.show_chapter_markers = false;
+        app.poll(&mut tx);
+        assert!(!app.show_chapter_markers);
+    }
+
+    #[test]
+    fn preview_buckets_are_bounded_deduped_and_clear_on_stop() {
+        let (mut app, requests, responses) = connected();
+        let mut tx = Tx::default();
+        app.active_item = Some(item("ep"));
+        app.playback.duration_secs = 1200.0;
+        assert_eq!(app.preview_bucket_secs(42.5), 40);
+        assert_eq!(app.preview_bucket_secs(44.99), 40);
+        assert_eq!(app.preview_bucket_secs(45.0), 45);
+        assert_eq!(app.preview_bucket_secs(-3.0), 0);
+        assert_eq!(app.preview_bucket_secs(f64::NAN), 0);
+        app.playback.duration_secs = 2400.0;
+        assert_eq!(app.preview_bucket_secs(47.0), 40);
+        assert_eq!(app.preview_bucket_secs(49.9), 40);
+        assert_eq!(app.preview_bucket_secs(50.0), 50);
+        app.playback.duration_secs = 1200.0;
+
+        app.request_preview(42.5);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(DaemonReq::FetchPreview { ref item_id, bucket_secs: 40 }) if item_id == "ep"
+        ));
+        app.request_preview(43.0);
+        assert!(requests.try_recv().is_err(), "same bucket is in flight");
+        assert_eq!(app.preview_inflight.len(), 1);
+        assert!(app.get_preview(42.0).is_none());
+
+        responses
+            .send(DaemonResp::PreviewLoaded {
+                item_id: "ep".into(),
+                bucket_secs: 40,
+                image: preview_image(2, [255, 0, 0, 255]),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(app.preview_inflight.is_empty());
+        assert!(app.preview_thumbs.contains_key(&("ep".into(), 40)));
+        assert!(app.get_preview(42.0).is_some());
+        assert!(app.get_preview(55.0).is_some(), "15s is still near");
+        assert!(app.get_preview(55.1).is_none());
+        app.preview_thumbs
+            .insert(("ep".into(), 45), preview_image(3, [0, 255, 0, 255]));
+        assert_eq!(
+            app.get_preview(44.9).unwrap().wait().unwrap(),
+            [2, 2],
+            "the exact bucket beats a closer frame from a later bucket"
+        );
+        assert_eq!(app.get_preview(46.0).unwrap().wait().unwrap(), [3, 3]);
+        app.request_preview(42.0);
+        assert!(
+            requests.try_recv().is_err(),
+            "cached frame is not refetched"
+        );
+
+        app.request_preview(60.0);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(DaemonReq::FetchPreview { ref item_id, bucket_secs: 60 }) if item_id == "ep"
+        ));
+        responses
+            .send(DaemonResp::PreviewFailed {
+                item_id: "ep".into(),
+                bucket_secs: 60,
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(app.preview_failed.contains(&("ep".into(), 60)));
+        app.request_preview(60.5);
+        assert!(requests.try_recv().is_err(), "failures are remembered");
+
+        app.stop_playback_only();
+        assert!(app.preview_thumbs.is_empty());
+        assert!(app.preview_inflight.is_empty());
+        assert!(app.preview_failed.is_empty());
+        // A late reply for the stopped item is dropped.
+        responses
+            .send(DaemonResp::PreviewLoaded {
+                item_id: "ep".into(),
+                bucket_secs: 80,
+                image: preview_image(2, [0, 255, 0, 255]),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert!(app.preview_thumbs.is_empty());
+
+        // Requests are capped at 64 keys.
+        app.active_item = Some(item("ep"));
+        app.playback.item_id = Some("ep".into());
+        for i in 0..70 {
+            app.request_preview(i as f64 * 5.0);
+        }
+        assert_eq!(app.preview_inflight.len(), PREVIEW_CAP);
+        let sent = requests
+            .try_iter()
+            .filter(|r| matches!(r, DaemonReq::FetchPreview { .. }))
+            .count();
+        assert_eq!(sent, PREVIEW_CAP, "bounded network work while scrubbing");
+        app.stop_playback_only();
+        assert!(app.preview_inflight.is_empty());
+    }
+
+    #[test]
+    fn favorites_update_every_surface_optimistically() {
+        let (mut app, requests, _responses) = connected();
+        let mut tx = Tx::default();
+        let film = || MediaItem {
+            id: "m1".into(),
+            name: "Film".into(),
+            item_type: "Movie".into(),
+            is_favorite: false,
+            ..Default::default()
+        };
+        let mut other = item("other");
+        other.is_favorite = true;
+        app.home = Some(HomePayload {
+            hero: Some(film()),
+            continue_watching: vec![film()],
+            next_up: vec![film()],
+            recently_added: vec![film()],
+            from_requests: vec![film()],
+            favorites: vec![film()],
+            ..Default::default()
+        });
+        app.library_items
+            .insert("movies".into(), vec![film(), other.clone()]);
+        app.library_items.insert("tv".into(), vec![film()]);
+        let page = || ItemDetailPayload {
+            item: film(),
+            seasons: vec![film()],
+            episodes: vec![film()],
+            next_episode: Some(film()),
+            track_decision: None,
+            similar: vec![film()],
+        };
+        app.detail = Some(page());
+        app.peek_detail = Some(page());
+        app.person = Some(PersonPayload {
+            name: "p".into(),
+            items: vec![film(), other.clone()],
+        });
+        app.studio = Some(PersonPayload {
+            name: "s".into(),
+            items: vec![film(), other.clone()],
+        });
+        app.active_item = Some(film());
+        app.discover.search_local.push(film());
+
+        app.toggle_favorite("m1".into(), false, &mut tx);
+        assert!(
+            app.home
+                .as_ref()
+                .unwrap()
+                .hero
+                .as_ref()
+                .unwrap()
+                .is_favorite
+        );
+        assert!(app.home.as_ref().unwrap().continue_watching[0].is_favorite);
+        assert!(app.home.as_ref().unwrap().next_up[0].is_favorite);
+        assert!(app.home.as_ref().unwrap().recently_added[0].is_favorite);
+        assert!(app.home.as_ref().unwrap().from_requests[0].is_favorite);
+        assert!(app.home.as_ref().unwrap().favorites[0].is_favorite);
+        assert!(app.library_items["movies"][0].is_favorite);
+        assert!(app.library_items["tv"][0].is_favorite);
+        let detail = app.detail.as_ref().unwrap();
+        assert!(detail.item.is_favorite);
+        assert!(detail.seasons[0].is_favorite);
+        assert!(detail.episodes[0].is_favorite);
+        assert!(detail.next_episode.as_ref().unwrap().is_favorite);
+        assert!(detail.similar[0].is_favorite);
+        let peek = app.peek_detail.as_ref().unwrap();
+        assert!(peek.item.is_favorite && peek.episodes[0].is_favorite);
+        assert!(app.person.as_ref().unwrap().items[0].is_favorite);
+        assert!(app.studio.as_ref().unwrap().items[0].is_favorite);
+        assert!(app.active_item.as_ref().unwrap().is_favorite);
+        assert!(app.discover.search_local[0].is_favorite);
+        assert!(app.library_items["movies"][1].is_favorite);
+        assert!(app.person.as_ref().unwrap().items[1].is_favorite);
+        assert_eq!(app.toasts.len(), 1);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(DaemonReq::SetFavorite { ref item_id, favorite: true }) if item_id == "m1"
+        ));
+
+        app.toggle_favorite("m1".into(), true, &mut tx);
+        assert!(!app.library_items["movies"][0].is_favorite);
+        assert!(!app.detail.as_ref().unwrap().item.is_favorite);
+        assert!(!app.peek_detail.as_ref().unwrap().item.is_favorite);
+        assert!(!app.person.as_ref().unwrap().items[0].is_favorite);
+        assert!(!app.studio.as_ref().unwrap().items[0].is_favorite);
+        assert_eq!(app.toasts.len(), 2);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(DaemonReq::SetFavorite { ref item_id, favorite: false }) if item_id == "m1"
+        ));
+    }
+
+    #[test]
+    fn from_requests_shelf_is_between_next_up_and_queue() {
+        let mut app = App::new();
+        app.home = Some(HomePayload {
+            hero: Some(item("hero")),
+            continue_watching: vec![item("c")],
+            next_up: vec![item("n")],
+            recently_added: vec![item("r")],
+            from_requests: vec![item("f1"), item("f2")],
+            queue: vec![QueueEntry {
+                id: 1,
+                position: 0,
+                item_id: "q".into(),
+                title: "Q".into(),
+                subtitle: String::new(),
+                item_type: "Movie".into(),
+                runtime_secs: 60.0,
+                added_at: String::new(),
+            }],
+            ..Default::default()
+        });
+        let mut order = vec![app.home_shelf];
+        for _ in 0..5 {
+            assert!(app.move_selection(0, 1));
+            order.push(app.home_shelf);
+        }
+        assert_eq!(order, [0, 1, 2, HOME_FROM_REQUESTS, HOME_QUEUE, 3]);
+        for _ in 0..5 {
+            assert!(app.move_selection(0, -1));
+        }
+        assert_eq!(app.home_shelf, 0);
+
+        assert!(app.move_selection(0, 3));
+        assert_eq!(app.selected_item_id().as_deref(), Some("f1"));
+        assert_eq!(
+            app.scroll_target_pending,
+            Some(("shelf-scroll-from-requests".into(), 0.0, 0.0))
+        );
+        assert!(app.move_selection(1, 0));
+        assert_eq!(app.selected_item_id().as_deref(), Some("f2"));
+        let reveal = app
+            .scroll_reveals
+            .iter()
+            .find(|r| r.viewport == "shelf-scroll-from-requests")
+            .expect("from-requests card reveal");
+        assert!(reveal.horizontal);
+        assert_eq!(reveal.target, "from-requests-card-f2");
+        assert_eq!((reveal.lead, reveal.trail), (28.0, 28.0));
+        assert!(app.move_selection(-1, 0));
+        assert_eq!(
+            app.scroll_target_pending,
+            Some(("shelf-scroll-from-requests".into(), 0.0, 0.0))
+        );
+        assert!(!app.scroll_reveals.iter().any(|r| r.horizontal));
+    }
+
+    #[test]
+    fn arrival_toasts_selects_item_and_refreshes_home_only_on_home_updated() {
+        let (mut app, requests, responses) = connected();
+        let mut tx = Tx::default();
+        app.route = Route::Library("movies".into());
+        responses
+            .send(DaemonResp::SeerrArrived {
+                item_id: "local-604".into(),
+                title: "The Matrix".into(),
+                media_type: "movie".into(),
+                year: Some(1999),
+            })
+            .unwrap();
+        app.poll(&mut tx);
+        assert_eq!(app.last_arrived_item_id.as_deref(), Some("local-604"));
+        assert_eq!(app.toasts.len(), 1);
+        let got: Vec<DaemonReq> = requests.try_iter().collect();
+        assert!(got.iter().any(|r| matches!(r, DaemonReq::FetchHome)));
+        assert!(got.iter().any(
+            |r| matches!(r, DaemonReq::FetchLibrary { library_id, favorites: false, .. } if library_id == "movies")
+        ));
+
+        responses.send(DaemonResp::HomeUpdated).unwrap();
+        app.poll(&mut tx);
+        let got: Vec<DaemonReq> = requests.try_iter().collect();
+        assert_eq!(got.len(), 1);
+        assert!(matches!(got[0], DaemonReq::FetchHome));
     }
 }
