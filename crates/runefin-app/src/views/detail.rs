@@ -314,7 +314,24 @@ fn play_label(det: &ItemDetailPayload) -> String {
     label
 }
 
-/// The five buttons, in the order `App::detail_action_btn` counts them.
+/// The series' TMDB ID from provider metadata: case-insensitive `Tmdb` key, positive number.
+fn series_tmdb_id(item: &MediaItem) -> Option<i64> {
+    if item.item_type != "Series" {
+        return None;
+    }
+    item.provider_ids
+        .get("Tmdb")
+        .or_else(|| {
+            item.provider_ids
+                .iter()
+                .find_map(|(k, v)| k.eq_ignore_ascii_case("Tmdb").then_some(v))
+        })
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0)
+}
+
+/// The five indexed buttons, in the order `App::detail_action_btn` counts them, plus the
+/// Series-only request bridge beside Identify and Refresh.
 fn action_rail(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
     let item = &det.item;
     let watched = if item.played {
@@ -330,7 +347,7 @@ fn action_rail(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
         ghost_action("det-identify", "Identify", None, p),
     ];
     let mut rail = row().w_full().flex_wrap().center_y().gap(12.).pt(4.);
-    let mut links = row().center_y().gap(4.);
+    let mut links = row().flex_wrap().center_y().gap(4.);
     for (i, button) in buttons.into_iter().enumerate() {
         // Pointer and Enter share one dispatcher, so they can't drift apart.
         let button = button.on_press(move |app: &mut App| {
@@ -345,6 +362,19 @@ fn action_rail(s: &App, p: Paint, det: &ItemDetailPayload) -> El {
         } else {
             rail = rail.child(button);
         }
+    }
+    if let Some(tmdb_id) = series_tmdb_id(item) {
+        links = links.child(
+            secondary("det-request-seasons", "Request more seasons", None, p)
+                .role("button")
+                .label("Request more seasons")
+                .focusable(true)
+                .focus_ring(2., 2., p.spec.accent)
+                .on_press(move |app: &mut App| {
+                    app.detail_actions_focus = false;
+                    app.open_seerr_request_sheet("tv", tmdb_id);
+                }),
+        );
     }
     let id = item.id.clone();
     col().w_full().gap(4.).child(rail).child(
@@ -734,7 +764,7 @@ fn episode_actions(p: Paint, ep: &MediaItem, selected: bool) -> El {
 
 #[cfg(test)]
 mod tests {
-    use crate::state::{App, Route};
+    use crate::state::{App, Dialog, Route};
     use runefin_core::models::{ItemDetailPayload, MediaItem};
 
     fn item(id: &str, kind: &str) -> MediaItem {
@@ -753,6 +783,27 @@ mod tests {
         }
     }
 
+    fn series_with_providers(providers: &[(&str, &str)]) -> MediaItem {
+        let mut show = item("show", "Series");
+        show.name = "Severance".into();
+        show.provider_ids = providers
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        show
+    }
+
+    fn detail_of(show: MediaItem) -> ItemDetailPayload {
+        ItemDetailPayload {
+            item: show,
+            seasons: Vec::new(),
+            next_episode: None,
+            episodes: Vec::new(),
+            similar: Vec::new(),
+            track_decision: None,
+        }
+    }
+
     fn render(mut app: App, size: (f32, f32)) -> rune::Runtime<App> {
         (app.win_w, app.win_h) = size;
         let mut rt = rune::Runtime::new(app, crate::view, size, rune::Env::new(true, 1.0));
@@ -768,6 +819,185 @@ mod tests {
             .find(|e| e.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("{key} missing"))
             .rect
+    }
+
+    #[test]
+    fn series_tmdb_id_requires_a_positive_numeric_value_for_a_series() {
+        let id = |kind: &str, key: &str, value: &str| {
+            let mut show = item("x", kind);
+            show.provider_ids = [(key.to_owned(), value.to_owned())].into();
+            super::series_tmdb_id(&show)
+        };
+        assert_eq!(id("Series", "Tmdb", "1399"), Some(1399));
+        assert_eq!(id("Series", "tmdb", " 42 "), Some(42));
+        assert_eq!(id("Series", "TMDB", "+7"), Some(7));
+        assert_eq!(id("Series", "Tmdb", "0"), None);
+        assert_eq!(id("Series", "Tmdb", "-3"), None);
+        assert_eq!(id("Series", "Tmdb", "abc"), None);
+        assert_eq!(id("Series", "Imdb", "tt123"), None);
+        assert_eq!(id("Movie", "Tmdb", "1399"), None);
+        assert_eq!(id("Episode", "Tmdb", "1399"), None);
+    }
+
+    #[test]
+    fn series_request_more_seasons_opens_the_tv_sheet() {
+        let mut app = App::new();
+        app.route = Route::Detail("show".into());
+        app.detail = Some(detail_of(series_with_providers(&[("tmdb", " 1399 ")])));
+        let mut rt = render(app, (1360., 860.));
+        assert!(rt.find_by_role("button", "Request more seasons").is_ok());
+        let [_, _, w, h] = rect(&rt, "det-request-seasons");
+        assert!(w > 100. && (30.0..=40.0).contains(&h), "button is {w}×{h}");
+        rt.click("det-request-seasons");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.dialog,
+            Some(Dialog::SeerrRequest {
+                media_type: "tv".into(),
+                tmdb_id: 1399,
+            })
+        );
+        assert!(rt.state.seerr_sheet.open);
+        assert!(!rt.state.detail_actions_focus);
+    }
+
+    #[test]
+    fn series_sheet_returns_focus_after_async_load_without_submitting() {
+        use crate::client::{DaemonBridge, DaemonReq, DaemonResp};
+        use runefin_core::models::{SeerrDetail, SeerrProfileOption, SeerrSeason, SeerrStatus};
+        use std::sync::mpsc;
+
+        let mut app = App::new();
+        let (tx, sent) = mpsc::channel();
+        let (reply, rx) = mpsc::channel();
+        app.bridge = Some(DaemonBridge {
+            tx,
+            rx,
+            base_url: String::new(),
+        });
+        app.route = Route::Detail("show".into());
+        app.detail = Some(detail_of(series_with_providers(&[("Tmdb", "1399")])));
+        let mut rt = render(app, (1360., 860.));
+        rt.focus_by_role("button", "Request more seasons");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.dialog,
+            Some(Dialog::SeerrRequest {
+                media_type: "tv".into(),
+                tmdb_id: 1399,
+            })
+        );
+        let detail = SeerrDetail {
+            id: 1399,
+            title: "Severance".into(),
+            media_type: "tv".into(),
+            seasons: vec![SeerrSeason {
+                season_number: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let profile = SeerrProfileOption {
+            profile_id: 8,
+            name: "Standard".into(),
+            is_default: true,
+            ..Default::default()
+        };
+        reply
+            .send(DaemonResp::SeerrStatus(Ok(SeerrStatus {
+                active: true,
+                seerr_user_id: Some(1),
+                ..Default::default()
+            })))
+            .unwrap();
+        reply
+            .send(DaemonResp::SeerrDetail {
+                media_type: "tv".into(),
+                tmdb_id: 1399,
+                r#gen: rt.state.seerr_sheet.detail_gen,
+                result: Ok(Box::new((detail, vec![profile], None))),
+            })
+            .unwrap();
+        rt.update(|app, tx| {
+            app.poll(tx);
+        });
+        for _ in 0..30 {
+            rt.frame(1. / 60.);
+        }
+        assert!(rt.state.seerr_sheet.selected_seasons.contains(&1));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        for _ in 0..30 {
+            rt.frame(1. / 60.);
+        }
+        assert!(rt.state.dialog.is_none());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.focused && e.key.as_deref() == Some("det-request-seasons"))
+        );
+        assert!(
+            !sent
+                .try_iter()
+                .any(|r| matches!(r, DaemonReq::SeerrSubmitRequest { .. }))
+        );
+    }
+
+    #[test]
+    fn request_more_seasons_fits_a_compact_detail_page() {
+        let mut app = App::new();
+        app.route = Route::Detail("show".into());
+        let mut show = series_with_providers(&[("Tmdb", "94997")]);
+        show.name = "A series title long enough to fill the compact hero on one line ".repeat(2);
+        app.detail = Some(detail_of(show));
+        let rt = render(app, (760., 520.));
+        for key in [
+            "det-play",
+            "det-queue",
+            "det-dl",
+            "det-played",
+            "det-identify",
+            "det-request-seasons",
+            "det-refresh",
+        ] {
+            let [x, _, w, h] = rect(&rt, key);
+            assert!(
+                x >= 0. && x + w <= 760.,
+                "{key} overflows the compact width: x={x} w={w}"
+            );
+            assert!(h >= 24., "{key} is shorter than a pointer target: {h}");
+        }
+    }
+
+    #[test]
+    fn request_more_seasons_is_absent_without_a_usable_series_tmdb_id() {
+        let cases = [
+            ("movie", item("film", "Movie")),
+            ("series without tmdb", series_with_providers(&[])),
+            ("series zero tmdb", series_with_providers(&[("Tmdb", "0")])),
+            (
+                "series text tmdb",
+                series_with_providers(&[("Tmdb", "nope")]),
+            ),
+        ];
+        for (name, item) in cases {
+            let mut app = App::new();
+            app.route = Route::Detail(item.id.clone());
+            app.detail = Some(detail_of(item));
+            let rt = render(app, (1360., 860.));
+            assert!(
+                !rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("det-request-seasons")),
+                "{name} showed Request more seasons"
+            );
+        }
     }
 
     #[test]

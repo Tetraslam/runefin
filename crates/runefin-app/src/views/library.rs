@@ -1,5 +1,5 @@
 use rune::{El, ScrollFade, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_ui::{Button, EmptyState, Paint, SearchBar, Segmented, icons};
+use rune_ui::{Button, ButtonTone, EmptyState, Paint, SearchBar, Segmented, icons};
 
 use runefin_core::decider::{decision_signature, heuristic_decision};
 use runefin_core::models::{
@@ -656,6 +656,16 @@ pub fn view_collection(s: &App, p: Paint, kind: &str, name: &str, items: &[Media
                 .color(p.muted()),
         );
     }
+    // A text search, not a complete filmography; even an empty collection can have work outside it.
+    let discover_name = name.to_owned();
+    header = header.child(
+        ghost_action("coll-discover", "Search Discover →", None, p)
+            .role("button")
+            .label("Search Discover →")
+            .focusable(true)
+            .focus_ring(2., 2., p.spec.accent)
+            .on_press(move |app: &mut App| app.open_discover_search(&discover_name)),
+    );
 
     let body = if !loaded {
         EmptyState::new("coll-loading", &icons::REFRESH, "Loading titles…").build(p)
@@ -677,9 +687,52 @@ pub fn view_collection(s: &App, p: Paint, kind: &str, name: &str, items: &[Media
         )
 }
 
+fn library_miss(p: Paint, query: &str) -> El {
+    let wanted = query.to_owned();
+    // Keep the whole search even when its label has to fit beside Clear.
+    let mut snippet: String = query.chars().take(24).collect();
+    if snippet.len() < query.len() {
+        snippet.push('…');
+    }
+    let label = format!("Search Discover for ‘{snippet}’ →");
+    EmptyState::new("lib-not-archived", &icons::SEARCH, "Not in your archive")
+        .description("Search outside this library or clear the filter.")
+        .action(
+            row()
+                .flex_wrap()
+                .gap(8.)
+                .center_y()
+                .child(
+                    Button::new(label)
+                        .key("lib-empty-discover")
+                        .on_press(move |app: &mut App, tx: &mut Tx| {
+                            app.open_discover_search(&wanted);
+                            tx.instant();
+                        })
+                        .build(p),
+                )
+                .child(
+                    Button::new("Clear")
+                        .key("lib-empty-clear")
+                        .tone(ButtonTone::Ghost)
+                        .on_press(|app: &mut App, tx: &mut Tx| {
+                            app.search_bar.clear_and_close(tx);
+                            app.peek_focus = false;
+                            reload(app);
+                        })
+                        .build(p),
+                ),
+        )
+        .build(p)
+}
+
 /// Rows of cards that fill the page. The column count is the one the arrow keys step by.
 pub fn poster_grid(s: &App, p: Paint, items: &[MediaItem], prefix: &str, wide: bool) -> El {
     if items.is_empty() {
+        let query = s.search_bar.query();
+        if prefix == "lib" && !query.is_empty() {
+            return library_miss(p, query);
+        }
         return EmptyState::new(
             format!("{prefix}-empty"),
             &icons::SEARCH,
@@ -730,6 +783,198 @@ pub fn poster_grid(s: &App, p: Paint, items: &[MediaItem], prefix: &str, wide: b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::DiscoverTab;
+
+    fn render(mut app: App, size: (f32, f32)) -> rune::Runtime<App> {
+        (app.win_w, app.win_h) = size;
+        let mut rt = rune::Runtime::new(app, crate::view, size, rune::Env::new(true, 1.));
+        for _ in 0..5 {
+            rt.frame(1. / 60.);
+        }
+        rt
+    }
+
+    fn library_app(items: Option<Vec<MediaItem>>, query: &str, unwatched: bool) -> App {
+        let mut app = App::new();
+        app.route = Route::Library("l".into());
+        app.home = Some(runefin_core::models::HomePayload {
+            hero: None,
+            continue_watching: Vec::new(),
+            next_up: Vec::new(),
+            recently_added: Vec::new(),
+            queue: Vec::new(),
+            libraries: vec![runefin_core::models::LibraryView {
+                id: "l".into(),
+                name: "Movies".into(),
+                collection_type: "movies".into(),
+                is_youtube: false,
+                item_count: 12,
+            }],
+            last_sync_epoch_ms: 0,
+            offline_mode: false,
+        });
+        if let Some(items) = items {
+            app.library_items.insert("l".into(), items);
+        }
+        app.library_unwatched = unwatched;
+        app.search_bar.edit = rune::TextEdit::new(query);
+        app
+    }
+
+    fn collection_app(kind: &str, name: &str) -> App {
+        let mut app = App::new();
+        let page = runefin_core::models::PersonPayload {
+            name: name.into(),
+            items: Vec::new(),
+        };
+        if kind == "person" {
+            app.route = Route::Person(name.into());
+            app.person = Some(page);
+        } else {
+            app.route = Route::Studio(name.into());
+            app.studio = Some(page);
+        }
+        // A lingering library filter must not leak the library-only CTA onto a collection.
+        app.search_bar.edit = rune::TextEdit::new("dune");
+        app
+    }
+
+    fn rect(rt: &rune::Runtime<App>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} missing"))
+            .rect
+    }
+
+    #[test]
+    fn filtered_library_miss_offers_discover_and_keeps_clear() {
+        let mut rt = render(library_app(Some(Vec::new()), "dune", false), (760., 520.));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("lib-not-archived"))
+        );
+        let label = "Search Discover for ‘dune’ →";
+        assert!(rt.find_by_role("button", label).is_ok());
+        let [x, y, w, h] = rect(&rt, "lib-empty-discover");
+        assert!(w > 100. && h >= 28. && x >= 0. && x + w <= 760. && y >= 0.);
+
+        rt.click("lib-empty-discover");
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.route, Route::Discover);
+        assert_eq!(rt.state.discover.tab, DiscoverTab::Discover);
+        assert_eq!(rt.state.discover.search.edit.text, "dune");
+        assert_eq!(rt.state.discover.search_query_sent, "dune");
+        assert_eq!(rt.state.discover.grid_selected, 0);
+    }
+
+    #[test]
+    fn library_miss_keeps_the_entire_query_behind_a_compact_label() {
+        let query = "長いタイトル".repeat(20);
+        let mut rt = render(library_app(Some(Vec::new()), &query, true), (760., 520.));
+        for key in ["lib-empty-discover", "lib-empty-clear"] {
+            let [x, _, w, _] = rect(&rt, key);
+            assert!(x >= 0. && x + w <= 760., "{key} clipped");
+        }
+        rt.click("lib-empty-discover");
+        assert_eq!(rt.state.discover.search_query_sent, query);
+    }
+
+    #[test]
+    fn filtered_library_miss_clear_empties_the_filter() {
+        let mut rt = render(library_app(Some(Vec::new()), "dune", false), (760., 520.));
+        assert!(rt.find_by_role("button", "Clear").is_ok());
+        rt.click("lib-empty-clear");
+        rt.update(|_, _| {});
+        for _ in 0..5 {
+            rt.frame(1. / 60.);
+        }
+        assert_eq!(rt.state.route, Route::Library("l".into()));
+        assert_eq!(rt.state.search_bar.edit.text, "");
+        assert!(
+            rt.find_by_role("button", "Search Discover for ‘dune’ →")
+                .is_err(),
+            "the filtered miss action should be gone after Clear"
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| { !e.exiting && e.key.as_deref() == Some("lib-not-archived") }),
+            "the filtered empty state should be replaced after Clear"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("lib-empty"))
+        );
+    }
+
+    #[test]
+    fn discover_cta_only_belongs_to_a_filtered_loaded_library() {
+        let cases = [
+            ("loading", library_app(None, "dune", false)),
+            ("untouched empty", library_app(Some(Vec::new()), "", false)),
+            (
+                "whitespace query",
+                library_app(Some(Vec::new()), "   ", false),
+            ),
+            ("unwatched only", library_app(Some(Vec::new()), "", true)),
+            (
+                "with results",
+                library_app(
+                    Some(vec![MediaItem {
+                        id: "m".into(),
+                        name: "Dune".into(),
+                        item_type: "Movie".into(),
+                        ..Default::default()
+                    }]),
+                    "dune",
+                    false,
+                ),
+            ),
+            ("person", collection_app("person", "Stephen Chow")),
+            ("studio", collection_app("studio", "A24")),
+        ];
+        for (name, app) in cases {
+            let rt = render(app, (760., 520.));
+            assert!(
+                !rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("lib-empty-discover")),
+                "{name} inherited the discover CTA"
+            );
+        }
+    }
+
+    #[test]
+    fn person_and_studio_headers_bridge_to_discover_even_when_empty() {
+        for (kind, live_name) in [
+            ("person", "Stephen Chow"),
+            ("studio", "A very long studio name for a narrow header"),
+        ] {
+            let mut rt = render(collection_app(kind, live_name), (760., 520.));
+            assert!(rt.find_by_role("button", "Search Discover →").is_ok());
+            let [x, y, w, h] = rect(&rt, "coll-discover");
+            assert!(w > 80. && h >= 24., "{kind} discover button too small");
+            assert!(x >= 0. && x + w <= 760., "{kind} discover button overflows");
+            let [back_x, ..] = rect(&rt, "det-back");
+            assert!(x > back_x, "{kind} discover button is not right of Back");
+            assert!(
+                x + w >= 760. - 24. - 20.,
+                "{kind} discover button is not right aligned"
+            );
+            assert!(y >= 0.);
+
+            rt.click("coll-discover");
+            rt.frame(1. / 60.);
+            assert_eq!(rt.state.route, Route::Discover);
+            assert_eq!(rt.state.discover.tab, DiscoverTab::Discover);
+            assert_eq!(rt.state.discover.search.edit.text, live_name);
+            assert_eq!(rt.state.discover.search_query_sent, live_name);
+            assert!(!rt.state.discover.peek_open);
+        }
+    }
 
     fn track(index: i32, kind: &str, lang: &str, codec: &str, title: &str) -> MediaStream {
         MediaStream {

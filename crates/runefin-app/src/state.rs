@@ -1188,7 +1188,7 @@ impl App {
         });
     }
 
-    fn refresh_discover_search(&mut self) {
+    pub(crate) fn refresh_discover_search(&mut self) {
         let query = self.discover.search.query().trim().to_owned();
         if !query.is_empty() && self.route == Route::Discover {
             self.discover.search_gen = self.discover.search_gen.wrapping_add(1);
@@ -1280,6 +1280,9 @@ impl App {
             return;
         }
         self.discover.tab = tab;
+        self.discover.peek_open = false;
+        self.discover.peek_trail.clear();
+        self.discover.peek_action_btn = 0;
         self.disarm_discover_confirms();
         match tab {
             DiscoverTab::Requests => {
@@ -1289,9 +1292,7 @@ impl App {
                 }
             }
             DiscoverTab::Discover => {
-                if self.discover.focus == DiscoverFocus::Requests {
-                    self.discover.focus = DiscoverFocus::Grid;
-                }
+                self.discover.focus = DiscoverFocus::Grid;
             }
         }
     }
@@ -2295,6 +2296,9 @@ impl App {
             tmdb_id,
             r#gen: self.seerr_sheet.detail_gen,
         });
+        if self.discover.status.is_none() || self.discover.status_error.is_some() {
+            self.send(DaemonReq::FetchSeerrStatus);
+        }
     }
 
     pub fn refresh_seerr_sheet_detail(&mut self) {
@@ -2328,6 +2332,7 @@ impl App {
         match result {
             Ok(boxed) => {
                 let (detail, profiles, profiles_error) = *boxed;
+                self.request_seerr_art(detail.poster_path.as_deref(), "w185");
                 let is_tv = matches!(
                     &self.dialog,
                     Some(Dialog::SeerrRequest { media_type, .. })

@@ -470,23 +470,57 @@ mod tests {
         assert_eq!(forward_cache_mib(&serde_json::json!({})), None);
     }
 
-    /// Promises all of `body` but closes every connection after `cut` bytes.
-    fn serve_cut(body: Vec<u8>, cut: usize) -> String {
+    /// Promises all of `body`, writes `cut` bytes, then drops the connection once `release` fires.
+    fn serve_cut(body: Vec<u8>, cut: usize) -> (String, std::sync::mpsc::SyncSender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/audio.wav", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = released.clone();
+        std::thread::spawn(move || {
+            let _ = rx.recv();
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        });
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let _ = stream.read(&mut [0; 4096]);
+                let mut req = [0u8; 4096];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let head = std::str::from_utf8(&req[..n]).unwrap_or("");
+                let start = head
+                    .lines()
+                    .find_map(|l| {
+                        let v = l
+                            .strip_prefix("Range:")
+                            .or_else(|| l.strip_prefix("range:"))?;
+                        let bytes = v.trim().strip_prefix("bytes=")?;
+                        bytes.split('-').next()?.parse::<usize>().ok()
+                    })
+                    .unwrap_or(0);
+                if start >= cut {
+                    continue;
+                }
+                let status = if start > 0 {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\n",
+                        body.len() - 1,
+                        body.len(),
+                        body.len() - start
+                    )
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len())
+                };
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
+                    "{status}Accept-Ranges: bytes\r\nContent-Type: audio/wav\r\nConnection: close\r\n\r\n"
                 );
-                let _ = stream.write_all(&body[..cut]);
+                let _ = stream.write_all(&body[start..cut]);
+                let _ = stream.flush();
+                while !released.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         });
-        url
+        (url, tx)
     }
 
     /// Headless libmpv on a generated silent WAV, driven like the engine loop.
@@ -495,6 +529,7 @@ mod tests {
         state: Mutex<PlaybackSnapshot>,
         telemetry: Telemetry,
         dir: PathBuf,
+        cut_release: Option<std::sync::mpsc::SyncSender<()>>,
     }
 
     impl Player {
@@ -521,12 +556,13 @@ mod tests {
             wav.extend(b"data");
             wav.extend(bytes.to_le_bytes());
             wav.resize(wav.len() + bytes as usize, 0);
-            let source = if let Some(cut) = cut {
-                serve_cut(wav, (44 + cut * RATE * 2) as usize)
+            let (source, cut_release) = if let Some(cut) = cut {
+                let (url, tx) = serve_cut(wav, (44 + cut * RATE * 2) as usize);
+                (url, Some(tx))
             } else {
                 let audio = dir.join("audio.wav");
                 std::fs::write(&audio, wav).unwrap();
-                audio.to_str().unwrap().to_owned()
+                (audio.to_str().unwrap().to_owned(), None)
             };
             let subs = dir.join("subs.srt");
             std::fs::write(
@@ -566,6 +602,7 @@ mod tests {
                 state: snapshot(0.0, 0.0),
                 telemetry: Telemetry::default(),
                 dir,
+                cut_release,
             }
         }
 
@@ -658,10 +695,12 @@ mod tests {
 
     #[test]
     fn truncated_stream_does_not_finish() {
-        let mut p = Player::open("cut", 30, Some(2));
+        let mut p = Player::open("cut", 30, Some(6));
         p.until("open", |s| !s.buffering && s.duration_secs > 0.0);
         let duration = p.state.lock().unwrap().duration_secs;
         assert!((duration - 30.0).abs() < 0.5, "{duration}");
+        drop(p.cut_release.take());
+        mpv_set_prop(p.mpv, "speed", "4.0").unwrap();
         mpv_set_prop(p.mpv, "pause", "no").unwrap();
         let mpv = p.mpv;
         p.until("held", |_| mpv_get_flag(mpv, "eof-reached") == Some(true));

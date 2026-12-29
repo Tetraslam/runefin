@@ -1,13 +1,14 @@
 use rune::{El, Tx, col, row, spacer, text};
 use rune_ui::{
-    Button, ConfirmButton, Density, FactRow, Paint, Segmented, SettingsRow, SettingsSection,
-    StatusPill, Tone, icons, page, settings::scroll_body,
+    Button, ButtonTone, ConfirmButton, Density, FactRow, Paint, Segmented, SettingsRow,
+    SettingsSection, StatusPill, Tone, icons, page, settings::scroll_body,
 };
 
 use runefin_core::config::AudioDefaultPolicy;
+use runefin_core::models::{SeerrAuthSource, SeerrStatus};
 
 use crate::client::DaemonReq;
-use crate::state::{App, Dialog};
+use crate::state::{App, Dialog, Route};
 use crate::theme::{ghost_action, serif};
 
 const SEG_W: f32 = 128.0;
@@ -278,8 +279,165 @@ fn subtitles_decider_sec(s: &App, p: Paint) -> El {
         .build(p)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SeerrStatusCopy {
+    badge: String,
+    badge_tone: Tone,
+    message: String,
+    message_tone: Tone,
+}
+
+/// A version, only when it looks like one. Upstream holds this string, so anything else is
+/// dropped rather than rendered.
+fn safe_seerr_version(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    let body = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
+    if body.len() > 20
+        || !(2..=3).contains(&body.split('.').count())
+        || !body
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(format!("v{body}"))
+}
+
+/// Only reasons the daemon already knows how to phrase are shown. Anything else becomes the
+/// caller's safe fallback, so upstream bodies, headers and URLs can never reach the UI.
+fn safe_seerr_reason(raw: &str, fallback: &str) -> String {
+    const KNOWN: &[&str] = &[
+        "Seerr is not configured",
+        "Invalid Seerr input",
+        "Seerr authentication failed",
+        "Seerr permission denied",
+        "No Seerr account linked to this Jellyfin user",
+        "Seerr resource not found",
+        "Seerr request conflicts with current state",
+        "Seerr request timed out",
+        "Could not reach Seerr",
+        "Invalid Seerr response",
+        "runefind is not running",
+        "runefind took too long to answer",
+    ];
+    if KNOWN.contains(&raw)
+        || raw
+            .strip_prefix("Seerr returned HTTP ")
+            .is_some_and(|code| code.len() == 3 && matches!(code.parse::<u16>(), Ok(400..=599)))
+    {
+        raw.to_owned()
+    } else {
+        fallback.to_owned()
+    }
+}
+
+fn seerr_copy(status: Option<&SeerrStatus>, status_error: Option<&str>) -> SeerrStatusCopy {
+    if let Some(error) = status_error {
+        return SeerrStatusCopy {
+            badge: "Unavailable".into(),
+            badge_tone: Tone::Warning,
+            message: safe_seerr_reason(
+                error,
+                "Could not read Seerr status. Check runefind and try again.",
+            ),
+            message_tone: Tone::Danger,
+        };
+    }
+    let Some(status) = status else {
+        return SeerrStatusCopy {
+            badge: "Checking…".into(),
+            badge_tone: Tone::Muted,
+            message: "Waiting for runefind.".into(),
+            message_tone: Tone::Muted,
+        };
+    };
+    if status.active {
+        if status.seerr_user_id.is_none() {
+            return SeerrStatusCopy {
+                badge: "Connected · user not linked".into(),
+                badge_tone: Tone::Warning,
+                message: "Browse Discover freely. Link your Jellyfin user to a Seerr account to submit requests.".into(),
+                message_tone: Tone::Warning,
+            };
+        }
+        let suffix = safe_seerr_version(status.version.as_deref())
+            .map(|v| format!(" · {v}"))
+            .unwrap_or_default();
+        let badge = match status.source {
+            Some(SeerrAuthSource::JellyfinEnhanced) => {
+                format!("Connected via Jellyfin Enhanced{suffix}")
+            }
+            _ => format!("Connected{suffix}"),
+        };
+        return SeerrStatusCopy {
+            badge,
+            badge_tone: Tone::Success,
+            message: "Browse Discover and request missing titles.".into(),
+            message_tone: Tone::Muted,
+        };
+    }
+    if !status.configured
+        && matches!(
+            status.error.as_deref(),
+            None | Some("Seerr is not configured")
+        )
+    {
+        return SeerrStatusCopy {
+            badge: "Unavailable".into(),
+            badge_tone: Tone::Muted,
+            message: "Not configured. Check Jellyfin Enhanced or the Seerr settings in runefind."
+                .into(),
+            message_tone: Tone::Muted,
+        };
+    }
+    let message = safe_seerr_reason(
+        status.error.as_deref().unwrap_or_default(),
+        "Could not connect to Seerr. Try refreshing.",
+    );
+    SeerrStatusCopy {
+        badge: "Unavailable".into(),
+        badge_tone: Tone::Warning,
+        message,
+        message_tone: Tone::Danger,
+    }
+}
+
+fn seerr_row(s: &App, p: Paint) -> El {
+    let copy = seerr_copy(
+        s.discover.status.as_ref(),
+        s.discover.status_error.as_deref(),
+    );
+    // The long connected badge and its two actions stack once the top rail takes over.
+    let mut row_p = p;
+    row_p.layout.stacked_rows |= p.layout.compact_nav;
+    SettingsRow::new("set-seerr", "Seerr (Discover & Requests)")
+        .tag(
+            StatusPill::new(copy.badge)
+                .key("set-seerr-pill")
+                .tone(copy.badge_tone)
+                .dot(true)
+                .build(p),
+        )
+        .status(copy.message, copy.message_tone)
+        .control(
+            Button::new("Open Discover")
+                .key("set-seerr-open")
+                .tone(ButtonTone::Primary)
+                .on_press(|app: &mut App| app.navigate(Route::Discover))
+                .build(p),
+        )
+        .control(
+            Button::new("Refresh")
+                .key("set-seerr-refresh")
+                .on_press(|app: &mut App| app.send(DaemonReq::FetchSeerrStatus))
+                .build(p),
+        )
+        .build(row_p)
+}
+
 fn connections_sec(s: &App, p: Paint) -> El {
-    SettingsSection::new("set-eco", "Connections")
+    SettingsSection::new("set-eco", "Ecosystem")
+        .row(seerr_row(s, p))
         .row(FactRow::new("set-jf-url", "Jellyfin server", &s.config.jellyfin_url).build(p))
         .row(FactRow::new("set-jf-user", "User", &s.config.jellyfin_user).build(p))
         .row(
@@ -373,7 +531,17 @@ mod tests {
 
     /// The settings page in a real window, wired to a channel instead of a daemon.
     fn window() -> (Runtime<App>, Receiver<DaemonReq>) {
-        let size = (800.0, 600.0);
+        let (tx, sent) = mpsc::channel();
+        let mut app = App::new();
+        app.bridge = Some(DaemonBridge {
+            tx,
+            rx: mpsc::channel().1,
+            base_url: String::new(),
+        });
+        (settings_rt(app, (800.0, 600.0)), sent)
+    }
+
+    fn settings_rt(mut app: App, size: (f32, f32)) -> Runtime<App> {
         let spec = AppSpec {
             fonts: rune_ui::fonts::FONTS,
             families: rune_ui::fonts::FAMILIES,
@@ -381,16 +549,12 @@ mod tests {
             ..AppSpec::new("runefin-settings-test", size, App::new, crate::view)
         };
         let mut rt = rune::App::new(spec).headless_runtime(size, Env::new(true, 1.0));
-        let (tx, sent) = mpsc::channel();
-        rt.state.bridge = Some(DaemonBridge {
-            tx,
-            rx: mpsc::channel().1,
-            base_url: String::new(),
-        });
-        rt.state.config.ecosystem.mal_sync_dir = Some("/nonexistent/mal-sync".into());
-        rt.state.route = Route::Settings;
+        (app.win_w, app.win_h) = size;
+        app.config.ecosystem.mal_sync_dir = Some("/nonexistent/mal-sync".into());
+        app.route = Route::Settings;
+        rt.state = app;
         settle(&mut rt);
-        (rt, sent)
+        rt
     }
 
     fn settle(rt: &mut Runtime<App>) {
@@ -417,6 +581,401 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn seerr_status(
+        configured: bool,
+        active: bool,
+        source: Option<SeerrAuthSource>,
+        version: Option<&str>,
+        linked: Option<i64>,
+        error: Option<&str>,
+    ) -> SeerrStatus {
+        SeerrStatus {
+            configured,
+            active,
+            version: version.map(str::to_owned),
+            source,
+            seerr_user_id: linked,
+            error: error.map(str::to_owned),
+        }
+    }
+
+    fn shown_text(rt: &Runtime<App>) -> String {
+        rt.elements()
+            .into_iter()
+            .flat_map(|e| [e.text, e.label, e.accessible_name])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn seerr_copy_names_connection_source_link_and_optional_version() {
+        let enhanced = seerr_copy(
+            Some(&seerr_status(
+                true,
+                true,
+                Some(SeerrAuthSource::JellyfinEnhanced),
+                Some("3.4.1"),
+                Some(7),
+                None,
+            )),
+            None,
+        );
+        assert_eq!(enhanced.badge, "Connected via Jellyfin Enhanced · v3.4.1");
+        assert_eq!(enhanced.badge_tone, Tone::Success);
+
+        for source in [
+            SeerrAuthSource::Config,
+            SeerrAuthSource::Env,
+            SeerrAuthSource::Opa,
+        ] {
+            let copy = seerr_copy(
+                Some(&seerr_status(
+                    true,
+                    true,
+                    Some(source),
+                    Some("v3.4.1"),
+                    Some(7),
+                    None,
+                )),
+                None,
+            );
+            assert_eq!(copy.badge, "Connected · v3.4.1");
+            assert_eq!(copy.badge_tone, Tone::Success);
+        }
+
+        for version in [None, Some(""), Some("unknown build"), Some("3.4.1/evil")] {
+            let copy = seerr_copy(
+                Some(&seerr_status(
+                    true,
+                    true,
+                    Some(SeerrAuthSource::JellyfinEnhanced),
+                    version,
+                    Some(7),
+                    None,
+                )),
+                None,
+            );
+            assert_eq!(copy.badge, "Connected via Jellyfin Enhanced");
+        }
+
+        let unlinked = seerr_copy(
+            Some(&seerr_status(
+                true,
+                true,
+                Some(SeerrAuthSource::JellyfinEnhanced),
+                Some("3.4.1"),
+                None,
+                Some("No Seerr account linked to this Jellyfin user"),
+            )),
+            None,
+        );
+        assert_eq!(unlinked.badge, "Connected · user not linked");
+        assert_eq!(unlinked.badge_tone, Tone::Warning);
+
+        let unconfigured = seerr_copy(
+            Some(&seerr_status(false, false, None, None, None, None)),
+            None,
+        );
+        assert_eq!(unconfigured.badge, "Unavailable");
+        assert!(unconfigured.message.contains("Not configured"));
+
+        let inactive = seerr_copy(
+            Some(&seerr_status(
+                true,
+                false,
+                Some(SeerrAuthSource::Config),
+                None,
+                None,
+                Some("Seerr authentication failed"),
+            )),
+            None,
+        );
+        assert_eq!(inactive.badge, "Unavailable");
+        assert_eq!(inactive.message, "Seerr authentication failed");
+
+        let checking = seerr_copy(None, None);
+        assert_eq!(checking.badge, "Checking…");
+    }
+
+    #[test]
+    fn seerr_copy_redacts_or_drops_every_hostile_reason_and_version() {
+        let sentinel = "seerr-sentinel-key-7f3c9a2e";
+        let hostile = format!(
+            "upstream echoed X-Api-Key: {sentinel} at https://user:pass@seerr.local/?api_key={sentinel}"
+        );
+        let inactive = seerr_copy(
+            Some(&seerr_status(
+                true,
+                false,
+                Some(SeerrAuthSource::Config),
+                None,
+                None,
+                Some(&hostile),
+            )),
+            None,
+        );
+        assert_eq!(
+            inactive.message,
+            "Could not connect to Seerr. Try refreshing."
+        );
+        assert!(!inactive.message.contains(sentinel));
+
+        let enhanced = seerr_copy(
+            Some(&seerr_status(
+                true,
+                true,
+                Some(SeerrAuthSource::JellyfinEnhanced),
+                Some(&format!("3.4.1 {sentinel}")),
+                Some(7),
+                None,
+            )),
+            None,
+        );
+        assert_eq!(enhanced.badge, "Connected via Jellyfin Enhanced");
+        assert!(!format!("{enhanced:?}").contains(sentinel));
+
+        let status_error = seerr_copy(None, Some(&format!("daemon said: {sentinel}")));
+        assert_eq!(status_error.badge, "Unavailable");
+        assert_eq!(
+            status_error.message,
+            "Could not read Seerr status. Check runefind and try again."
+        );
+        assert!(!status_error.message.contains(sentinel));
+        assert!(!format!("{status_error:?}").contains(sentinel));
+
+        for safe in [
+            "Seerr returned HTTP 503",
+            "runefind is not running",
+            "runefind took too long to answer",
+            "Could not reach Seerr",
+        ] {
+            assert_eq!(safe_seerr_reason(safe, "fallback"), safe);
+        }
+        for unsafe_reason in [
+            format!("api_key={sentinel}"),
+            format!("body {sentinel}"),
+            "Authorization: Bearer abc".to_owned(),
+            "https://user:pass@seerr.local".to_owned(),
+            "Seerr returned HTTP 503 api_key=x".to_owned(),
+            "runefind answered 500 SECRET".to_owned(),
+        ] {
+            let got = safe_seerr_reason(&unsafe_reason, "fallback");
+            assert_eq!(got, "fallback", "{unsafe_reason}");
+            assert!(!got.contains(sentinel), "{unsafe_reason}");
+        }
+    }
+
+    #[test]
+    fn settings_seerr_row_renders_statuses_and_never_prints_secrets() {
+        let sentinel = "seerr-sentinel-key-7f3c9a2e";
+        let cases = [
+            (
+                Some(seerr_status(
+                    true,
+                    true,
+                    Some(SeerrAuthSource::JellyfinEnhanced),
+                    Some("3.4.1"),
+                    Some(7),
+                    None,
+                )),
+                None,
+                "Connected via Jellyfin Enhanced · v3.4.1",
+            ),
+            (
+                Some(seerr_status(
+                    true,
+                    true,
+                    Some(SeerrAuthSource::Env),
+                    Some("3.4.1"),
+                    Some(7),
+                    None,
+                )),
+                None,
+                "Connected · v3.4.1",
+            ),
+            (
+                Some(seerr_status(
+                    true,
+                    true,
+                    Some(SeerrAuthSource::JellyfinEnhanced),
+                    Some("3.4.1"),
+                    None,
+                    Some("No Seerr account linked to this Jellyfin user"),
+                )),
+                None,
+                "Connected · user not linked",
+            ),
+            (
+                Some(seerr_status(false, false, None, None, None, None)),
+                None,
+                "Unavailable",
+            ),
+            (
+                Some(seerr_status(
+                    true,
+                    false,
+                    Some(SeerrAuthSource::Config),
+                    None,
+                    None,
+                    Some(&format!(
+                        "api_key={sentinel} https://user:pass@seerr.local/?api_key={sentinel}"
+                    )),
+                )),
+                None,
+                "Unavailable",
+            ),
+            (
+                None,
+                Some(format!("upstream echoed {sentinel}")),
+                "Unavailable",
+            ),
+        ];
+        for (status, status_error, badge) in cases {
+            let mut app = App::new();
+            app.discover.status = status;
+            app.discover.status_error = status_error;
+            let rt = settings_rt(app, (900.0, 700.0));
+            let text = shown_text(&rt);
+            assert!(text.contains(badge), "missing {badge:?} in {text}");
+            assert!(!text.contains(sentinel), "secret in settings: {text}");
+            assert!(
+                !text.contains("user:pass"),
+                "url credential in settings: {text}"
+            );
+            assert!(!text.contains("api_key"), "secret key in settings: {text}");
+        }
+    }
+
+    #[test]
+    fn seerr_actions_open_discover_and_refresh_status() {
+        let (mut rt, sent) = window();
+        rt.update(|_, tx| tx.scroll_into_view("set-seerr-refresh"));
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        enter(&mut rt, "set-seerr-refresh");
+        assert!(
+            sent.try_iter()
+                .any(|r| matches!(r, DaemonReq::FetchSeerrStatus)),
+            "Refresh must ask the daemon for /seerr/status"
+        );
+        enter(&mut rt, "set-seerr-open");
+        assert_eq!(rt.state.route, Route::Discover);
+    }
+
+    #[test]
+    fn seerr_row_fits_at_760_and_1440_without_clipping_badge_or_actions() {
+        let long_status = [
+            seerr_status(
+                true,
+                true,
+                Some(SeerrAuthSource::JellyfinEnhanced),
+                Some("3.4.1"),
+                Some(7),
+                None,
+            ),
+            seerr_status(
+                true,
+                true,
+                Some(SeerrAuthSource::JellyfinEnhanced),
+                Some("3.4.1"),
+                None,
+                Some("No Seerr account linked to this Jellyfin user"),
+            ),
+            seerr_status(
+                true,
+                false,
+                Some(SeerrAuthSource::Config),
+                None,
+                None,
+                Some("Seerr authentication failed"),
+            ),
+        ];
+        for (width, height) in [(760.0, 520.0), (1440.0, 900.0)] {
+            for status in &long_status {
+                let mut app = App::new();
+                app.discover.status = Some(status.clone());
+                let mut rt = settings_rt(app, (width, height));
+                rt.update(|_, tx| tx.scroll_into_view("set-seerr"));
+                for _ in 0..90 {
+                    rt.frame(1.0 / 60.0);
+                }
+                let all = rt.elements();
+                let rect = |key: &str| {
+                    all.iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("{key} missing at {width}x{height}"))
+                        .rect
+                };
+                let scroll = rect("settings-scroll");
+                let row = rect("set-seerr");
+                let pill = rect("set-seerr-pill");
+                let open = rect("set-seerr-open");
+                let refresh = rect("set-seerr-refresh");
+                let inside = |inner: [f32; 4], outer: [f32; 4]| {
+                    inner[0] >= outer[0] - 0.5
+                        && inner[1] >= outer[1] - 0.5
+                        && inner[0] + inner[2] <= outer[0] + outer[2] + 0.5
+                        && inner[1] + inner[3] <= outer[1] + outer[3] + 0.5
+                };
+                let overlaps = |a: [f32; 4], b: [f32; 4]| {
+                    a[0] < b[0] + b[2] - 0.5
+                        && b[0] < a[0] + a[2] - 0.5
+                        && a[1] < b[1] + b[3] - 0.5
+                        && b[1] < a[1] + a[3] - 0.5
+                };
+                assert!(
+                    inside(row, scroll),
+                    "row clipped at {width}: {row:?} in {scroll:?}"
+                );
+                assert!(
+                    inside(pill, row),
+                    "pill clipped at {width}: {pill:?} in {row:?}"
+                );
+                assert!(
+                    inside(open, row),
+                    "Open Discover clipped at {width}: {open:?}"
+                );
+                assert!(
+                    inside(refresh, row),
+                    "Refresh clipped at {width}: {refresh:?}"
+                );
+                assert!(pill[2] > 0. && pill[3] > 0., "pill collapsed at {width}");
+                assert!(
+                    open[2] > 0. && open[3] > 0.,
+                    "Open Discover collapsed at {width}"
+                );
+                assert!(
+                    refresh[2] > 0. && refresh[3] > 0.,
+                    "Refresh collapsed at {width}"
+                );
+                assert!(
+                    !overlaps(pill, open),
+                    "pill overlaps Open Discover at {width}"
+                );
+                assert!(!overlaps(pill, refresh), "pill overlaps Refresh at {width}");
+                assert!(!overlaps(open, refresh), "actions overlap at {width}");
+                let row_path = all
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("set-seerr"))
+                    .expect("row")
+                    .path
+                    .clone();
+                let prefix = format!("{row_path}/");
+                for element in all.iter().filter(|e| e.path.starts_with(&prefix)) {
+                    assert!(
+                        element.rect[0] >= row[0] - 0.5
+                            && element.rect[0] + element.rect[2] <= row[0] + row[2] + 0.5,
+                        "{:?} overflows the row at {width}: {:?} vs {row:?}",
+                        element.key,
+                        element.rect
+                    );
+                }
+            }
+        }
     }
 
     #[test]
